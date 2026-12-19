@@ -1036,12 +1036,37 @@ fn needs_program(rule: &'static Rule, frame: &Frame) -> bool {
 
 fn local_filter_drop(rule: &'static Rule, frame: &Frame, semantic: &Semantic, node: Option<NodeId>, range: Range) -> bool {
     (std::ptr::eq(rule, &INCONSISTENT_RETURN) && node.is_some_and(|n| returns_checked_elsewhere(semantic, n, &frame.message.id)))
+        || (std::ptr::eq(rule, &UNNECESSARY_CONDITION) && node.is_some_and(|n| inside_runtime_assert(semantic, n)))
         || (std::ptr::eq(rule, &ASYNC_WITHOUT_AWAIT) && node.is_some_and(|n| async_in_context(semantic, n)))
         || (std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(semantic, n)))
         || (std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(semantic, range).is_some_and(|c| rejects_caught(semantic, c)))
         || (std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(semantic, n)))
         || (std::ptr::eq(rule, &UNSAFE_TYPE_ASSERTION) && node.is_some_and(|n| guarded_unknown_record_cast(semantic, n)))
         || (std::ptr::eq(rule, &CONFUSING_VOID_EXPRESSION) && node.is_some_and(|n| return_void_in_void_fn(semantic, n)))
+}
+
+/// Runtime invariant assertions (`assert(x !== null)`, `assertUsage(...)`, `invariant(...)`)
+/// verify assumptions at runtime even when TypeScript narrows them statically.
+fn inside_runtime_assert(semantic: &Semantic, node: NodeId) -> bool {
+    let span = semantic.nodes().kind(node).span();
+    for anc in semantic.nodes().ancestors(node) {
+        if matches!(anc.kind(), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)) {
+            break;
+        }
+        if let AstKind::CallExpression(call) = anc.kind()
+            && call.arguments.first().is_some_and(|a| a.span().contains_inclusive(span))
+        {
+            let name = match call.callee.get_inner_expression() {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                _ => None,
+            };
+            if name.is_some_and(|n| matches!(n, "assert" | "assertUsage" | "assertWarning" | "invariant" | "ok")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn build_finding(

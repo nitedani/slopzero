@@ -3927,7 +3927,9 @@ fn is_pure_rhs(expr: &Expression<'_>) -> bool {
         | Expression::BooleanLiteral(_)
         | Expression::BigIntLiteral(_)
         | Expression::NullLiteral(_)
-        | Expression::Identifier(_) => true,
+        | Expression::Identifier(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
         Expression::TemplateLiteral(t) => t.expressions.iter().all(is_pure_rhs),
         Expression::UnaryExpression(u) => !matches!(u.operator, UnaryOperator::Delete) && is_pure_rhs(&u.argument),
         Expression::StaticMemberExpression(m) => is_pure_rhs(&m.object),

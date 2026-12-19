@@ -656,7 +656,6 @@ pub static RULES: &[&Rule] = &[
     &front::local::silent_guard::RULE,
     &single_implementation_interface::RULE,
     &flow_value::SINGLE_ITERATION_LOOP,
-    &front::local::single_use_alias::RULE,
     &front::typecheck::SINGLE_USE_TYPE_PARAMETER,
     &front::local::skipped_test::RULE,
     &front::local::wave3_bugs::SOCKET_ONCE_LISTENER_LEAK,

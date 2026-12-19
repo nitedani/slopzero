@@ -3,6 +3,6 @@ function total(prices: number[]): number {
 }
 export async function checkout(prices: number[]) {
   const sum = await total(prices)
-  // ^ await-non-promise single-use-alias
+  // ^ await-non-promise
   return sum
 }

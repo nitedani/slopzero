@@ -4,6 +4,5 @@ export function report(kind: string, count: number) {
   if (count != 3) return 'other'
   // ^ loose-equality
   const result = `${kind}:${count}`
-  // ^ single-use-alias
   return result
 }

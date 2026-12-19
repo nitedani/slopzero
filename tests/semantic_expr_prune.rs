@@ -63,7 +63,6 @@ fn patch_diff(patch: &Value) -> String {
 #[test]
 fn high_frequency_vike_telefunc_s1_moves_are_oracle_verified() {
     let cases: &[(&str, &str, &str)] = &[
-        ("single-use-alias", "export function double(n: number) {\n  const result = n * 2;\n  return result;\n}\n", "+  return n * 2;"),
         ("hoist-regex", "export function hasFoo(s: string) {\n  return /foo/i.test(s);\n}\n", "+const FOO_RE = /foo/i;"),
         (
             "hoistable-inner-function",
@@ -336,4 +335,59 @@ fn semantic_guards_refuse_unsafe_rewrites() {
     let exported = "export const isNotReady = true;\n";
     let exp_report = scan_with_plan(&[("src/a.ts", exported)], &["boolean-naming"]);
     assert!(verified_move_for_rule(&exp_report, "boolean-naming").is_none(), "must not rename exported boolean-naming symbol");
+}
+
+#[test]
+fn braceless_if_delete_unaliased_import_and_assert_unnecessary_condition() {
+    // 1. Deleting a self-assignment inside a braceless `if (pure) id = id` deletes the whole `if`,
+    //    never leaving a dangling `if (...)` that captures the next statement.
+    let self_assign = "\
+function strip(s: string): string { return s.slice(1); }
+export function norm(id: string): string {
+  if (id.startsWith('x')) id = id;
+  id = strip(id);
+  return id;
+}
+";
+    let r1 = scan_with_plan(&[("src/a.ts", self_assign)], &["self-assignment"]);
+    let (_, p1) = verified_move_for_rule(&r1, "self-assignment").expect("expected verified self-assignment move");
+    let diff1 = patch_diff(p1);
+    assert!(diff1.contains("-  if (id.startsWith('x')) id = id;"), "must delete entire braceless if:\n{diff1}");
+    assert!(!diff1.contains("+  if (id.startsWith('x'))"), "must never leave dangling if header:\n{diff1}");
+
+    // 2. Unaliased unused named import specifier is pruned cleanly.
+    let r2 = scan_with_plan(
+        &[
+            ("src/lib.ts", "export const used = 1;\nexport const dead = 2;\n"),
+            ("src/a.ts", "import { used, dead } from './lib';\nexport const out = used;\n"),
+        ],
+        &["unused-binding"],
+    );
+    let (_, p2) = verified_move_for_rule(&r2, "unused-binding").expect("expected verified unused-binding import prune");
+    let diff2 = patch_diff(p2);
+    assert!(diff2.contains("+import { used } from './lib';") || diff2.contains("-import { used, dead }"), "diff:\n{diff2}");
+
+    // 3. Runtime `assert(x !== null)` is not flagged as `unnecessary-condition`, while narrowed `else if`
+    //    and non-overlapping `=== null` checks produce clean patches.
+    let cond_src = "\
+declare function assert(cond: unknown): asserts cond;
+export function handle(kind: 'a' | 'b', value: string): number {
+  assert(value !== null);
+  if (kind === 'a') {
+    return 1;
+  } else if (kind === 'b') {
+    return 2;
+  }
+  return 0;
+}
+";
+    let r3 = scan_with_plan(&[("src/a.ts", cond_src)], &["unnecessary-condition"]);
+    let findings = r3["findings"].as_array().expect("findings");
+    assert!(
+        findings.iter().all(|f| f["span"]["line"].as_u64() != Some(3)),
+        "must not flag runtime assert(value !== null) as unnecessary-condition: {findings:?}"
+    );
+    let (_, p3) = verified_move_for_rule(&r3, "unnecessary-condition").expect("expected verified unnecessary-condition move");
+    let diff3 = patch_diff(p3);
+    assert!(diff3.contains("else {") || diff3.contains("assert(kind === 'b')"), "diff:\n{diff3}");
 }

@@ -1403,7 +1403,7 @@ pub fn fix_dto_strip(
             .map(|f| if is_valid_js_ident(f) { format!("{f}: {src_text}.{f}") } else { format!("'{f}': {src_text}['{f}']") })
             .collect();
         let obj_lit = format!("{{ {} }}", props.join(", "));
-        // Avoid introducing a `single-use-alias` (`const rest = { ... }; return rest;`) by folding directly into `return { ... };`.
+        // Fold `const rest = { ... }; return rest;` into `return { ... };` when `rest` is only returned immediately.
         let rest_binding = pat.rest.as_ref()?.argument.get_binding_identifier()?;
         let vd_id = nodes.parent_id(parent);
         if let AstKind::VariableDeclaration(vd) = nodes.kind(vd_id)

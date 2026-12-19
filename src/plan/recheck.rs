@@ -442,6 +442,7 @@ pub(super) struct Judge<'a> {
     visible: Vec<Finding>,
     raw: BTreeMap<Key, usize>,
     delta_targets: Vec<Finding>,
+    prior_ts_cache: std::sync::Mutex<BTreeMap<crate::model::RepoPath, BTreeMap<u32, usize>>>,
 }
 
 pub(super) struct Checked {
@@ -468,7 +469,14 @@ const SCOPED_CONE_MAX_IMPORTERS: usize = 128;
 
 impl Checked {
     pub fn follow_up<'a>(&'a self, policy: &'a Policy) -> Judge<'a> {
-        Judge { base: &self.program, policy, visible: self.findings.clone(), raw: self.raw.clone(), delta_targets: Vec::new() }
+        Judge {
+            base: &self.program,
+            policy,
+            visible: self.findings.clone(),
+            raw: self.raw.clone(),
+            delta_targets: Vec::new(),
+            prior_ts_cache: std::sync::Mutex::new(BTreeMap::new()),
+        }
     }
 }
 
@@ -484,7 +492,39 @@ impl<'a> Judge<'a> {
     pub fn at(base: &'a Program, policy: &'a Policy, raw: Vec<Finding>) -> Self {
         let keys = counts(&raw);
         let visible = gate::gate(base, raw, policy);
-        Self { base, policy, visible, raw: keys, delta_targets: Vec::new() }
+        Self { base, policy, visible, raw: keys, delta_targets: Vec::new(), prior_ts_cache: std::sync::Mutex::new(BTreeMap::new()) }
+    }
+
+    /// Return all TypeScript diagnostic codes in `after` that exceed the true baseline
+    /// error count for `path`. When `self.base.checker` has fewer errors than `after` (for
+    /// example because `path` was not type-checked in `--diff` mode or came from a different
+    /// tsconfig group), lazily check unmodified `self.base.snapshot` once and cache it so a
+    /// pre-existing TS error can never masquerade as a regression or poison end-state bisection.
+    fn new_ts_errors(&self, path: &crate::model::RepoPath, after: &BTreeMap<u32, usize>) -> Vec<u32> {
+        if after.is_empty() {
+            return Vec::new();
+        }
+        let cached = self.base.checker.type_errors_for(path);
+        if !after.iter().any(|(&code, &count)| count > cached.get(&code).copied().unwrap_or_default()) {
+            return Vec::new();
+        }
+        let prior = self.prior_ts_cache.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
+        let true_prior = match prior {
+            Some(map) => map,
+            None => {
+                let mut merged = cached;
+                if let Some(fid) = self.base.file(path)
+                    && let Ok(base_errs) = crate::front::oracle::type_errors_for_file(self.base, &self.base.snapshot, fid)
+                {
+                    for (code, count) in base_errs {
+                        merged.entry(code).and_modify(|c| *c = (*c).max(count)).or_insert(count);
+                    }
+                }
+                self.prior_ts_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone(), merged.clone());
+                merged
+            }
+        };
+        after.iter().filter_map(|(&code, &count)| (count > true_prior.get(&code).copied().unwrap_or_default()).then_some(code)).collect()
     }
 
     pub fn with_delta_targets(mut self, reported: &[crate::diff::Reported]) -> Self {
@@ -641,11 +681,9 @@ impl<'a> Judge<'a> {
                         early_regressions.push((facts.path.clone(), format!("new unresolved import {name} in {}", facts.path)));
                     }
                 }
-                let prior_type_errors = self.base.checker.type_errors_for(&facts.path);
-                for (code, count) in head.checker.type_errors_for(&facts.path) {
-                    if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
-                        early_regressions.push((facts.path.clone(), format!("new TS{code} type error in {}", facts.path)));
-                    }
+                let after_type_errors = head.checker.type_errors_for(&facts.path);
+                for code in self.new_ts_errors(&facts.path, &after_type_errors) {
+                    early_regressions.push((facts.path.clone(), format!("new TS{code} type error in {}", facts.path)));
                 }
             }
             if !early_regressions.is_empty() {
@@ -804,11 +842,9 @@ impl<'a> Judge<'a> {
             };
         let mut regressions = Vec::new();
         for &(_, path, _) in &analyzed {
-            let prior_type_errors = self.base.checker.type_errors_for(path);
-            for (code, count) in projects.type_errors_for(path) {
-                if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
-                    regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
-                }
+            let after_type_errors = projects.type_errors_for(path);
+            for code in self.new_ts_errors(path, &after_type_errors) {
+                regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
             }
         }
         let changed_paths: BTreeSet<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).collect();
@@ -966,11 +1002,9 @@ impl<'a> Judge<'a> {
         };
         for item in ready {
             let mut regressions = Vec::new();
-            let prior_type_errors = self.base.checker.type_errors_for(item.path);
-            for (code, count) in projects.type_errors_for(item.path) {
-                if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
-                    regressions.push((item.path.clone(), format!("new TS{code} type error in {}", item.path)));
-                }
+            let after_type_errors = projects.type_errors_for(item.path);
+            for code in self.new_ts_errors(item.path, &after_type_errors) {
+                regressions.push((item.path.clone(), format!("new TS{code} type error in {}", item.path)));
             }
             let mut raw_after: Vec<Finding> = item.analysis.findings;
             if let Some(tc) = tc_by_path.remove(item.path) {
@@ -1244,8 +1278,7 @@ impl<'a> Judge<'a> {
         let Ok(after) = crate::front::oracle::type_errors_for_file(self.base, &snapshot, target_id) else {
             return false;
         };
-        let prior = self.base.checker.type_errors_for(target);
-        after.into_iter().any(|(code, count)| count > prior.get(&code).copied().unwrap_or_default())
+        !self.new_ts_errors(target, &after).is_empty()
     }
 
     /// 1-shot parallel TypeScript type-error pre-filter for a wave of cone-disjoint modify-only
@@ -1324,12 +1357,10 @@ impl<'a> Judge<'a> {
         };
         for item in ready {
             'paths: for path in item.cone_paths {
-                let prior = self.base.checker.type_errors_for(path);
-                for (code, count) in projects.type_errors_for(path) {
-                    if count > prior.get(&code).copied().unwrap_or_default() {
-                        out[item.slot].1 = Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
-                        break 'paths;
-                    }
+                let after = projects.type_errors_for(path);
+                if let Some(code) = self.new_ts_errors(path, &after).into_iter().next() {
+                    out[item.slot].1 = Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
+                    break 'paths;
                 }
             }
         }
@@ -1363,11 +1394,9 @@ impl<'a> Judge<'a> {
         let after_facts: BTreeMap<FileId, &crate::model::FileFacts> = modified.iter().map(|(id, _, a)| (*id, &a.facts)).collect();
         let (projects, _) = crate::front::oracle::check_files_fast(self.base, &snapshot, self.policy, &changed_ids, &after_facts).ok()?;
         for &(_, path, _) in &modified {
-            let prior = self.base.checker.type_errors_for(path);
-            for (code, count) in projects.type_errors_for(path) {
-                if count > prior.get(&code).copied().unwrap_or_default() {
-                    return Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
-                }
+            let after = projects.type_errors_for(path);
+            if let Some(code) = self.new_ts_errors(path, &after).into_iter().next() {
+                return Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
             }
         }
         None
@@ -1573,11 +1602,9 @@ impl<'a> Judge<'a> {
         }
         for mut item in ready {
             for path in &item.cone_paths {
-                let prior_type_errors = self.base.checker.type_errors_for(path);
-                for (code, count) in projects.type_errors_for(path) {
-                    if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
-                        item.regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
-                    }
+                let after_type_errors = projects.type_errors_for(path);
+                for code in self.new_ts_errors(path, &after_type_errors) {
+                    item.regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
                 }
             }
             let mut item_tc = Vec::new();
@@ -1838,11 +1865,9 @@ impl<'a> Judge<'a> {
         };
 
         for path in &cone_paths {
-            let prior_type_errors = self.base.checker.type_errors_for(path);
-            for (code, count) in projects.type_errors_for(path) {
-                if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
-                    regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
-                }
+            let after_type_errors = projects.type_errors_for(path);
+            for code in self.new_ts_errors(path, &after_type_errors) {
+                regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
             }
         }
 

@@ -1937,6 +1937,37 @@ mod participants {
         }
     }
 
+    fn is_static_asset_specifier(spec: &str) -> bool {
+        let base = spec.split(['?', '#']).next().unwrap_or(spec);
+        matches!(
+            base.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref(),
+            Some(
+                "svg"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "avif"
+                    | "ico"
+                    | "css"
+                    | "scss"
+                    | "sass"
+                    | "less"
+                    | "woff"
+                    | "woff2"
+                    | "ttf"
+                    | "eot"
+                    | "mp4"
+                    | "webm"
+                    | "wav"
+                    | "mp3"
+                    | "txt"
+                    | "md"
+            )
+        )
+    }
+
     pub(super) fn diagnostics(files: &BTreeMap<String, String>, aliases: &Aliases, exact: bool) -> Vec<Diagnostic> {
         let region = tsrs_core::arena::Region::new_scratch(1 << 20);
         let _entered = region.enter();
@@ -2226,9 +2257,14 @@ mod participants {
             typecheck::on_checker_thread(|| {
                 [false, true].into_iter().all(|exact| {
                     let mut before = diagnostics(&original, &paths, exact);
-                    // An unresolved import can erase a payload type or a consumer's
-                    // contract. An unchanged resolution error is not proof of safety.
-                    if before.iter().any(|d| matches!(d.code, 2305 | 2307 | 2459 | 2614 | 2688 | 2792 | 7016)) {
+                    // An unresolved code import can erase a payload type or a consumer's
+                    // contract. Static asset imports (`.svg`, `.png`, `.css`, ...) that are
+                    // already unresolved in the isolated VFS and unchanged after the edit are
+                    // harmless.
+                    if before.iter().any(|d| {
+                        matches!(d.code, 2305 | 2307 | 2459 | 2614 | 2688 | 2792 | 7016)
+                            && !(d.code == 2307 && d.arguments.iter().any(|arg| is_static_asset_specifier(arg)))
+                    }) {
                         return false;
                     }
                     for &(file, span, text) in &order {

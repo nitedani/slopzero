@@ -65,6 +65,27 @@ fn restates(comment: &str, line: &str) -> bool {
     if line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
         return false;
     }
+    let lower = comment.to_lowercase();
+    if [
+        "otherwise",
+        "because",
+        "instead of",
+        "crash",
+        "avoid",
+        "prevent",
+        "workaround",
+        "must ",
+        "needed",
+        "required",
+        "since ",
+        "http://",
+        "https://",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
     let said: Vec<String> =
         comment.split(|c: char| !c.is_alphanumeric()).flat_map(words).filter(|w| w.len() > 1 && !STOPWORDS.contains(&w.as_str())).collect();
     let code: Vec<String> = line.split(|c: char| !c.is_alphanumeric() && c != '_').flat_map(words).collect();

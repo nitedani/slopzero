@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn catalogs_cover_all_s1_s2_and_mined_rules() {
-        assert!(S1_RULES.len() >= 80, "expected >=80 S1 rules, got {}", S1_RULES.len());
+        assert!(S1_RULES.len() >= 79, "expected >=79 S1 rules, got {}", S1_RULES.len());
         assert_eq!(S2_RULES.len(), 16, "expected 16 S2 rules");
         assert_eq!(MINED_CANDIDATES.len(), 7, "expected 7 mined candidates");
     }
@@ -244,14 +244,10 @@ mod tests {
     }
 
     #[test]
-    fn single_use_alias_and_hoist_regex_synthesize_clean_edits() {
+    fn hoist_regex_synthesizes_clean_edits_and_allows_describing_const_return() {
         let src = "export function clean(s: string) {\n  const out = s.replace(/foo/i, 'bar');\n  return out;\n}\n";
         let (_, reported, moves) = run_seeds(&[("src/a.ts", src)]);
-        let alias_mv = moves.iter().find(|m| reported[m.aims[0]].finding.rule.name() == "single-use-alias").expect("single-use-alias move");
-        assert_eq!(alias_mv.kind, MoveKind::ReplaceChunk);
-        let after_alias = apply_move(src, alias_mv);
-        assert!(after_alias.contains("return s.replace(/foo/i, 'bar');"), "{after_alias}");
-        assert!(!after_alias.contains("const out"), "{after_alias}");
+        assert!(reported.iter().all(|r| r.finding.rule.name() != "single-use-alias"), "describing const-before-return must not be flagged");
 
         let regex_mv = moves.iter().find(|m| reported[m.aims[0]].finding.rule.name() == "hoist-regex").expect("hoist-regex move");
         let after_regex = apply_move(src, regex_mv);

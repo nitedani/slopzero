@@ -3400,10 +3400,13 @@ fn bisect_culprit(candidates: &[usize], mut fails: impl FnMut(&[usize]) -> bool)
 /// (~0.25s per probe) to pinpoint the exact culprit move (or 2-move pair) causing a TS error in
 /// `target`. Always finishes in `<= 28` probes (typically `<= 9`).
 fn isolate_ts_culprit(judge: &Judge<'_>, program: &Program, patches: &[Patch], candidates: &[usize], target: &RepoPath) -> Vec<usize> {
+    if candidates.is_empty() || judge.has_ts_regression_in_file(&Patch::default(), target) {
+        return Vec::new();
+    }
     let breaks = |subset: &[usize]| -> bool {
         !subset.is_empty() && together(program, patches, subset).is_ok_and(|p| judge.has_ts_regression_in_file(&p, target))
     };
-    if candidates.is_empty() || !breaks(candidates) {
+    if !breaks(candidates) {
         return Vec::new();
     }
     bisect_culprit(candidates, breaks)

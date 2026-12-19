@@ -180,24 +180,60 @@ fn exits(statement: &Statement) -> bool {
 
 fn checks_index(cx: &Cx, test: &Expression, index: &ComputedMemberExpression, yes: bool) -> bool {
     let test = test.get_inner_expression();
+    let object = index.object.get_inner_expression();
+    let property = index.expression.get_inner_expression();
     match test {
         Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => return checks_index(cx, &u.argument, index, !yes),
         Expression::LogicalExpression(e) if e.operator == if yes { LogicalOperator::And } else { LogicalOperator::Or } => {
             return checks_index(cx, &e.left, index, yes) || checks_index(cx, &e.right, index, yes);
         }
         Expression::ComputedMemberExpression(at) => return yes && index.content_eq(at),
+        Expression::BinaryExpression(b) if b.operator == BinaryOperator::In => {
+            return yes && b.left.get_inner_expression().content_eq(property) && b.right.get_inner_expression().content_eq(object);
+        }
+        Expression::CallExpression(c) => {
+            // `hasOwnProperty(obj, key)`, `Object.hasOwn(obj, key)`, `obj.hasOwnProperty(key)`
+            let args: Vec<&Expression> =
+                c.arguments.iter().filter_map(|a| a.as_expression()).map(Expression::get_inner_expression).collect();
+            let own_hit = match c.callee.get_inner_expression() {
+                Expression::Identifier(id) if id.name == "hasOwnProperty" && args.len() == 2 => {
+                    args[0].content_eq(object) && args[1].content_eq(property)
+                }
+                Expression::StaticMemberExpression(m) => match m.property.name.as_str() {
+                    "hasOwn" if args.len() == 2 => args[0].content_eq(object) && args[1].content_eq(property),
+                    "hasOwnProperty" if args.len() == 1 => {
+                        m.object.get_inner_expression().content_eq(object) && args[0].content_eq(property)
+                    }
+                    "call" if args.len() == 2 => args[0].content_eq(object) && args[1].content_eq(property),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if own_hit {
+                return yes;
+            }
+        }
         _ => {}
     }
     let Expression::BinaryExpression(e) = test else { return false };
-    let object = index.object.get_inner_expression();
-    let property = index.expression.get_inner_expression();
     let length = |e: &Expression| {
         matches!(e, Expression::StaticMemberExpression(m)
         if m.property.name == "length" && m.object.get_inner_expression().content_eq(object))
     };
+    let is_last_index = matches!(property, Expression::BinaryExpression(b)
+        if b.operator == BinaryOperator::Subtraction
+            && length(b.left.get_inner_expression())
+            && matches!(b.right.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 1.0));
     [(&e.left, &e.right, e.operator), (&e.right, &e.left, e.operator.compare_inverse_operator().unwrap_or(e.operator))].into_iter().any(
         |(left, right, op)| {
             let (left, right) = (left.get_inner_expression(), right.get_inner_expression());
+            if is_last_index && length(left) && matches!(right, Expression::NumericLiteral(n) if n.value == 0.0) {
+                return matches!(
+                    (op, yes),
+                    (BinaryOperator::GreaterThan | BinaryOperator::Inequality | BinaryOperator::StrictInequality, true)
+                        | (BinaryOperator::LessEqualThan | BinaryOperator::Equality | BinaryOperator::StrictEquality, false)
+                );
+            }
             if left.content_eq(property) && length(right) {
                 return matches!((op, yes), (BinaryOperator::LessThan, true) | (BinaryOperator::GreaterEqualThan, false));
             }

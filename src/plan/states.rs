@@ -113,7 +113,9 @@ fn object_rewrite(
     let start = name_end.checked_sub(machine.span.start)? as usize;
     let generic = decl.get(start..body)?.trim().trim_end_matches('=').trim_end();
     let mut common = decl[body..=decl.rfind('}')?].to_string();
-    for &i in group.slots.iter().rev() {
+    let mut slot_indices = group.slots.clone();
+    slot_indices.sort_by_key(|&i| machine.slots[i].span.start);
+    for &i in slot_indices.iter().rev() {
         let slot = &machine.slots[i];
         let base = machine.span.start as usize + body;
         common.replace_range(slot.span.start as usize - base..slot.span.end as usize - base, "");

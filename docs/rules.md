@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 509 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 508 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -17,7 +17,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 16 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 36 | `flag-parameter`, `optionality-regression`, `speculative-option` |
-| readability | 41 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
+| readability | 40 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
 | integrity | 19 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 
@@ -184,7 +184,6 @@ What one file's syntax, scopes and control flow show.
 | `repeated-literal` | P4 | local | readability | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
 | `rethrow-only-catch` | P4 | local | errors | `catch (e) { throw e }` and nothing else |
 | `roundtrip-conversion` | P4 | local | readability | `String(String(x))`, `Boolean(!!x)`, `Array.from([...x])`, `Object.entries(Object.fromEntries(x))` |
-| `single-use-alias` | P4 | local | readability | `const result = expr; return result` |
 | `stale-parameter-doc` | P4 | local | comments | A JSDoc `@param` naming a parameter the function no longer has |
 | `stateless-class` | P4 | local | readability | A class of only static methods, or of one method that uses no state, used only to call them |
 | `tautological-jsdoc` | P4 | local | comments | `@param reader the reader`, `@returns` repeating the function's name |

@@ -8,9 +8,9 @@ use crate::model::{FileId, Nullability, RepoPath, TyTag};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern,
-    CallExpression, ChainElement, ClassElement, Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName,
-    LogicalOperator, ModuleExportName, ObjectPropertyKind, PropertyKey, Statement, TSType, UnaryOperator, VariableDeclarationKind,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget, BinaryOperator, CallExpression,
+    ChainElement, ClassElement, Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName, LogicalOperator,
+    ModuleExportName, ObjectPropertyKind, PropertyKey, Statement, TSType, UnaryOperator, VariableDeclarationKind,
 };
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span as OxcSpan};
@@ -83,7 +83,6 @@ pub struct SynthesizedMove {
 /// Rules handled by S1 (`MoveKind::ReplaceChunk`).
 pub const S1_RULES: &[&str] = &[
     // High-frequency Vike + Telefunc hits
-    "single-use-alias",
     "hoist-regex",
     "hoistable-inner-function",
     "optional-chain-opportunity",
@@ -1727,6 +1726,26 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     }
 
     fn delete_stmt(&self, strategy: &'static str, step: String, start: u32, end: u32) -> Option<RewriteCandidate> {
+        if let Some(stmt_id) = self.find_kind(start, end, |k| k.span().start == start && k.span().end == end)
+            && let Some((_, parent_kind)) = self.parent(stmt_id)
+        {
+            match parent_kind {
+                AstKind::IfStatement(ifs) => {
+                    if ifs.alternate.is_none() && ifs.consequent.span() == OxcSpan::new(start, end) && self.is_pure_span(ifs.test.span()) {
+                        return self.delete_stmt(strategy, step, ifs.span.start, ifs.span.end);
+                    }
+                    return None;
+                }
+                AstKind::WhileStatement(_)
+                | AstKind::DoWhileStatement(_)
+                | AstKind::ForStatement(_)
+                | AstKind::ForInStatement(_)
+                | AstKind::ForOfStatement(_)
+                | AstKind::LabeledStatement(_)
+                | AstKind::WithStatement(_) => return None,
+                _ => {}
+            }
+        }
         let (ds, de) = statement_deletion_bounds(self.text(), start as usize, end as usize);
         self.make_candidate(strategy, step, vec![(ds as u32, de as u32, String::new())], None, false)
     }
@@ -1735,7 +1754,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     fn synthesize_one(&self, f: &ExprFinding<'_>) -> Vec<RewriteCandidate> {
         match f.rule {
             // --- Part A.1: High-frequency Vike + Telefunc hits ---
-            "single-use-alias" => self.fix_single_use_alias(f).into_iter().collect(),
             "hoist-regex" => self.fix_hoist_regex(f).into_iter().collect(),
             "hoistable-inner-function" => self.fix_hoistable_inner_function(f).into_iter().collect(),
             "optional-chain-opportunity" => self.fix_optional_chain_opportunity(f).into_iter().collect(),
@@ -1847,75 +1865,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     // ========================================================================
     // Part A.1: High-Frequency Vike + Telefunc S1 Rules
     // ========================================================================
-
-    /// `single-use-alias`: inline `const x = expr; return x;` (or general pure/adjacent single-use `const`).
-    fn fix_single_use_alias(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let decl_id = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::VariableDeclaration(_)))?;
-        let AstKind::VariableDeclaration(decl) = self.semantic.nodes().kind(decl_id) else { return None };
-        if decl.kind != VariableDeclarationKind::Const || decl.declarations.len() != 1 {
-            return None;
-        }
-        let declarator = &decl.declarations[0];
-        if declarator.type_annotation.is_some() {
-            return None;
-        }
-        let BindingPattern::BindingIdentifier(id) = &declarator.id else { return None };
-        let init = declarator.init.as_ref()?;
-        let sym = id.symbol_id.get()?;
-        let refs: Vec<_> = self.semantic.scoping().get_resolved_references(sym).collect();
-        if refs.len() != 1 || !refs[0].is_read() || refs[0].is_write() {
-            return None;
-        }
-        let use_node = refs[0].node_id();
-        let use_span = self.semantic.nodes().kind(use_node).span();
-        if use_span.start <= decl.span.end {
-            return None;
-        }
-        // Check either immediately adjacent (`const x = expr; return x;`) or pure with zero intervening writes/awaits/calls.
-        let adjacent = self.text()[decl.span.end as usize..use_span.start as usize]
-            .trim()
-            .trim_start_matches(';')
-            .trim()
-            .strip_prefix("return")
-            .is_some_and(|rest| rest.trim().is_empty());
-        if !adjacent {
-            if !self.is_pure_span(init.span()) {
-                return None;
-            }
-            let between = OxcSpan::new(decl.span.end, use_span.start);
-            if !self.is_pure_span(between) {
-                return None;
-            }
-        }
-        let init_text = self.slice(init.span()).trim();
-        // Safe parenthesization based on parent context of the reference.
-        let need_parens = self.parent(use_node).is_some_and(|(_, pk)| match pk {
-            AstKind::ReturnStatement(_) => false,
-            AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_) | AstKind::CallExpression(_) => {
-                expr_precedence(init.get_inner_expression()) < 16
-            }
-            AstKind::UnaryExpression(_) => expr_precedence(init.get_inner_expression()) < 14,
-            AstKind::BinaryExpression(_) | AstKind::LogicalExpression(_) => expr_precedence(init.get_inner_expression()) < 12,
-            AstKind::ObjectProperty(p) if p.shorthand => false,
-            _ => matches!(init.get_inner_expression(), Expression::SequenceExpression(_) | Expression::ObjectExpression(_)),
-        });
-        let replacement = if self.parent(use_node).is_some_and(|(_, pk)| matches!(pk, AstKind::ObjectProperty(p) if p.shorthand)) {
-            format!("{}: {}", id.name, init_text)
-        } else if need_parens {
-            format!("({init_text})")
-        } else {
-            init_text.to_string()
-        };
-        let (ds, de) = statement_deletion_bounds(self.text(), decl.span.start as usize, decl.span.end as usize);
-        let step = format!("inline single-use `{}` into its only read", id.name);
-        self.make_candidate(
-            "inline-single-use-alias",
-            step,
-            vec![(ds as u32, de as u32, String::new()), (use_span.start, use_span.end, replacement)],
-            None,
-            false,
-        )
-    }
 
     /// `hoist-regex`: hoist stateless regex literal or `new RegExp(...)` to module-scope `const`.
     fn fix_hoist_regex(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
@@ -4739,22 +4688,68 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                     }
                 }
                 _ => {
-                    // Check parent context: `if (cond)`, `cond ? a : b`, `cond ?? fallback`, `cond && b`, `cond || b`.
-                    let truthy = f.message.contains("always truthy") || f.message.contains("never nullish");
-                    let falsy = f.message.contains("always falsy") || f.message.contains("always nullish");
-                    if let Some((_, pkind)) = self.parent(node) {
+                    if f.message.contains("optional chain") {
+                        for anc in self.semantic.nodes().ancestors(node).take(3) {
+                            if self.try_prune_optional_chain(anc.id(), &mut out) {
+                                return out;
+                            }
+                        }
+                    }
+                    // Classify truthiness, including non-overlapping `===`/`!==` and literal comparisons.
+                    let mut truthy = f.message.contains("always truthy")
+                        || f.message.contains("never nullish")
+                        || f.message.contains("left-hand side of `??`");
+                    let mut falsy = f.message.contains("always falsy") || f.message.contains("always nullish");
+                    let mut literal_eq_if = false;
+                    if !truthy
+                        && !falsy
+                        && let AstKind::BinaryExpression(bin) = self.semantic.nodes().kind(node)
+                    {
+                        if f.message.contains("no overlap") {
+                            match bin.operator {
+                                BinaryOperator::StrictEquality | BinaryOperator::Equality => falsy = true,
+                                BinaryOperator::StrictInequality | BinaryOperator::Inequality => truthy = true,
+                                _ => {}
+                            }
+                        } else if f.message.contains("comparison between literal values") {
+                            match bin.operator {
+                                BinaryOperator::StrictEquality | BinaryOperator::Equality => {
+                                    truthy = true;
+                                    literal_eq_if = true;
+                                }
+                                BinaryOperator::StrictInequality | BinaryOperator::Inequality => falsy = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    // Climb parens and unary `!` (flipping truthiness) to reach the enclosing `if`/`?:`/`??`/`&&`/`||`.
+                    let mut cur = node;
+                    while let Some((pid, pkind)) = self.parent(cur) {
                         match pkind {
+                            AstKind::ParenthesizedExpression(_) => {
+                                cur = pid;
+                            }
+                            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                                std::mem::swap(&mut truthy, &mut falsy);
+                                cur = pid;
+                            }
                             AstKind::IfStatement(ifs) if ifs.test.span().contains_inclusive(OxcSpan::new(f.start, f.end)) => {
-                                if truthy {
-                                    if let Some(c) = self.unwrap_if_branch(ifs, true, "prune-always-truthy-if") {
+                                if self.semantic.nodes().kind(cur).span() == ifs.test.span() {
+                                    if truthy {
+                                        if literal_eq_if && let Some(c) = self.unwrap_if_branch_with_assert(ifs, "assert-narrowed-if") {
+                                            out.push(c);
+                                        }
+                                        if let Some(c) = self.unwrap_if_branch(ifs, true, "prune-always-truthy-if") {
+                                            out.push(c);
+                                        }
+                                    } else if falsy && let Some(c) = self.unwrap_if_branch(ifs, false, "prune-always-falsy-if") {
                                         out.push(c);
                                     }
-                                } else if falsy && let Some(c) = self.unwrap_if_branch(ifs, false, "prune-always-falsy-if") {
-                                    out.push(c);
                                 }
+                                break;
                             }
                             AstKind::ConditionalExpression(cond) if cond.test.span().contains_inclusive(OxcSpan::new(f.start, f.end)) => {
-                                if truthy || falsy {
+                                if self.semantic.nodes().kind(cur).span() == cond.test.span() && (truthy || falsy) {
                                     let kept = if truthy {
                                         self.slice(cond.consequent.span()).trim()
                                     } else {
@@ -4770,30 +4765,38 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                                         out.push(c);
                                     }
                                 }
+                                break;
                             }
                             AstKind::LogicalExpression(l) if l.left.span().contains_inclusive(OxcSpan::new(f.start, f.end)) => {
-                                let kept = match (l.operator, truthy, falsy) {
-                                    (LogicalOperator::Coalesce, true, _) => Some(self.slice(l.left.span()).trim()),
-                                    (LogicalOperator::Coalesce, _, true) => Some(self.slice(l.right.span()).trim()),
-                                    (LogicalOperator::And, true, _) => Some(self.slice(l.right.span()).trim()),
-                                    (LogicalOperator::And, _, true) => Some(self.slice(l.left.span()).trim()),
-                                    (LogicalOperator::Or, true, _) => Some(self.slice(l.left.span()).trim()),
-                                    (LogicalOperator::Or, _, true) => Some(self.slice(l.right.span()).trim()),
-                                    _ => None,
-                                };
-                                if let Some(k) = kept
-                                    && let Some(c) = self.single_edit(
-                                        "prune-constant-logical",
-                                        format!("simplify constant logical expression to `{k}`"),
-                                        l.span.start,
-                                        l.span.end,
-                                        k.to_string(),
-                                    )
-                                {
-                                    out.push(c);
+                                if self.semantic.nodes().kind(cur).span() == l.left.span() {
+                                    let kept = match (l.operator, truthy, falsy) {
+                                        (LogicalOperator::Coalesce, true, _) => Some(self.slice(l.left.span()).trim()),
+                                        (LogicalOperator::Coalesce, _, true) => Some(self.slice(l.right.span()).trim()),
+                                        (LogicalOperator::And, true, _) => Some(self.slice(l.right.span()).trim()),
+                                        (LogicalOperator::And, _, true) => Some(self.slice(l.left.span()).trim()),
+                                        (LogicalOperator::Or, true, _) => Some(self.slice(l.left.span()).trim()),
+                                        (LogicalOperator::Or, _, true) => Some(self.slice(l.right.span()).trim()),
+                                        _ => None,
+                                    };
+                                    if let Some(k) = kept
+                                        && let Some(c) = self.single_edit(
+                                            if l.operator == LogicalOperator::Coalesce {
+                                                "prune-unnecessary-coalesce"
+                                            } else {
+                                                "prune-constant-logical"
+                                            },
+                                            format!("simplify constant logical expression to `{k}`"),
+                                            l.span.start,
+                                            l.span.end,
+                                            k.to_string(),
+                                        )
+                                    {
+                                        out.push(c);
+                                    }
                                 }
+                                break;
                             }
-                            _ => {}
+                            _ => break,
                         }
                     }
                 }
@@ -4802,21 +4805,177 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         out
     }
 
+    fn try_prune_optional_chain(&self, target_id: NodeId, out: &mut Vec<RewriteCandidate>) -> bool {
+        match self.semantic.nodes().kind(target_id) {
+            AstKind::ChainExpression(chain) => match &chain.expression {
+                ChainElement::StaticMemberExpression(m) if m.optional => {
+                    if let Some(q) = self.text()[m.object.span().end as usize..m.property.span.start as usize].find("?.") {
+                        let q_pos = m.object.span().end + q as u32;
+                        if let Some(c) = self.single_edit(
+                            "prune-optional-chain",
+                            format!("replace unnecessary `?.{}` with `.{}`", m.property.name, m.property.name),
+                            q_pos,
+                            q_pos + 1,
+                            String::new(),
+                        ) {
+                            out.push(c);
+                            return true;
+                        }
+                    }
+                }
+                ChainElement::ComputedMemberExpression(m) if m.optional => {
+                    if let Some(q) = self.text()[m.object.span().end as usize..m.expression.span().start as usize].find("?.") {
+                        let q_pos = m.object.span().end + q as u32;
+                        if let Some(c) = self.single_edit(
+                            "prune-optional-chain",
+                            "remove unnecessary `?.` on non-nullish index".to_string(),
+                            q_pos,
+                            q_pos + 2,
+                            String::new(),
+                        ) {
+                            out.push(c);
+                            return true;
+                        }
+                    }
+                }
+                ChainElement::CallExpression(call) if call.optional => {
+                    if let Some(q) = self.text()[call.callee.span().end as usize..call.span.end as usize].find("?.") {
+                        let q_pos = call.callee.span().end + q as u32;
+                        if let Some(c) = self.single_edit(
+                            "prune-optional-chain",
+                            "remove unnecessary `?.` on non-nullish call".to_string(),
+                            q_pos,
+                            q_pos + 2,
+                            String::new(),
+                        ) {
+                            out.push(c);
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            AstKind::StaticMemberExpression(m) if m.optional => {
+                if let Some(q) = self.text()[m.object.span().end as usize..m.property.span.start as usize].find("?.") {
+                    let q_pos = m.object.span().end + q as u32;
+                    if let Some(c) = self.single_edit(
+                        "prune-optional-chain",
+                        format!("replace unnecessary `?.{}` with `.{}`", m.property.name, m.property.name),
+                        q_pos,
+                        q_pos + 1,
+                        String::new(),
+                    ) {
+                        out.push(c);
+                        return true;
+                    }
+                }
+            }
+            AstKind::ComputedMemberExpression(m) if m.optional => {
+                if let Some(q) = self.text()[m.object.span().end as usize..m.expression.span().start as usize].find("?.") {
+                    let q_pos = m.object.span().end + q as u32;
+                    if let Some(c) = self.single_edit(
+                        "prune-optional-chain",
+                        "remove unnecessary `?.` on non-nullish index".to_string(),
+                        q_pos,
+                        q_pos + 2,
+                        String::new(),
+                    ) {
+                        out.push(c);
+                        return true;
+                    }
+                }
+            }
+            AstKind::CallExpression(call) if call.optional => {
+                if let Some(q) = self.text()[call.callee.span().end as usize..call.span.end as usize].find("?.") {
+                    let q_pos = call.callee.span().end + q as u32;
+                    if let Some(c) = self.single_edit(
+                        "prune-optional-chain",
+                        "remove unnecessary `?.` on non-nullish call".to_string(),
+                        q_pos,
+                        q_pos + 2,
+                        String::new(),
+                    ) {
+                        out.push(c);
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn is_else_if_alternate(&self, ifs: &oxc_ast::ast::IfStatement<'a>) -> bool {
+        self.find_kind(ifs.span.start, ifs.span.end, |k| matches!(k, AstKind::IfStatement(_))).and_then(|id| self.parent(id)).is_some_and(
+            |(_, pk)| matches!(pk, AstKind::IfStatement(parent_if) if parent_if.alternate.as_ref().is_some_and(|a| a.span() == ifs.span)),
+        )
+    }
+
+    fn unwrap_if_branch_with_assert(&self, ifs: &oxc_ast::ast::IfStatement<'a>, strategy: &'static str) -> Option<RewriteCandidate> {
+        let (assert_name, _) = self.ctx.assert_helper.as_ref()?;
+        if !self.text().contains(&format!("{assert_name}(")) {
+            return None;
+        }
+        let indent = line_indent(self.text(), ifs.span.start as usize);
+        let nl = self.nl();
+        let cond_txt = self.slice(ifs.test.span()).trim();
+        let is_else_if = self.is_else_if_alternate(ifs);
+        let body_indent = if is_else_if { format!("{indent}  ") } else { indent.to_string() };
+        let replacement = match &ifs.consequent {
+            Statement::BlockStatement(b) => {
+                let inner = self.text().get(b.span.start as usize + 1..b.span.end as usize - 1)?;
+                let body = reindent_block(inner, &body_indent, nl);
+                if is_else_if {
+                    format!("{{{nl}{indent}  {assert_name}({cond_txt}){nl}{indent}  {body}{nl}{indent}}}")
+                } else {
+                    format!("{assert_name}({cond_txt}){nl}{indent}{body}")
+                }
+            }
+            stmt => {
+                let s = self.slice(stmt.span()).trim();
+                if is_else_if {
+                    format!("{{{nl}{indent}  {assert_name}({cond_txt}){nl}{indent}  {s}{nl}{indent}}}")
+                } else {
+                    format!("{assert_name}({cond_txt}){nl}{indent}{s}")
+                }
+            }
+        };
+        self.single_edit(
+            strategy,
+            format!("replace narrowed `if ({cond_txt})` with `{assert_name}({cond_txt})`"),
+            ifs.span.start,
+            ifs.span.end,
+            replacement,
+        )
+    }
+
     fn unwrap_if_branch(&self, ifs: &oxc_ast::ast::IfStatement<'a>, take_then: bool, strategy: &'static str) -> Option<RewriteCandidate> {
         let indent = line_indent(self.text(), ifs.span.start as usize);
         let nl = self.nl();
+        let is_else_if = self.is_else_if_alternate(ifs);
         let chosen = if take_then { Some(&ifs.consequent) } else { ifs.alternate.as_ref() };
         match chosen {
             Some(Statement::BlockStatement(b)) => {
-                let inner = self.text().get(b.span.start as usize + 1..b.span.end as usize - 1)?;
-                let unwrapped = reindent_block(inner, indent, nl);
-                self.single_edit(strategy, "prune dead branch and unwrap live branch".to_string(), ifs.span.start, ifs.span.end, unwrapped)
+                if is_else_if {
+                    let block = self.slice(b.span).to_string();
+                    self.single_edit(strategy, "replace narrowed `else if` with `else`".to_string(), ifs.span.start, ifs.span.end, block)
+                } else {
+                    let inner = self.text().get(b.span.start as usize + 1..b.span.end as usize - 1)?;
+                    let unwrapped = reindent_block(inner, indent, nl);
+                    self.single_edit(
+                        strategy,
+                        "prune dead branch and unwrap live branch".to_string(),
+                        ifs.span.start,
+                        ifs.span.end,
+                        unwrapped,
+                    )
+                }
             }
             Some(stmt) => {
                 let s = self.slice(stmt.span()).trim().to_string();
                 self.single_edit(strategy, "prune dead branch".to_string(), ifs.span.start, ifs.span.end, s)
             }
-            None if self.is_pure_span(ifs.test.span()) => {
+            None if !is_else_if && self.is_pure_span(ifs.test.span()) => {
                 self.delete_stmt(strategy, "delete dead `if` branch".to_string(), ifs.span.start, ifs.span.end)
             }
             None => None,
@@ -4826,7 +4985,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     /// `unused-binding`: delete unused pure variable, destructured prop, import specifier/declaration, or local decl.
     fn fix_unused_binding(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         let node = self.node_at(f.start, f.end)?;
-        for anc in self.semantic.nodes().ancestors(node) {
+        for anc in std::iter::once(self.semantic.nodes().get_node(node)).chain(self.semantic.nodes().ancestors(node)) {
             match anc.kind() {
                 AstKind::ImportSpecifier(spec) => {
                     let (_, AstKind::ImportDeclaration(decl)) = self.parent(anc.id())? else { return None };

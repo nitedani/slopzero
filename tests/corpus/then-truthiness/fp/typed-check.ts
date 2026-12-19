@@ -7,6 +7,6 @@ export function chain(p: Promise<number>, done: (n: number) => void) {
   p.then(done)
   // ^ floating-promise
   const then = p.then ?? null
-  // ^ unbound-method unnecessary-condition single-use-alias
+  // ^ unbound-method unnecessary-condition
   return then
 }

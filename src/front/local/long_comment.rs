@@ -37,7 +37,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let lines = group.iter().flat_map(|(_, body)| comment_lines(body)).filter(|l| !l.is_empty()).count();
-        if lines > max && documents_private_declaration(cx, last) {
+        let deprecated = group.iter().any(|(_, body)| body.contains("@deprecated"));
+        if lines > max && !deprecated && documents_private_declaration(cx, last) {
             let message = format!("this comment runs {lines} lines on a declaration that is not exported");
             let body: Vec<&str> = group.iter().map(|(_, b)| *b).collect();
             out.push(cx.text_finding(&RULE, first.span.start, last.span.end, &body.join("\n"), message));
@@ -57,19 +58,27 @@ fn documents_private_declaration(cx: &Cx, comment: &Comment) -> bool {
     if between.bytes().filter(|&b| b == b'\n').count() > 1 {
         return false;
     }
-    let declaration = matches!(
-        cx.semantic.nodes().kind(node),
-        AstKind::Function(_)
-            | AstKind::Class(_)
-            | AstKind::VariableDeclaration(_)
-            | AstKind::MethodDefinition(_)
-            | AstKind::PropertyDefinition(_)
-            | AstKind::TSInterfaceDeclaration(_)
-            | AstKind::TSTypeAliasDeclaration(_)
-            | AstKind::TSEnumDeclaration(_)
-    );
-    let exported = cx.ancestors(node).any(|(_, k)| {
+    let decl_name = match cx.semantic.nodes().kind(node) {
+        AstKind::Function(f) => Some(f.id.as_ref().map(|i| i.name.as_str())),
+        AstKind::Class(c) => Some(c.id.as_ref().map(|i| i.name.as_str())),
+        AstKind::VariableDeclaration(v) => {
+            Some(v.declarations.first().and_then(|d| d.id.get_binding_identifier()).map(|i| i.name.as_str()))
+        }
+        AstKind::MethodDefinition(_) | AstKind::PropertyDefinition(_) => Some(None),
+        AstKind::TSInterfaceDeclaration(i) => Some(Some(i.id.name.as_str())),
+        AstKind::TSTypeAliasDeclaration(t) => Some(Some(t.id.name.as_str())),
+        AstKind::TSEnumDeclaration(e) => Some(Some(e.id.name.as_str())),
+        _ => None,
+    };
+    let Some(decl_name) = decl_name else { return false };
+    let exported_inline = cx.ancestors(node).any(|(_, k)| {
         matches!(k, AstKind::ExportNamedDeclaration(_) | AstKind::ExportDeclaration(_) | AstKind::ExportDefaultDeclaration(_))
     });
-    declaration && !exported
+    let exported_by_name = decl_name.is_some_and(|name| {
+        cx.nodes().any(|n| match n.kind() {
+            AstKind::ExportNamedDeclaration(e) => e.specifiers.iter().any(|s| s.local.name() == name),
+            _ => false,
+        })
+    });
+    !exported_inline && !exported_by_name
 }
