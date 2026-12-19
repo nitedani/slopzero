@@ -376,28 +376,6 @@ impl Dependencies {
         deps
     }
 
-    pub fn observe(&mut self, program: &Program, context: &Context, case: &Case) {
-        let file = context.body.file(program);
-        for (_, child) in &case.calls {
-            self.read(file, child.body.file(program));
-        }
-        for access in case.accesses.values() {
-            if let Some(Place(Root::Module(owner), _)) = &access.place {
-                self.read(file, *owner);
-            }
-        }
-        // A callback can be passed as a property and inspected for an accessor or
-        // escaping writes without being called. Its numeric function ID alone is insufficient.
-        for value in context.args.values().chain(context.heap.values().map(|v| &v.value)) {
-            if let Value::Function(id, _) = value {
-                self.read(file, program.calls.functions[*id].0);
-            }
-        }
-        for &source in &case.inspected {
-            self.read(file, source.file(program));
-        }
-    }
-
     /// Build a file/function mapping between `old` and `program` and collect every file
     /// whose source, resolution, types, roots, or entry conditions changed.
     pub(super) fn changes(program: &Program, old: &Program) -> Option<Changes> {

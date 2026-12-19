@@ -27,6 +27,16 @@ impl Projects {
         counts
     }
 
+    /// Whether `path` was type-checked during this pass (so its `type_errors_for` counts are
+    /// complete even when empty).
+    pub(crate) fn has_checked_type_errors(&self, path: &RepoPath) -> bool {
+        self.oracle
+            .projects
+            .values()
+            .chain(self.lint.projects.values())
+            .any(|saved| saved.key.lint_files.binary_search(path).is_ok() || saved.key.lint_files.iter().any(|p| p == path))
+    }
+
     /// Map each known file path to its `tsconfig.json` project key so batched verification waves
     /// compile one TypeScript project per wave instead of straddling multiple projects.
     pub(crate) fn project_keys(&self) -> BTreeMap<RepoPath, String> {

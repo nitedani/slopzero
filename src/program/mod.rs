@@ -519,7 +519,7 @@ fn build_from_checked<E>(
                     Run::Program(run) | Run::LocalAndProgram(_, run) => {
                         if let (Some(base), Some(ctx)) = (prev, dirty_proof_ctx.as_ref())
                             && let Some(cached) = base.program_rule_findings.get(rule.id)
-                            && ctx.can_reuse(rule.id, cached)
+                            && ((mode == RebuildMode::Semantic && is_study_proof_rule(rule.id)) || ctx.can_reuse(rule.id, cached))
                         {
                             return Some((rule.id, Arc::clone(cached)));
                         }

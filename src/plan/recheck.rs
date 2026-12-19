@@ -495,12 +495,13 @@ impl<'a> Judge<'a> {
         Self { base, policy, visible, raw: keys, delta_targets: Vec::new(), prior_ts_cache: std::sync::Mutex::new(BTreeMap::new()) }
     }
 
-    /// Return all TypeScript diagnostic codes in `after` that exceed the true baseline
-    /// error count for `path`. When `self.base.checker` has fewer errors than `after` (for
-    /// example because `path` was not type-checked in `--diff` mode or came from a different
-    /// tsconfig group), lazily check unmodified `self.base.snapshot` once and cache it so a
-    /// pre-existing TS error can never masquerade as a regression or poison end-state bisection.
-    fn new_ts_errors(&self, path: &crate::model::RepoPath, after: &BTreeMap<u32, usize>) -> Vec<u32> {
+    /// Return all TypeScript diagnostic codes in `after` that exceed the baseline error count for
+    /// `path`. Files already type-checked in `self.base.checker` use that cached baseline directly
+    /// (avoiding per-candidate `tsrs` rebuilds when a patch introduces a real error). When `path`
+    /// was never type-checked in `self.base.checker`, or when `verify_unmodified` is set (an
+    /// untouched importer unexpectedly failing in end-state verification), lazily check unmodified
+    /// `self.base.snapshot` once and cache it so a pre-existing error never poisons bisection.
+    fn new_ts_errors(&self, path: &crate::model::RepoPath, after: &BTreeMap<u32, usize>, verify_unmodified: bool) -> Vec<u32> {
         if after.is_empty() {
             return Vec::new();
         }
@@ -511,6 +512,7 @@ impl<'a> Judge<'a> {
         let prior = self.prior_ts_cache.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
         let true_prior = match prior {
             Some(map) => map,
+            None if !verify_unmodified && self.base.checker.has_checked_type_errors(path) => cached,
             None => {
                 let mut merged = cached;
                 if let Some(fid) = self.base.file(path)
@@ -528,9 +530,16 @@ impl<'a> Judge<'a> {
     }
 
     pub fn with_delta_targets(mut self, reported: &[crate::diff::Reported]) -> Self {
-        self.delta_targets =
-            reported.iter().filter(|r| matches!(r.finding.rule.rule().run, Run::Delta(_))).map(|r| r.finding.clone()).collect();
+        self.delta_targets = reported
+            .iter()
+            .filter(|r| matches!(r.finding.rule.name(), "bolted-on-parameter" | "complexity-regression"))
+            .map(|r| r.finding.clone())
+            .collect();
         self
+    }
+
+    fn touches_delta_target(&self, patch: &Patch) -> bool {
+        !self.delta_targets.is_empty() && patch.files.iter().any(|c| self.delta_targets.iter().any(|df| df.path == c.path))
     }
 
     pub fn judge(&self, patch: &Patch) -> Result<Checked, Blocker> {
@@ -682,7 +691,8 @@ impl<'a> Judge<'a> {
                     }
                 }
                 let after_type_errors = head.checker.type_errors_for(&facts.path);
-                for code in self.new_ts_errors(&facts.path, &after_type_errors) {
+                let unmodified = !changed_paths.contains(&facts.path);
+                for code in self.new_ts_errors(&facts.path, &after_type_errors, unmodified) {
                     early_regressions.push((facts.path.clone(), format!("new TS{code} type error in {}", facts.path)));
                 }
             }
@@ -843,7 +853,7 @@ impl<'a> Judge<'a> {
         let mut regressions = Vec::new();
         for &(_, path, _) in &analyzed {
             let after_type_errors = projects.type_errors_for(path);
-            for code in self.new_ts_errors(path, &after_type_errors) {
+            for code in self.new_ts_errors(path, &after_type_errors, false) {
                 regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
             }
         }
@@ -1003,7 +1013,7 @@ impl<'a> Judge<'a> {
         for item in ready {
             let mut regressions = Vec::new();
             let after_type_errors = projects.type_errors_for(item.path);
-            for code in self.new_ts_errors(item.path, &after_type_errors) {
+            for code in self.new_ts_errors(item.path, &after_type_errors, false) {
                 regressions.push((item.path.clone(), format!("new TS{code} type error in {}", item.path)));
             }
             let mut raw_after: Vec<Finding> = item.analysis.findings;
@@ -1278,7 +1288,7 @@ impl<'a> Judge<'a> {
         let Ok(after) = crate::front::oracle::type_errors_for_file(self.base, &snapshot, target_id) else {
             return false;
         };
-        !self.new_ts_errors(target, &after).is_empty()
+        !self.new_ts_errors(target, &after, true).is_empty()
     }
 
     /// 1-shot parallel TypeScript type-error pre-filter for a wave of cone-disjoint modify-only
@@ -1358,7 +1368,7 @@ impl<'a> Judge<'a> {
         for item in ready {
             'paths: for path in item.cone_paths {
                 let after = projects.type_errors_for(path);
-                if let Some(code) = self.new_ts_errors(path, &after).into_iter().next() {
+                if let Some(code) = self.new_ts_errors(path, &after, false).into_iter().next() {
                     out[item.slot].1 = Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
                     break 'paths;
                 }
@@ -1395,7 +1405,7 @@ impl<'a> Judge<'a> {
         let (projects, _) = crate::front::oracle::check_files_fast(self.base, &snapshot, self.policy, &changed_ids, &after_facts).ok()?;
         for &(_, path, _) in &modified {
             let after = projects.type_errors_for(path);
-            if let Some(code) = self.new_ts_errors(path, &after).into_iter().next() {
+            if let Some(code) = self.new_ts_errors(path, &after, false).into_iter().next() {
                 return Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
             }
         }
@@ -1412,7 +1422,7 @@ impl<'a> Judge<'a> {
         reported: &[crate::diff::Reported],
     ) -> Vec<(usize, Option<Result<FastChecked, Blocker>>)> {
         let mut results: Vec<(usize, Option<Result<FastChecked, Blocker>>)> = items.iter().map(|&(id, _, _)| (id, None)).collect();
-        if !self.delta_targets.is_empty() || items.is_empty() {
+        if items.is_empty() {
             return results;
         }
         struct ConeItem<'a> {
@@ -1441,7 +1451,7 @@ impl<'a> Judge<'a> {
             .par_iter()
             .enumerate()
             .map(|(slot, &(_, mv, patch))| {
-                if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED {
+                if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED || self.touches_delta_target(patch) {
                     return (slot, ConePrep::Skip);
                 }
                 if mv.mv.aims.is_empty() && mv.payoff.cyclic_files >= 0 {
@@ -1603,7 +1613,7 @@ impl<'a> Judge<'a> {
         for mut item in ready {
             for path in &item.cone_paths {
                 let after_type_errors = projects.type_errors_for(path);
-                for code in self.new_ts_errors(path, &after_type_errors) {
+                for code in self.new_ts_errors(path, &after_type_errors, false) {
                     item.regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
                 }
             }
@@ -1634,7 +1644,7 @@ impl<'a> Judge<'a> {
     /// Fast metadata check: whether a single move + patch can be judged by
     /// [`Self::try_judge_scoped_cone`] without a full `program::rebuild`.
     pub fn is_scoped_cone_move(&self, mv: &super::Scored, patch: &Patch, reported: &[crate::diff::Reported]) -> bool {
-        if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED || !self.delta_targets.is_empty() {
+        if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED || self.touches_delta_target(patch) {
             return false;
         }
         if mv.mv.aims.is_empty() && mv.payoff.cyclic_files >= 0 {
@@ -1673,7 +1683,7 @@ impl<'a> Judge<'a> {
         moves: &[&super::Scored],
         reported: &[crate::diff::Reported],
     ) -> Option<Result<FastChecked, Blocker>> {
-        if patch.files.is_empty() || moves.is_empty() || !self.delta_targets.is_empty() {
+        if patch.files.is_empty() || moves.is_empty() || self.touches_delta_target(patch) {
             return None;
         }
         for mv in moves {
@@ -1866,7 +1876,7 @@ impl<'a> Judge<'a> {
 
         for path in &cone_paths {
             let after_type_errors = projects.type_errors_for(path);
-            for code in self.new_ts_errors(path, &after_type_errors) {
+            for code in self.new_ts_errors(path, &after_type_errors, false) {
                 regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
             }
         }
@@ -3935,5 +3945,77 @@ mod tests {
             "expected TS type error regression in src/shared.ts, got {:?}",
             bad_new.regressions
         );
+    }
+
+    #[test]
+    fn delta_targets_only_gate_touched_files_and_ignore_pr_oversized() {
+        use super::super::patch::{FileOp, Patch};
+        use super::super::{Move, MoveKind, Payoff, Proof, Scored};
+        let a_src = "import { y } from './b'\nexport const z: number = 1\nexport function x(): number { return y() }\n";
+        let b_src = "import { z } from './a'\nexport function y(): number { return z }\n";
+        let c_src = "export function unrelated(x: number): number { return x }\n";
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{"name":"app","private":true,"main":"src/a.ts"}"#),
+            ("tsconfig.json", r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"bundler"}}"#),
+            ("src/a.ts", a_src),
+            ("src/b.ts", b_src),
+            ("src/c.ts", c_src),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+        let gated = crate::gate::gate(&program, raw.clone(), &policy);
+        let mut reported = crate::diff::full_scan(&program, gated, &policy);
+        let cycle_aim = reported.iter().position(|r| r.finding.rule.name() == "module-cycle").expect("module-cycle finding");
+        let base_finding = reported[cycle_aim].finding.clone();
+        let make_delta = |rule_id: &str, path: &str| {
+            let rule = crate::rules::RULES.iter().copied().find(|r| r.id == rule_id).expect("rule exists");
+            let mut f = base_finding.clone();
+            f.rule = crate::finding::RuleId::of(rule);
+            f.path = RepoPath::new(path);
+            crate::diff::Reported { finding: f, priority: crate::rules::Priority::P2, status: crate::finding::Status::New, base_measure: 0 }
+        };
+        // `pr-oversized` and an unrelated `bolted-on-parameter` on `src/c.ts` must not disable
+        // ScopedCone for a patch touching `src/a.ts` + `src/b.ts`.
+        reported.push(make_delta("pr-oversized", "src/a.ts"));
+        reported.push(make_delta("bolted-on-parameter", "src/c.ts"));
+        let judge = super::Judge::at(&program, &policy, raw.clone()).with_delta_targets(&reported);
+        let mv = Scored {
+            mv: Move {
+                kind: MoveKind::BreakCycle,
+                edits: Vec::new(),
+                aims: vec![cycle_aim],
+                proof: Proof::Acyclic { before: 2, after: 0, searched: 1, exhaustive: true },
+                steps: Vec::new(),
+                text: None,
+            },
+            clears: vec![cycle_aim],
+            payoff: Payoff { cyclic_files: -2, ..Default::default() },
+            touches: Vec::new(),
+            carries: Vec::new(),
+            explanation: String::new(),
+        };
+        let patch = Patch::from_ops(
+            &snapshot,
+            vec![
+                FileOp::Create(RepoPath::new("src/shared.ts"), "export const z: number = 1\n".into()),
+                FileOp::Replace(
+                    RepoPath::new("src/a.ts"),
+                    0..a_src.len(),
+                    "import { y } from './b'\nexport function x(): number { return y() }\n".into(),
+                ),
+                FileOp::Replace(
+                    RepoPath::new("src/b.ts"),
+                    0..b_src.len(),
+                    "import { z } from './shared'\nexport function y(): number { return z }\n".into(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(judge.is_scoped_cone_move(&mv, &patch, &reported));
+
+        // A `bolted-on-parameter` on `src/a.ts` (touched by `patch`) must fall back off ScopedCone.
+        reported.push(make_delta("bolted-on-parameter", "src/a.ts"));
+        let judge_touched = super::Judge::at(&program, &policy, raw).with_delta_targets(&reported);
+        assert!(!judge_touched.is_scoped_cone_move(&mv, &patch, &reported));
     }
 }

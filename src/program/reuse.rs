@@ -190,4 +190,18 @@ mod tests {
         let removed = same_as_cold(&changed, &read());
         assert_eq!(types(&base, "index.ts"), types(&removed, "index.ts"));
     }
+
+    #[test]
+    fn callback_edit_invalidates_only_its_context_not_unrelated_helper_callers() {
+        let helper = ("helper.ts", "export function run(fn: () => string | null): number { const v = fn(); return v ? v.length : 0 }\n");
+        let other = ("other.ts", "import { run } from './helper'\nexport function keep() { return run(() => 'ok') }\n");
+        let caller_a = ("caller.ts", "import { run } from './helper'\nexport function check() { return run(() => 'hi') }\n");
+        let caller_b = ("caller.ts", "import { run } from './helper'\nexport function check() { return run(() => null) }\n");
+        let base_snap = Snapshot::from_texts(&[helper, other, caller_a]);
+        let (base, _) = build(&base_snap, &policy(&base_snap)).unwrap();
+        let next_snap = Snapshot::from_texts(&[helper, other, caller_b]);
+        let warm = same_as_cold(&base, &next_snap);
+        assert!(shared(&base, &warm, "other.ts"));
+        assert!(shared(&base, &warm, "helper.ts"));
+    }
 }

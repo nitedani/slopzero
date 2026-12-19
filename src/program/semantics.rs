@@ -9,8 +9,8 @@ use crate::finding::Span;
 use crate::flow::platform::Returns;
 use crate::flow::{interp, query};
 use crate::model::{
-    Accessor, AllocKind, BinOp, BlockId, CalleeRef, Const, Effects, FunctionId, Invoked, Key, Local, MutationKind, Op, Program, Summary,
-    Term, Test, TyTag, UnOp,
+    Accessor, AllocKind, BinOp, BlockId, CalleeRef, Const, Effects, FileId, FunctionId, Invoked, Key, Local, MutationKind, Op, Program,
+    Summary, Term, Test, TyTag, UnOp,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -504,24 +504,54 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     if let (Some(old), Some(ch)) = (previous, &changes)
         && dirty.len() < program.files.len()
     {
+        // Context-level invalidation: drop only cached contexts whose own body, inputs, heap,
+        // inspected callbacks, module accesses, or transitive callees touch a dirty file, keeping
+        // unrelated callers of shared helpers (e.g. `assert`) warm across incremental rebuilds.
+        let mut dirty_old: BTreeSet<FileId> = ch.dirty_old.clone();
+        for (old_file, mapped) in ch.map.old_to_new_file.iter().enumerate() {
+            if mapped.is_none_or(|nf| dirty.contains(&nf)) {
+                dirty_old.insert(old_file);
+            }
+        }
+        let entries: Vec<(&Arc<Context>, &Arc<Case>)> = old.calls.semantics.cases.iter().collect();
+        let index_of: HashMap<&Arc<Context>, usize> = entries.iter().enumerate().map(|(i, &(ctx, _))| (ctx, i)).collect();
+        let mut callers: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+        let mut dead = vec![false; entries.len()];
+        let mut queue = Vec::new();
+        for (idx, &(ctx, case)) in entries.iter().enumerate() {
+            if context_touches_dirty(old, ctx, case, &dirty_old) {
+                dead[idx] = true;
+                queue.push(idx);
+            }
+            for (_, child) in &case.calls {
+                if let Some(&child_idx) = index_of.get(child) {
+                    callers[child_idx].push(idx);
+                }
+            }
+        }
+        while let Some(d) = queue.pop() {
+            for &caller_idx in &callers[d] {
+                if !dead[caller_idx] {
+                    dead[caller_idx] = true;
+                    queue.push(caller_idx);
+                }
+            }
+        }
         if ch.map.identity {
-            // The entire projected context is the key. A changed input therefore misses,
-            // and the reachability pass below withdraws the obsolete context.
-            model.cases = old.calls.semantics.cases.clone();
-            model.cases.retain(|context, _| !dirty.contains(&context.body.file(program)));
+            for (idx, &(ctx, case)) in entries.iter().enumerate() {
+                if !dead[idx] {
+                    model.cases.insert(ctx.clone(), case.clone());
+                }
+            }
         } else {
-            let entries: Vec<(&Arc<Context>, &Arc<Case>)> = old.calls.semantics.cases.iter().collect();
-            let mapped: Vec<_> = entries
+            let live: Vec<(usize, &Arc<Context>, &Arc<Case>)> =
+                entries.iter().enumerate().filter(|&(i, _)| !dead[i]).map(|(i, &(ctx, case))| (i, ctx, case)).collect();
+            let mapped: Vec<_> = live
                 .par_chunks(256)
                 .flat_map_iter(|chunk| {
                     let mut ctx_cache: BTreeMap<usize, Arc<Context>> = BTreeMap::new();
                     let mut local_out = Vec::with_capacity(chunk.len());
-                    for &(old_ctx, old_case) in chunk {
-                        let Some(new_body) = ch.map.body(old_ctx.body) else { continue };
-                        let file = new_body.file(program);
-                        if dirty.contains(&file) {
-                            continue;
-                        }
+                    for &(idx, old_ctx, old_case) in chunk {
                         let ptr = Arc::as_ptr(old_ctx) as usize;
                         let mapped_ctx = if let Some(cached) = ctx_cache.get(&ptr) {
                             Some(cached.clone())
@@ -533,27 +563,35 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
                             })
                         };
                         if let (Some(new_ctx), Some(new_case)) = (mapped_ctx, ch.map.case(old_case, &mut ctx_cache)) {
-                            local_out.push(Ok((new_ctx, Arc::new(new_case))));
+                            local_out.push((idx, Some((new_ctx, Arc::new(new_case)))));
                         } else {
-                            local_out.push(Err(file));
+                            local_out.push((idx, None));
                         }
                     }
                     local_out
                 })
                 .collect();
-            let mut extra_dirty = BTreeSet::new();
-            for item in mapped {
-                match item {
-                    Ok((new_ctx, new_case)) => {
-                        model.cases.insert(new_ctx, new_case);
-                    }
-                    Err(file) => {
-                        extra_dirty.insert(file);
+            let mut failed_queue = Vec::new();
+            for &(idx, ref res) in &mapped {
+                if res.is_none() && !dead[idx] {
+                    dead[idx] = true;
+                    failed_queue.push(idx);
+                }
+            }
+            while let Some(d) = failed_queue.pop() {
+                for &caller_idx in &callers[d] {
+                    if !dead[caller_idx] {
+                        dead[caller_idx] = true;
+                        failed_queue.push(caller_idx);
                     }
                 }
             }
-            if !extra_dirty.is_empty() {
-                model.cases.retain(|context, _| !extra_dirty.contains(&context.body.file(program)));
+            for (idx, res) in mapped {
+                if !dead[idx]
+                    && let Some((new_ctx, new_case)) = res
+                {
+                    model.cases.insert(new_ctx, new_case);
+                }
             }
         }
     }
@@ -606,8 +644,7 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     }
     model.cases.retain(|c, _| reachable.contains(c));
     drop(reachable);
-    for (context, case) in &model.cases {
-        model.dependencies.observe(program, context, case);
+    for case in model.cases.values() {
         for (site, child) in &case.calls {
             if model.cases.get(child).is_none_or(|case| case.result.is_none() && case.thrown.is_none()) {
                 model.unresolved_exits.insert(*site);
@@ -620,6 +657,57 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         }
     }
     Solution { semantics: Arc::new(model), summaries }
+}
+
+fn root_touches_dirty(old: &Program, root: &Root, dirty_old: &BTreeSet<FileId>) -> bool {
+    match root {
+        Root::Module(f) => dirty_old.contains(f),
+        Root::Allocation(s, e) => dirty_old.contains(&s.body.file(old)) || e.is_some_and(|s| dirty_old.contains(&s.body.file(old))),
+        Root::Closure(id, e) => dirty_old.contains(&old.calls.functions[*id].0) || e.is_some_and(|s| dirty_old.contains(&s.body.file(old))),
+        Root::Global => false,
+    }
+}
+
+fn value_touches_dirty(old: &Program, val: &Value, dirty_old: &BTreeSet<FileId>) -> bool {
+    match val {
+        Value::Object(r) => root_touches_dirty(old, r, dirty_old),
+        Value::Function(id, e) => {
+            dirty_old.contains(&old.calls.functions[*id].0) || e.is_some_and(|s| dirty_old.contains(&s.body.file(old)))
+        }
+        _ => false,
+    }
+}
+
+fn context_touches_dirty(old: &Program, ctx: &Context, case: &Case, dirty_old: &BTreeSet<FileId>) -> bool {
+    if dirty_old.contains(&ctx.body.file(old))
+        || ctx.entry.is_some_and(|s| dirty_old.contains(&s.body.file(old)))
+        || ctx.enclosing.is_some_and(|s| dirty_old.contains(&s.body.file(old)))
+    {
+        return true;
+    }
+    if ctx.args.values().any(|v| value_touches_dirty(old, v, dirty_old)) {
+        return true;
+    }
+    if ctx.heap.0.iter().any(|(r, fields)| {
+        root_touches_dirty(old, r, dirty_old)
+            || fields
+                .values()
+                .any(|ver| value_touches_dirty(old, &ver.value, dirty_old) || dirty_old.contains(&ver.definition.body.file(old)))
+    }) {
+        return true;
+    }
+    if case.inspected.iter().any(|b| dirty_old.contains(&b.file(old))) {
+        return true;
+    }
+    if case.accesses.values().any(|a| {
+        a.place.as_ref().is_some_and(|p| root_touches_dirty(old, &p.0, dirty_old))
+            || value_touches_dirty(old, &a.receiver, dirty_old)
+            || value_touches_dirty(old, &a.version.value, dirty_old)
+            || dirty_old.contains(&a.version.definition.body.file(old))
+    }) {
+        return true;
+    }
+    case.calls.iter().any(|(_, child)| dirty_old.contains(&child.body.file(old)))
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
