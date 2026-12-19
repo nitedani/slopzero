@@ -88,6 +88,7 @@ mod stacked_retry;
 mod stale_comment_reference;
 mod state_accretion;
 mod state_explosion;
+mod state_machine_liveness;
 mod strictness_regression;
 pub mod suppression;
 mod suppression_added;
@@ -662,6 +663,8 @@ pub static RULES: &[&Rule] = &[
     &softened_failure::RULE,
     &proofs::SOURCEMAP_WRAPPER_OFFSET_DRIFT,
     &front::local::pack_bindings::SPARSE_ARRAY_HOLE,
+    &front::local::spec_model::INVARIANT_RULE,
+    &front::local::spec_model::LIVENESS_RULE,
     &speculative_option::RULE,
     &proofs::SPENT_THROTTLE_HANDLE,
     &front::local::mined_rules::SPREAD_CONCAT_THEN_ITERATE,
@@ -680,6 +683,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_tests::STANDALONE_EXPECT_OUTSIDE_TEST,
     &state_accretion::RULE,
     &state_explosion::RULE,
+    &state_machine_liveness::RULE,
     &flow_regex::STATEFUL_REGEX_LASTINDEX,
     &front::local::stateless_class::RULE,
     &flow_protocol::STREAM_PIPE_UNHANDLED_ERROR,

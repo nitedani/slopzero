@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 508 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 511 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 178 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 180 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 41 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -16,7 +16,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 16 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
-| contracts | 36 | `flag-parameter`, `optionality-regression`, `speculative-option` |
+| contracts | 37 | `flag-parameter`, `optionality-regression`, `speculative-option` |
 | readability | 40 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
 | integrity | 19 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
@@ -42,6 +42,8 @@ What one file's syntax, scopes and control flow show.
 | `object-assign-proto-hijack` | P1 | local | correctness | `Object.assign(target, src)` or `Object.defineProperties(target, src)` copying directly from `JSON.parse(...)` or an HTTP request body into a normal object without filtering `__proto__`/`constructor`/`prototype` or validating the schema |
 | `promise-all-partial-resource-leak` | P1 | local | correctness | `Promise.all(...)` allocating resources (files, connections, locks, temp dirs, browsers, servers) whose handles are only closed after `Promise.all` resolves: if any promise rejects, already-resolved resources leak |
 | `regexp-unescaped-dynamic-input` | P1 | local | correctness | `new RegExp(...)` interpolating a dynamic string (URL, path, prefix, host, name, key, word, delimiter) into a template or concatenation without escaping regex metacharacters |
+| `spec-invariant-violation` | P1 | local | correctness | A model-checked TypeScript specification (`*.tla.ts` or `@invariant`/`@always` annotated module) violates an invariant, action property, or throws a runtime error on a reachable counterexample trace |
+| `spec-liveness-violation` | P1 | local | correctness | A model-checked TypeScript specification (`*.tla.ts` or `@eventually`/`@fair`/`@noDeadlock` annotated module) violates a temporal liveness property or reaches a deadlock |
 | `repeated-branch-subexpression` | P4 | local | readability | The same non-trivial call expression repeated verbatim across every branch of an `if`/`else` |
 | `set-cookie-header-overwrite` | P1 | local | correctness | Calling `headers.set('set-cookie', ...)` overwrites all previously set `Set-Cookie` headers instead of appending |
 | `shallow-clone-nested-mutable` | P2 | local | correctness | A shallow clone (`{ ...orig }` or `Object.assign({}, orig)`) followed by mutating a nested property or collection in place, corrupting the original |
@@ -221,6 +223,7 @@ What the linked program shows: the call graph, clone classes, tests and what the
 | `near-duplicate` | P2 | shape | duplication | Functions of eight or more statements that share 80% of them |
 | `sibling-adapter-clone` | P2 | shape | duplication | Two packages or sibling directories with three or more files that pair by name (`claude-ask.ts` and `codex-ask.ts`) and share 60% or more of their code |
 | `stacked-retry` | P2 | local | errors | A retry loop or `retry(…)` callback around a function that already retries |
+| `state-machine-liveness` | P2 | shape | contracts | A transient state flag (`loading`, `busy`, `inFlight`, `locked`, ...) in a state machine can reach a state from which no sequence of transitions can ever reset it |
 | `test-app-source-import` | P2 | local | tests | An example, e2e or test app importing another package's `src/` by a relative path |
 | `data-clump` | P3 | shape | contracts | The same three parameters, by name and type, in a row in three or more functions of one package |
 | `duplicate-type-shape` | P3 | shape | duplication | An object type of four or more members declared again in another file |

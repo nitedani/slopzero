@@ -334,6 +334,22 @@ impl Diagram {
         assert_eq!(joined, region, "the variants must imply the invariant in both directions");
         result
     }
+
+    /// Pick one deterministic concrete assignment inside a non-empty region.
+    fn pick_point(&self, region: Id) -> Option<Vec<usize>> {
+        if region == EMPTY {
+            return None;
+        }
+        let mut point = vec![0usize; self.sizes.len()];
+        let mut cur = region;
+        while cur != ALL {
+            let node = &self.nodes[cur];
+            let v = node.children.iter().position(|&id| id != EMPTY)?;
+            point[node.level] = v;
+            cur = node.children[v];
+        }
+        Some(point)
+    }
 }
 
 /// A guarded overwrite is a relational product with equality on every untouched cell.
@@ -350,6 +366,13 @@ impl Step {
         let enabled = dd.combine(Op::Intersect, states, self.guard);
         let kept = dd.exists(enabled, &self.forget, &mut HashMap::new());
         dd.combine(Op::Intersect, kept, self.assignment)
+    }
+
+    /// Exact backward pre-image: all states satisfying `guard` that can reach `target` in one step.
+    fn preimage(&self, dd: &mut Diagram, target: Id) -> Id {
+        let hit = dd.combine(Op::Intersect, target, self.assignment);
+        let prev = dd.exists(hit, &self.forget, &mut HashMap::new());
+        dd.combine(Op::Intersect, prev, self.guard)
     }
 }
 
@@ -446,6 +469,124 @@ impl Machine {
         let region = self.dd.cube(&forbidden);
         let at = self.cuts.get(&cut).copied().unwrap_or(EMPTY);
         self.dd.combine(Op::Intersect, at, region) == EMPTY
+    }
+
+    fn condition_cube(&mut self, condition: &[(usize, usize)]) -> Id {
+        let mut cube = vec![None; self.dd.sizes.len()];
+        for &(i, value) in condition {
+            if cube[i].is_some_and(|prior| prior != value) {
+                return EMPTY;
+            }
+            cube[i] = Some(value);
+        }
+        self.dd.cube(&cube)
+    }
+
+    /// Exact one-step backward pre-image of `target` across all transitions.
+    pub fn pre(&mut self, target: Id) -> Id {
+        let mut out = EMPTY;
+        for step in &self.steps {
+            let p = step.preimage(&mut self.dd, target);
+            out = self.dd.combine(Op::Union, out, p);
+        }
+        out
+    }
+
+    /// Exact CTL `EF(target)` within `self.reachable`: reachable states that can eventually reach `target`.
+    pub fn ef(&mut self, target: Id) -> Id {
+        let mut states = self.dd.combine(Op::Intersect, self.reachable, target);
+        loop {
+            let prev = self.pre(states);
+            let within = self.dd.combine(Op::Intersect, prev, self.reachable);
+            let added = self.dd.combine(Op::Minus, within, states);
+            if added == EMPTY {
+                return states;
+            }
+            states = self.dd.combine(Op::Union, states, added);
+        }
+    }
+
+    /// Reachable states with no enabled outgoing transition.
+    pub fn deadlocks(&mut self) -> Id {
+        let has_next = self.pre(self.reachable);
+        self.dd.combine(Op::Minus, self.reachable, has_next)
+    }
+
+    /// Reachable states satisfying `condition` from which no path can ever leave `condition`
+    /// (violating `AG(condition -> EF !condition)`).
+    pub fn stuck_in(&mut self, condition: &[(usize, usize)]) -> Id {
+        let pred = self.condition_cube(condition);
+        let in_pred = self.dd.combine(Op::Intersect, self.reachable, pred);
+        if in_pred == EMPTY {
+            return EMPTY;
+        }
+        let outside = self.dd.combine(Op::Minus, self.reachable, pred);
+        let can_escape = self.ef(outside);
+        self.dd.combine(Op::Minus, in_pred, can_escape)
+    }
+
+    /// Whether a symbolic state set is non-empty.
+    pub fn has_states(&self, region: Id) -> bool {
+        region != EMPTY
+    }
+
+    /// Shortest concrete witness trace from an initial state to a state in `target`:
+    /// each element is `(concrete_state, cut_taken_to_enter_it)`.
+    pub fn shortest_trace(&mut self, target: Id) -> Option<Vec<(Vec<usize>, Option<usize>)>> {
+        if target == EMPTY || self.initial == EMPTY {
+            return None;
+        }
+        let mut layers = vec![self.initial];
+        let mut seen = self.initial;
+        let hit0 = self.dd.combine(Op::Intersect, self.initial, target);
+        let mut goal = if hit0 != EMPTY {
+            hit0
+        } else {
+            loop {
+                let frontier = *layers.last().unwrap();
+                let mut next = EMPTY;
+                for step in &self.steps {
+                    let img = step.image(&mut self.dd, frontier);
+                    next = self.dd.combine(Op::Union, next, img);
+                }
+                let added = self.dd.combine(Op::Minus, next, seen);
+                if added == EMPTY {
+                    return None;
+                }
+                layers.push(added);
+                seen = self.dd.combine(Op::Union, seen, added);
+                let hit = self.dd.combine(Op::Intersect, added, target);
+                if hit != EMPTY {
+                    break hit;
+                }
+            }
+        };
+        let mut cur = self.dd.pick_point(goal)?;
+        let mut trace = Vec::with_capacity(layers.len());
+        for depth in (1..layers.len()).rev() {
+            let cur_cube: Vec<Option<usize>> = cur.iter().copied().map(Some).collect();
+            let cur_id = self.dd.cube(&cur_cube);
+            let prev_layer = layers[depth - 1];
+            let mut found = None;
+            for step in &self.steps {
+                let pre = step.preimage(&mut self.dd, cur_id);
+                let cand = self.dd.combine(Op::Intersect, prev_layer, pre);
+                if cand != EMPTY
+                    && let Some(prev_state) = self.dd.pick_point(cand)
+                {
+                    found = Some((prev_state, step.cut));
+                    break;
+                }
+            }
+            let (prev_state, cut) = found?;
+            trace.push((cur, Some(cut)));
+            cur = prev_state;
+            goal = EMPTY;
+        }
+        let _ = goal;
+        trace.push((cur, None));
+        trace.reverse();
+        Some(trace)
     }
 
     /// Each maximal forbidden cube is a hyperedge. Its support cannot cross a product separator.
@@ -696,6 +837,97 @@ mod tests {
                 for state in expected {
                     assert!(!m.implies(i, &[(0, state[0]), (1, state[1]), (2, state[2])]));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_liveness_deadlocks_and_shortest_trace_match_concrete_bfs() {
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+        for seed in 1u32..=64 {
+            let mut rng = seed.wrapping_mul(2654435761);
+            let mut sample = |n: u32| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                (rng >> 16) as usize % n as usize
+            };
+            let sizes = [2usize, 3, 2];
+            let mut m = Machine::new(sizes.to_vec());
+            m.start(&[Some(0), Some(0), Some(0)]);
+            let mut transitions = Vec::new();
+            for cut in 1..=6 {
+                let read = sample(3);
+                let write = sample(3);
+                let enabled = sample(sizes[read] as u32);
+                let value = (sample(3) != 0).then(|| sample(sizes[write] as u32));
+                let step = Transition { enabled: vec![(read, enabled)], writes: vec![(write, value)], cut };
+                m.step(step.clone());
+                transitions.push(step);
+            }
+            m.solve();
+
+            // Exhaustive concrete BFS + adjacency graph.
+            let start = [0usize; 3];
+            let mut dist: BTreeMap<[usize; 3], usize> = BTreeMap::from([(start, 0)]);
+            let mut adj: BTreeMap<[usize; 3], Vec<([usize; 3], usize)>> = BTreeMap::new();
+            let mut q = VecDeque::from([start]);
+            while let Some(s) = q.pop_front() {
+                let d = dist[&s];
+                let entry = adj.entry(s).or_default();
+                for step in &transitions {
+                    if !step.enabled.iter().all(|&(i, v)| s[i] == v) {
+                        continue;
+                    }
+                    let (i, val) = step.writes[0];
+                    for v in 0..sizes[i] {
+                        if val.is_some_and(|x| x != v) {
+                            continue;
+                        }
+                        let mut next = s;
+                        next[i] = v;
+                        entry.push((next, step.cut));
+                        if let std::collections::btree_map::Entry::Vacant(e) = dist.entry(next) {
+                            e.insert(d + 1);
+                            q.push_back(next);
+                        }
+                    }
+                }
+            }
+            let concrete_deadlocks: BTreeSet<[usize; 3]> = dist.keys().copied().filter(|s| adj.get(s).is_none_or(Vec::is_empty)).collect();
+            let sym_deadlocks = m.deadlocks();
+            assert_eq!(m.dd.count(sym_deadlocks, &[0, 1, 2]).as_u64(), Some(concrete_deadlocks.len() as u64));
+
+            // Check `stuck_in([(0, 1)])`: reachable states with cell 0 == 1 that can never reach cell 0 == 0.
+            let mut can_reach_zero: BTreeSet<[usize; 3]> = dist.keys().copied().filter(|s| s[0] == 0).collect();
+            loop {
+                let before = can_reach_zero.len();
+                for (&s, edges) in &adj {
+                    if edges.iter().any(|(n, _)| can_reach_zero.contains(n)) {
+                        can_reach_zero.insert(s);
+                    }
+                }
+                if can_reach_zero.len() == before {
+                    break;
+                }
+            }
+            let concrete_stuck: BTreeSet<[usize; 3]> = dist.keys().copied().filter(|s| s[0] == 1 && !can_reach_zero.contains(s)).collect();
+            let sym_stuck = m.stuck_in(&[(0, 1)]);
+            assert_eq!(m.dd.count(sym_stuck, &[0, 1, 2]).as_u64(), Some(concrete_stuck.len() as u64));
+
+            // Check `shortest_trace` returns a valid, strictly shortest path.
+            if let Some(trace) = m.shortest_trace(sym_stuck) {
+                let min_dist = concrete_stuck.iter().map(|s| dist[s]).min().unwrap();
+                assert_eq!(trace.len() - 1, min_dist, "seed {seed}: trace not shortest");
+                assert_eq!(trace[0], (start.to_vec(), None));
+                let last: [usize; 3] = trace.last().unwrap().0.as_slice().try_into().unwrap();
+                assert!(concrete_stuck.contains(&last));
+                for pair in trace.windows(2) {
+                    let prev: [usize; 3] = pair[0].0.as_slice().try_into().unwrap();
+                    let next: [usize; 3] = pair[1].0.as_slice().try_into().unwrap();
+                    let cut = pair[1].1.unwrap();
+                    assert!(adj[&prev].contains(&(next, cut)), "seed {seed}: invalid step {prev:?} --{cut}--> {next:?}");
+                }
+            } else {
+                assert!(concrete_stuck.is_empty());
             }
         }
     }

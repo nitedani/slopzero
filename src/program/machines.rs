@@ -228,6 +228,107 @@ impl MachineIndex {
         }
         machine.solve_guarded(&open, &sites, self.families.get(&owner))
     }
+
+    /// Closed transient boolean slots (starting `false`, with both set and reset transitions)
+    /// that can reach a state from which no transition sequence can ever reset them back to `false`.
+    pub fn stuck_slots(&self, program: &Program, owner: Owner) -> Vec<StuckSlot> {
+        let (file, m) = owner;
+        let machine = &program.files[file].machines[m];
+        if machine.kind == MachineKind::ObjectType || machine.coarse || machine.batches.is_empty() {
+            return Vec::new();
+        }
+        let mut open: Vec<_> = machine.slots.iter().map(|s| s.open).collect();
+        let sites = machine.constructed.clone();
+        let facts = &program.files[file];
+        if machine.kind == MachineKind::Class {
+            let Some(i) = machine.declared(program, file) else { return Vec::new() };
+            let outside = program.roots.contains(&file) || program.templated[file] || program.liveness[file] == Liveness::Unknown;
+            let exported = outside && !facts.types[i].exported_as.is_empty();
+            let public = exported || program.profile(&facts.path) == Profile::Library || program.implementers.contains_key(&(file, i));
+            for (slot, opened) in machine.slots.iter().zip(&mut open) {
+                *opened |= public && !slot.name.starts_with('#');
+            }
+        }
+        for edge in self.participants(owner) {
+            if !matches!(edge.role, UseRole::Escape | UseRole::Mutate) {
+                continue;
+            }
+            for (slot, opened) in machine.slots.iter().zip(&mut open) {
+                *opened |= !slot.name.starts_with('#') && (edge.field.is_empty() || edge.field == slot.name);
+            }
+        }
+        let candidates: Vec<usize> = machine
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| {
+                !open[i]
+                    && s.domain == SlotDomain::Bool
+                    && s.start.as_slice() == [SlotValue::False]
+                    && is_transient_flag_name(&s.name)
+                    && machine.batches.iter().any(|b| b.writes.contains(&(i, SlotValue::True)))
+                    && machine.batches.iter().any(|b| b.writes.contains(&(i, SlotValue::False)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut mdd = machine.build_mdd(&open, &sites, self.families.get(&owner));
+        mdd.solve();
+        let mut out = Vec::new();
+        for slot_idx in candidates {
+            let stuck = mdd.stuck_in(&[(slot_idx, 1)]);
+            if mdd.has_states(stuck)
+                && let Some(trace) = mdd.shortest_trace(stuck)
+            {
+                out.push(StuckSlot { slot: slot_idx, trace });
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StuckSlot {
+    pub slot: usize,
+    pub trace: Vec<(Vec<usize>, Option<usize>)>,
+}
+
+fn is_transient_flag_name(raw: &str) -> bool {
+    let lower = raw.trim_start_matches('#').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "loading"
+            | "isloading"
+            | "busy"
+            | "isbusy"
+            | "inflight"
+            | "isinflight"
+            | "locked"
+            | "islocked"
+            | "acquiring"
+            | "connecting"
+            | "isconnecting"
+            | "retrying"
+            | "isretrying"
+            | "running"
+            | "isrunning"
+            | "pending"
+            | "ispending"
+            | "flushing"
+            | "isflushing"
+            | "draining"
+            | "isdraining"
+            | "processing"
+            | "isprocessing"
+            | "saving"
+            | "issaving"
+            | "submitting"
+            | "issubmitting"
+            | "fetching"
+            | "isfetching"
+    )
 }
 
 impl StateMachine {
@@ -285,7 +386,7 @@ impl StateMachine {
         self.solve_guarded(open, sites, None)
     }
 
-    fn solve_guarded(&self, open: &[bool], sites: &[Vec<SlotValue>], family: Option<&super::relations::Family>) -> Vec<Group> {
+    fn build_mdd(&self, open: &[bool], sites: &[Vec<SlotValue>], family: Option<&super::relations::Family>) -> Machine {
         let sizes = self
             .slots
             .iter()
@@ -324,6 +425,11 @@ impl StateMachine {
         for (i, _) in open.iter().enumerate().filter(|(_, opened)| **opened) {
             machine.step(Transition { enabled: Vec::new(), writes: vec![(i, None)], cut: self.batches.len() + i + 1 });
         }
+        machine
+    }
+
+    fn solve_guarded(&self, open: &[bool], sites: &[Vec<SlotValue>], family: Option<&super::relations::Family>) -> Vec<Group> {
+        let mut machine = self.build_mdd(open, sites, family);
         machine.solve();
         let closed: Vec<_> = (0..open.len()).filter(|&i| !open[i]).collect();
         machine.factors(&closed).into_iter().map(Group::from).collect()

@@ -138,4 +138,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the compact interactive report and embeds the exact `--format json` payload gzip+base64-encoded inside `<script type="application/gzip+base64" id="slopzero-data-gz">`. Agents run one scan, hand the HTML report to the user, and decode the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [508 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [511 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

@@ -1073,6 +1073,7 @@ pub(crate) fn is_heavy_program_rule(rule_id: &str) -> bool {
             | "unmodified-loop-condition"
             // State-machine rules
             | "impossible-states"
+            | "state-machine-liveness"
             | "state-explosion"
             | "boolean-state-soup"
             | "exclusive-optional-fields"

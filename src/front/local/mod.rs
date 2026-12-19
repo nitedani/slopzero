@@ -99,6 +99,7 @@ pub mod sequential_await;
 pub mod side_effect_ternary;
 pub mod silent_guard;
 pub mod skipped_test;
+pub mod spec_model;
 pub mod stale_check_after_await;
 pub mod stale_parameter_doc;
 pub mod stateless_class;
