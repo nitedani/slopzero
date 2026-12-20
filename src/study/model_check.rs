@@ -1,12 +1,13 @@
 //! Native Rust bounded model checker for TypeScript specifications (`*.tla.ts` and
-//! `@invariant`/`@always`/`@eventually`/`@fair` annotated modules). Runs BFS state-space
-//! exploration with `@view` projection, `@symmetric` orbit canonicalization, `@constraint` /
-//! `@actionConstraint` pruning, runtime `TypeError`/`RangeError` detection, deadlock checks,
-//! and Tarjan-SCC temporal liveness (`@eventually` / `@fair`) with shortest lasso witnesses.
+//! `@invariant`/`@always`/`@eventually`/`@fair`/`@refines` annotated modules). Runs BFS
+//! state-space exploration with cross-file classes & helpers, `try`/`catch`/`finally`, `switch`,
+//! `async`/`await` + `Promise` + `setTimeout` interleaving, `@view` projection, `@symmetric` orbit
+//! canonicalization, `@constraint`/`@actionConstraint` pruning, `@refines` refinement checking,
+//! deadlock checks, and Tarjan-SCC temporal liveness with shortest counterexample / lasso traces.
 
 use crate::finding::Span;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ const MAX_INIT_STATES: usize = 4_096;
 const MAX_DOMAIN_VALUES: usize = 128;
 const MAX_ACTION_ARGS: usize = 512;
 const MAX_EVAL_STEPS: usize = 2_000;
+const MAX_PENDING_TASKS: usize = 8;
 const MAX_WALL_MS: u64 = 2_000;
 
 /// Ordered finite/special JS number so `Val` can be hashed and ordered deterministically.
@@ -78,8 +80,17 @@ pub enum Val {
     Str(String),
     Arr(Vec<Val>),
     Obj(BTreeMap<String, Val>),
+    Instance(String, BTreeMap<String, Val>),
     Set(BTreeSet<Val>),
     Map(BTreeMap<Val, Val>),
+    Promise(Box<PromiseVal>),
+    Regex(String, String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PromiseVal {
+    Resolved(Val),
+    Rejected(String),
 }
 
 impl Val {
@@ -93,7 +104,7 @@ impl Val {
             Self::Bool(b) => *b,
             Self::Num(JsNum(n)) => *n != 0.0 && !n.is_nan(),
             Self::Str(s) => !s.is_empty(),
-            Self::Arr(_) | Self::Obj(_) | Self::Set(_) | Self::Map(_) => true,
+            Self::Arr(_) | Self::Obj(_) | Self::Instance(_, _) | Self::Set(_) | Self::Map(_) | Self::Promise(_) | Self::Regex(_, _) => true,
         }
     }
 
@@ -129,7 +140,6 @@ impl Val {
         }
     }
 
-    /// Canonicalize `@symmetric` string literals by first-appearance order in deterministic traversal.
     fn canonicalize(&self, groups: &[Vec<String>], maps: &mut [HashMap<String, String>]) -> Self {
         match self {
             Self::Str(s) => {
@@ -143,24 +153,31 @@ impl Val {
                 Self::Str(s.clone())
             }
             Self::Arr(items) => Self::Arr(items.iter().map(|v| v.canonicalize(groups, maps)).collect()),
-            Self::Obj(fields) => {
-                let mut out = BTreeMap::new();
-                for (k, v) in fields {
-                    let nk = match Self::Str(k.clone()).canonicalize(groups, maps) {
-                        Self::Str(s) => s,
-                        _ => k.clone(),
-                    };
-                    out.insert(nk, v.canonicalize(groups, maps));
-                }
-                Self::Obj(out)
-            }
+            Self::Obj(fields) => Self::Obj(canonicalize_map(fields, groups, maps)),
+            Self::Instance(cls, fields) => Self::Instance(cls.clone(), canonicalize_map(fields, groups, maps)),
             Self::Set(items) => Self::Set(items.iter().map(|v| v.canonicalize(groups, maps)).collect()),
             Self::Map(entries) => {
                 Self::Map(entries.iter().map(|(k, v)| (k.canonicalize(groups, maps), v.canonicalize(groups, maps))).collect())
             }
+            Self::Promise(p) => match p.as_ref() {
+                PromiseVal::Resolved(v) => Self::Promise(Box::new(PromiseVal::Resolved(v.canonicalize(groups, maps)))),
+                PromiseVal::Rejected(s) => Self::Promise(Box::new(PromiseVal::Rejected(s.clone()))),
+            },
             other => other.clone(),
         }
     }
+}
+
+fn canonicalize_map(fields: &BTreeMap<String, Val>, groups: &[Vec<String>], maps: &mut [HashMap<String, String>]) -> BTreeMap<String, Val> {
+    let mut out = BTreeMap::new();
+    for (k, v) in fields {
+        let nk = match Val::Str(k.clone()).canonicalize(groups, maps) {
+            Val::Str(s) => s,
+            _ => k.clone(),
+        };
+        out.insert(nk, v.canonicalize(groups, maps));
+    }
+    out
 }
 
 fn format_num(n: f64) -> String {
@@ -195,15 +212,10 @@ impl fmt::Display for Val {
                 }
                 f.write_str("]")
             }
-            Self::Obj(fields) => {
-                f.write_str("{ ")?;
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{k}: {v}")?;
-                }
-                f.write_str(" }")
+            Self::Obj(fields) => format_fields(f, fields),
+            Self::Instance(cls, fields) => {
+                write!(f, "{cls}")?;
+                format_fields(f, fields)
             }
             Self::Set(items) => {
                 f.write_str("Set{")?;
@@ -225,8 +237,24 @@ impl fmt::Display for Val {
                 }
                 f.write_str("}")
             }
+            Self::Promise(p) => match p.as_ref() {
+                PromiseVal::Resolved(v) => write!(f, "Promise<{v}>"),
+                PromiseVal::Rejected(e) => write!(f, "Rejected<{e}>"),
+            },
+            Self::Regex(pat, flags) => write!(f, "/{pat}/{flags}"),
         }
     }
+}
+
+fn format_fields(f: &mut fmt::Formatter<'_>, fields: &BTreeMap<String, Val>) -> fmt::Result {
+    f.write_str("{ ")?;
+    for (i, (k, v)) in fields.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{k}: {v}")?;
+    }
+    f.write_str(" }")
 }
 
 #[derive(Clone, Debug)]
@@ -375,7 +403,7 @@ impl Domain {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnOp {
     Not,
     Neg,
@@ -383,7 +411,7 @@ pub enum UnOp {
     Typeof,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -400,9 +428,10 @@ pub enum BinOp {
     Or,
     Nullish,
     In,
+    Instanceof,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssignOp {
     Set,
     Add,
@@ -412,21 +441,24 @@ pub enum AssignOp {
     Rem,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LValue {
     Var(String),
+    This,
     Member(Box<LValue>, String),
     Index(Box<LValue>, Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Expr {
     Lit(Val),
     Var(String),
+    This,
     Array(Vec<ArrayItem>),
     Object(Vec<ObjEntry>),
     NewSet(Option<Box<Expr>>),
     NewMap(Option<Box<Expr>>),
+    NewInstance { class: String, args: Vec<Expr> },
     Member { obj: Box<Expr>, prop: String, optional: bool },
     Index { obj: Box<Expr>, idx: Box<Expr>, optional: bool },
     Unary(UnOp, Box<Expr>),
@@ -435,34 +467,46 @@ pub enum Expr {
     Call { callee: String, args: Vec<Expr> },
     Method { obj: Box<Expr>, name: String, args: Vec<Expr>, optional: bool },
     Arrow { params: Vec<String>, body: Vec<Stmt> },
+    Await(Box<Expr>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ArrayItem {
     Elem(Expr),
     Spread(Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjEntry {
     Prop(String, Expr),
     Computed(Expr, Expr),
     Spread(Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stmt {
     Let { name: String, init: Expr },
     Assign { target: LValue, op: AssignOp, value: Expr },
+    Delete(LValue),
     Expr(Expr),
     If { test: Expr, cons: Vec<Stmt>, alt: Vec<Stmt> },
+    Switch { disc: Expr, cases: Vec<(Option<Expr>, Vec<Stmt>)> },
     For { init: Option<Box<Stmt>>, test: Option<Expr>, update: Option<Box<Stmt>>, body: Vec<Stmt> },
     ForOf { var: String, iter: Expr, body: Vec<Stmt> },
     While { test: Expr, body: Vec<Stmt> },
+    Try { body: Vec<Stmt>, catch_var: Option<String>, catch_body: Vec<Stmt>, finally_body: Vec<Stmt> },
     Return(Option<Expr>),
     Throw(Expr),
     Break,
     Continue,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassSpec {
+    pub name: String,
+    pub fields: Vec<(String, Option<Expr>)>,
+    pub constructor: Option<FnSpec>,
+    pub methods: Vec<FnSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -479,6 +523,7 @@ pub struct FnSpec {
     pub span: Span,
     pub params: Vec<(String, Option<Domain>)>,
     pub body: Vec<Stmt>,
+    pub is_async: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,12 +535,14 @@ pub enum PropKind {
     Constraint,
     ActionConstraint,
     View,
+    Refines,
 }
 
 #[derive(Clone, Debug)]
 pub struct PropertySpec {
     pub kind: PropKind,
     pub func: FnSpec,
+    pub target: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -508,12 +555,14 @@ pub struct ActionSpec {
 pub struct SpecModule {
     pub vars: Vec<StateVar>,
     pub consts: Vec<(String, Expr)>,
+    pub classes: Vec<ClassSpec>,
     pub helpers: Vec<FnSpec>,
     pub actions: Vec<ActionSpec>,
     pub properties: Vec<PropertySpec>,
     pub symmetric_groups: Vec<Vec<String>>,
     pub check_deadlock: bool,
     pub strict_throws: bool,
+    pub refines_target: Option<Box<SpecModule>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,6 +571,7 @@ pub enum ViolationKind {
     CheckRuntimeError,
     ActionProperty,
     ActionRuntimeError,
+    Refinement,
     Liveness,
     Deadlock,
 }
@@ -550,7 +600,23 @@ pub struct CheckReport {
     pub violations: Vec<Violation>,
 }
 
-type State = Vec<Val>;
+/// Pending scheduled async task (`setTimeout`, `queueMicrotask`, `Promise.then`, or post-`await`
+/// continuation) stored inside each explored state so BFS explores all valid interleavings.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PendingTask {
+    id: usize,
+    is_microtask: bool,
+    label: String,
+    captured: BTreeMap<String, Val>,
+    body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct MachineState {
+    vars: Vec<Val>,
+    tasks: Vec<PendingTask>,
+    next_task_id: usize,
+}
 
 #[derive(Debug)]
 enum EvalFlow {
@@ -566,14 +632,20 @@ struct Env<'a> {
     module: &'a SpecModule,
     consts: &'a HashMap<String, Val>,
     var_index: &'a HashMap<String, usize>,
-    state: &'a mut State,
-    scopes: Vec<HashMap<String, Val>>,
+    state: &'a mut MachineState,
+    scopes: Vec<BTreeMap<String, Val>>,
+    this_stack: Vec<Val>,
     steps: usize,
 }
 
 impl<'a> Env<'a> {
-    fn new(module: &'a SpecModule, consts: &'a HashMap<String, Val>, var_index: &'a HashMap<String, usize>, state: &'a mut State) -> Self {
-        Self { module, consts, var_index, state, scopes: vec![HashMap::new()], steps: 0 }
+    fn new(
+        module: &'a SpecModule,
+        consts: &'a HashMap<String, Val>,
+        var_index: &'a HashMap<String, usize>,
+        state: &'a mut MachineState,
+    ) -> Self {
+        Self { module, consts, var_index, state, scopes: vec![BTreeMap::new()], this_stack: Vec::new(), steps: 0 }
     }
 
     fn tick(&mut self) -> Result<(), EvalFlow> {
@@ -588,12 +660,22 @@ impl<'a> Env<'a> {
             }
         }
         if let Some(&idx) = self.var_index.get(name) {
-            return Some(self.state[idx].clone());
+            return Some(self.state.vars[idx].clone());
         }
         if let Some(v) = self.consts.get(name) {
             return Some(v.clone());
         }
         None
+    }
+
+    fn capture_locals(&self) -> BTreeMap<String, Val> {
+        let mut out = BTreeMap::new();
+        for scope in &self.scopes {
+            for (k, v) in scope {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
     }
 
     fn bind_local(&mut self, name: String, val: Val) {
@@ -610,22 +692,60 @@ impl<'a> Env<'a> {
             }
         }
         if let Some(&idx) = self.var_index.get(name) {
-            self.state[idx] = val;
+            self.state.vars[idx] = val;
             return Ok(());
         }
         Err(EvalFlow::RuntimeTrap(format!("ReferenceError: {name} is not defined")))
     }
 
+    fn schedule_task(&mut self, is_microtask: bool, label: String, captured: BTreeMap<String, Val>, body: Vec<Stmt>) -> usize {
+        if self.state.tasks.len() >= MAX_PENDING_TASKS {
+            return 0;
+        }
+        let id = self.state.next_task_id;
+        self.state.next_task_id += 1;
+        self.state.tasks.push(PendingTask { id, is_microtask, label, captured, body });
+        id
+    }
+
     fn exec_block(&mut self, stmts: &[Stmt]) -> Result<(), EvalFlow> {
-        self.scopes.push(HashMap::new());
-        let res = (|| {
-            for stmt in stmts {
-                self.exec_stmt(stmt)?;
-            }
-            Ok(())
-        })();
+        self.scopes.push(BTreeMap::new());
+        let res = self.exec_seq(stmts);
         self.scopes.pop();
         res
+    }
+
+    /// Execute statements sequentially; if a top-level statement in an `async` action suspends
+    /// at `await`, schedule the remaining statements as an interleaved microtask continuation so
+    /// concurrent actions and timers can run before resumption.
+    fn exec_seq(&mut self, stmts: &[Stmt]) -> Result<(), EvalFlow> {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if let Some((bind_name, awaited)) = split_top_await(stmt) {
+                let awaited_val = self.eval_expr(awaited)?;
+                let resolved = match awaited_val {
+                    Val::Promise(p) => match *p {
+                        PromiseVal::Resolved(v) => v,
+                        PromiseVal::Rejected(msg) => return Err(EvalFlow::RuntimeTrap(format!("UnhandledPromiseRejection: {msg}"))),
+                    },
+                    other => other,
+                };
+                let rest = &stmts[i + 1..];
+                if !rest.is_empty() && self.this_stack.is_empty() {
+                    let mut cap = self.capture_locals();
+                    if let Some(name) = bind_name {
+                        cap.insert(name, resolved);
+                    }
+                    self.schedule_task(true, "resume await".to_owned(), cap, rest.to_vec());
+                    return Ok(());
+                }
+                if let Some(name) = bind_name {
+                    self.bind_local(name, resolved);
+                }
+                continue;
+            }
+            self.exec_stmt(stmt)?;
+        }
+        Ok(())
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<(), EvalFlow> {
@@ -640,6 +760,7 @@ impl<'a> Env<'a> {
                 let rhs = self.eval_expr(value)?;
                 self.assign(target, *op, rhs)
             }
+            Stmt::Delete(target) => self.delete_lvalue(target),
             Stmt::Expr(expr) => {
                 self.eval_expr(expr)?;
                 Ok(())
@@ -653,8 +774,41 @@ impl<'a> Env<'a> {
                     Ok(())
                 }
             }
+            Stmt::Switch { disc, cases } => {
+                let target = self.eval_expr(disc)?;
+                let mut matched = None;
+                let mut default_idx = None;
+                for (i, (test, _)) in cases.iter().enumerate() {
+                    match test {
+                        Some(e) => {
+                            if self.eval_expr(e)?.js_eq(&target) {
+                                matched = Some(i);
+                                break;
+                            }
+                        }
+                        None => default_idx = Some(i),
+                    }
+                }
+                if let Some(start) = matched.or(default_idx) {
+                    self.scopes.push(BTreeMap::new());
+                    let mut res = Ok(());
+                    for (_, body) in &cases[start..] {
+                        match self.exec_seq(body) {
+                            Ok(()) => {}
+                            Err(EvalFlow::Break) => break,
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    self.scopes.pop();
+                    return res;
+                }
+                Ok(())
+            }
             Stmt::For { init, test, update, body } => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(BTreeMap::new());
                 let res = (|| {
                     if let Some(init) = init {
                         self.exec_stmt(init)?;
@@ -690,7 +844,7 @@ impl<'a> Env<'a> {
                 };
                 for item in items {
                     self.tick()?;
-                    self.scopes.push(HashMap::from([(var.clone(), item)]));
+                    self.scopes.push(BTreeMap::from([(var.clone(), item)]));
                     let r = self.exec_block(body);
                     self.scopes.pop();
                     match r {
@@ -712,6 +866,24 @@ impl<'a> Env<'a> {
                 }
                 Ok(())
             }
+            Stmt::Try { body, catch_var, catch_body, finally_body } => {
+                let mut outcome = self.exec_block(body);
+                if let Err(EvalFlow::UserThrow(msg) | EvalFlow::RuntimeTrap(msg)) = &outcome
+                    && (!catch_body.is_empty() || catch_var.is_some())
+                {
+                    let mut frame = BTreeMap::new();
+                    if let Some(name) = catch_var {
+                        frame.insert(name.clone(), Val::Str(msg.clone()));
+                    }
+                    self.scopes.push(frame);
+                    outcome = self.exec_seq(catch_body);
+                    self.scopes.pop();
+                }
+                if !finally_body.is_empty() {
+                    self.exec_block(finally_body)?;
+                }
+                outcome
+            }
             Stmt::Return(expr) => {
                 let val = match expr {
                     Some(e) => self.eval_expr(e)?,
@@ -728,8 +900,43 @@ impl<'a> Env<'a> {
         }
     }
 
+    fn delete_lvalue(&mut self, target: &LValue) -> Result<(), EvalFlow> {
+        match target {
+            LValue::Member(base, prop) => {
+                let mut container = self.eval_lvalue(base)?;
+                match &mut container {
+                    Val::Obj(map) | Val::Instance(_, map) => {
+                        map.remove(prop);
+                        self.assign(base, AssignOp::Set, container)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            LValue::Index(base, idx_expr) => {
+                let idx = self.eval_expr(idx_expr)?;
+                let mut container = self.eval_lvalue(base)?;
+                match &mut container {
+                    Val::Obj(map) | Val::Instance(_, map) => {
+                        map.remove(&idx.to_key_string());
+                        self.assign(base, AssignOp::Set, container)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn assign(&mut self, target: &LValue, op: AssignOp, rhs: Val) -> Result<(), EvalFlow> {
         match target {
+            LValue::This => {
+                if let Some(top) = self.this_stack.last_mut() {
+                    *top = rhs;
+                    Ok(())
+                } else {
+                    Err(EvalFlow::RuntimeTrap("ReferenceError: invalid assignment to this".to_owned()))
+                }
+            }
             LValue::Var(name) => {
                 let next = if op == AssignOp::Set {
                     rhs
@@ -742,7 +949,7 @@ impl<'a> Env<'a> {
             LValue::Member(base, prop) => {
                 let mut container = self.eval_lvalue(base)?;
                 match &mut container {
-                    Val::Obj(map) => {
+                    Val::Obj(map) | Val::Instance(_, map) => {
                         let next = if op == AssignOp::Set {
                             rhs
                         } else {
@@ -762,7 +969,7 @@ impl<'a> Env<'a> {
                 let idx = self.eval_expr(idx_expr)?;
                 let mut container = self.eval_lvalue(base)?;
                 match &mut container {
-                    Val::Obj(map) => {
+                    Val::Obj(map) | Val::Instance(_, map) => {
                         let key = idx.to_key_string();
                         let next = if op == AssignOp::Set {
                             rhs
@@ -800,6 +1007,9 @@ impl<'a> Env<'a> {
 
     fn eval_lvalue(&mut self, lv: &LValue) -> Result<Val, EvalFlow> {
         match lv {
+            LValue::This => {
+                self.this_stack.last().cloned().ok_or_else(|| EvalFlow::RuntimeTrap("ReferenceError: this is undefined".into()))
+            }
             LValue::Var(name) => self.lookup(name).ok_or_else(|| EvalFlow::RuntimeTrap(format!("ReferenceError: {name} is not defined"))),
             LValue::Member(base, prop) => {
                 let obj = self.eval_lvalue(base)?;
@@ -817,6 +1027,7 @@ impl<'a> Env<'a> {
         self.tick()?;
         match expr {
             Expr::Lit(v) => Ok(v.clone()),
+            Expr::This => self.this_stack.last().cloned().ok_or_else(|| EvalFlow::RuntimeTrap("ReferenceError: this is undefined".into())),
             Expr::Var(name) => self.lookup(name).ok_or_else(|| EvalFlow::RuntimeTrap(format!("ReferenceError: {name} is not defined"))),
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -843,11 +1054,10 @@ impl<'a> Env<'a> {
                             let key = self.eval_expr(k)?.to_key_string();
                             out.insert(key, self.eval_expr(e)?);
                         }
-                        ObjEntry::Spread(e) => {
-                            if let Val::Obj(map) = self.eval_expr(e)? {
-                                out.extend(map);
-                            }
-                        }
+                        ObjEntry::Spread(e) => match self.eval_expr(e)? {
+                            Val::Obj(map) | Val::Instance(_, map) => out.extend(map),
+                            _ => {}
+                        },
                     }
                 }
                 Ok(Val::Obj(out))
@@ -884,6 +1094,39 @@ impl<'a> Env<'a> {
                 }
                 Ok(Val::Map(map))
             }
+            Expr::NewInstance { class, args } if class == "RegExp" => {
+                let pat = args.first().map(|a| self.eval_expr(a)).transpose()?.map_or_else(String::new, |v| v.to_key_string());
+                let flags = args.get(1).map(|a| self.eval_expr(a)).transpose()?.map_or_else(String::new, |v| v.to_key_string());
+                if crate::flow::regex::Regex::parse(&pat, &flags).is_none() {
+                    return Err(EvalFlow::RuntimeTrap(format!("SyntaxError: Invalid regular expression: /{pat}/{flags}")));
+                }
+                Ok(Val::Regex(pat, flags))
+            }
+            Expr::NewInstance { class, args } => {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for a in args {
+                    evaluated.push(self.eval_expr(a)?);
+                }
+                let cls = self
+                    .module
+                    .classes
+                    .iter()
+                    .find(|c| c.name == *class)
+                    .ok_or_else(|| EvalFlow::RuntimeTrap(format!("ReferenceError: {class} is not defined")))?;
+                let mut fields = BTreeMap::new();
+                for (fname, init) in &cls.fields {
+                    let v = match init {
+                        Some(e) => self.eval_expr(e)?,
+                        None => Val::Undefined,
+                    };
+                    fields.insert(fname.clone(), v);
+                }
+                self.this_stack.push(Val::Instance(cls.name.clone(), fields));
+                let ctor_res = if let Some(ctor) = &cls.constructor { self.call_fn(ctor, &evaluated).map(|_| ()) } else { Ok(()) };
+                let inst = self.this_stack.pop().unwrap_or(Val::Undefined);
+                ctor_res?;
+                Ok(inst)
+            }
             Expr::Member { obj, prop, optional } => {
                 let val = self.eval_expr(obj)?;
                 read_member(&val, prop, *optional)
@@ -908,7 +1151,14 @@ impl<'a> Env<'a> {
                             Val::Bool(_) => "boolean",
                             Val::Num(_) => "number",
                             Val::Str(_) => "string",
-                            Val::Null | Val::Arr(_) | Val::Obj(_) | Val::Set(_) | Val::Map(_) => "object",
+                            Val::Null
+                            | Val::Arr(_)
+                            | Val::Obj(_)
+                            | Val::Instance(_, _)
+                            | Val::Set(_)
+                            | Val::Map(_)
+                            | Val::Promise(_)
+                            | Val::Regex(_, _) => "object",
                         }
                         .to_owned(),
                     ),
@@ -927,6 +1177,21 @@ impl<'a> Env<'a> {
                     let l = self.eval_expr(lhs)?;
                     if matches!(l, Val::Null | Val::Undefined) { self.eval_expr(rhs) } else { Ok(l) }
                 }
+                BinOp::Instanceof => {
+                    let l = self.eval_expr(lhs)?;
+                    let cls_name = match rhs.as_ref() {
+                        Expr::Var(n) => n.as_str(),
+                        _ => "",
+                    };
+                    let ok = match &l {
+                        Val::Instance(c, _) => c == cls_name,
+                        Val::Arr(_) => cls_name == "Array",
+                        Val::Set(_) => cls_name == "Set",
+                        Val::Map(_) => cls_name == "Map",
+                        _ => false,
+                    };
+                    Ok(Val::Bool(ok))
+                }
                 _ => {
                     let l = self.eval_expr(lhs)?;
                     let r = self.eval_expr(rhs)?;
@@ -940,7 +1205,37 @@ impl<'a> Env<'a> {
                     self.eval_expr(alt)
                 }
             }
+            Expr::Await(inner) => match self.eval_expr(inner)? {
+                Val::Promise(p) => match *p {
+                    PromiseVal::Resolved(v) => Ok(v),
+                    PromiseVal::Rejected(msg) => Err(EvalFlow::RuntimeTrap(format!("UnhandledPromiseRejection: {msg}"))),
+                },
+                other => Ok(other),
+            },
             Expr::Call { callee, args } => {
+                if callee == "setTimeout" || callee == "queueMicrotask" {
+                    let is_micro = callee == "queueMicrotask";
+                    let cb = args.first().ok_or_else(|| EvalFlow::RuntimeTrap(format!("TypeError: {callee} requires callback")))?;
+                    let body = match cb {
+                        Expr::Arrow { body, .. } => body.clone(),
+                        Expr::Var(fn_name) => vec![Stmt::Expr(Expr::Call { callee: fn_name.clone(), args: Vec::new() })],
+                        _ => return Err(EvalFlow::RuntimeTrap(format!("TypeError: {callee} callback must be a function"))),
+                    };
+                    let cap = self.capture_locals();
+                    let label = if is_micro { "microtask".to_owned() } else { format!("timer#{}", self.state.next_task_id) };
+                    let id = self.schedule_task(is_micro, label, cap, body);
+                    return Ok(Val::num(id as f64));
+                }
+                if callee == "clearTimeout" {
+                    if let Some(arg) = args.first() {
+                        let id = self.eval_expr(arg)?.as_num();
+                        if !id.is_nan() && id >= 0.0 {
+                            let target = id as usize;
+                            self.state.tasks.retain(|t| t.id != target);
+                        }
+                    }
+                    return Ok(Val::Undefined);
+                }
                 let mut evaluated = Vec::with_capacity(args.len());
                 for a in args {
                     evaluated.push(self.eval_expr(a)?);
@@ -973,20 +1268,21 @@ impl<'a> Env<'a> {
     }
 
     fn call_fn(&mut self, func: &FnSpec, args: &[Val]) -> Result<Val, EvalFlow> {
-        let mut frame = HashMap::new();
+        let mut frame = BTreeMap::new();
         for ((param, _), val) in func.params.iter().zip(args.iter().chain(std::iter::repeat(&Val::Undefined))) {
             frame.insert(param.clone(), val.clone());
         }
         self.scopes.push(frame);
-        let res = (|| {
-            for stmt in &func.body {
-                self.exec_stmt(stmt)?;
-            }
-            Ok(Val::Undefined)
-        })();
+        let res = self.exec_seq(&func.body).map(|()| Val::Undefined);
         self.scopes.pop();
         match res {
-            Ok(v) | Err(EvalFlow::Return(v)) => Ok(v),
+            Ok(v) | Err(EvalFlow::Return(v)) => {
+                if func.is_async && !matches!(v, Val::Promise(_)) {
+                    Ok(Val::Promise(Box::new(PromiseVal::Resolved(v))))
+                } else {
+                    Ok(v)
+                }
+            }
             Err(e) => Err(e),
         }
     }
@@ -995,17 +1291,12 @@ impl<'a> Env<'a> {
         let Expr::Arrow { params, body } = arrow else {
             return Err(EvalFlow::RuntimeTrap("TypeError: callback is not a function".to_owned()));
         };
-        let mut frame = HashMap::new();
+        let mut frame = BTreeMap::new();
         for (param, val) in params.iter().zip(args.iter().chain(std::iter::repeat(&Val::Undefined))) {
             frame.insert(param.clone(), val.clone());
         }
         self.scopes.push(frame);
-        let res = (|| {
-            for stmt in body {
-                self.exec_stmt(stmt)?;
-            }
-            Ok(Val::Undefined)
-        })();
+        let res = self.exec_seq(body).map(|()| Val::Undefined);
         self.scopes.pop();
         match res {
             Ok(v) | Err(EvalFlow::Return(v)) => Ok(v),
@@ -1014,8 +1305,15 @@ impl<'a> Env<'a> {
     }
 
     fn eval_method(&mut self, obj_expr: &Expr, name: &str, args: &[Expr], optional: bool) -> Result<Val, EvalFlow> {
-        // Static namespaces: `Math.*`, `Object.*`, `Array.isArray`, `Number.*`.
         if let Expr::Var(ns) = obj_expr {
+            if ns == "Promise" {
+                let first = args.first().map(|a| self.eval_expr(a)).transpose()?.unwrap_or(Val::Undefined);
+                return match name {
+                    "resolve" => Ok(Val::Promise(Box::new(PromiseVal::Resolved(first)))),
+                    "reject" => Ok(Val::Promise(Box::new(PromiseVal::Rejected(first.to_key_string())))),
+                    _ => Err(EvalFlow::RuntimeTrap(format!("TypeError: Promise.{name} is not supported"))),
+                };
+            }
             if ns == "Math" {
                 let mut vs = Vec::with_capacity(args.len());
                 for a in args {
@@ -1035,9 +1333,11 @@ impl<'a> Env<'a> {
             if ns == "Object" {
                 let target = args.first().map(|a| self.eval_expr(a)).transpose()?.unwrap_or(Val::Undefined);
                 return match (name, target) {
-                    ("keys", Val::Obj(m)) => Ok(Val::Arr(m.into_keys().map(Val::Str).collect())),
-                    ("values", Val::Obj(m)) => Ok(Val::Arr(m.into_values().collect())),
-                    ("entries", Val::Obj(m)) => Ok(Val::Arr(m.into_iter().map(|(k, v)| Val::Arr(vec![Val::Str(k), v])).collect())),
+                    ("keys", Val::Obj(m) | Val::Instance(_, m)) => Ok(Val::Arr(m.into_keys().map(Val::Str).collect())),
+                    ("values", Val::Obj(m) | Val::Instance(_, m)) => Ok(Val::Arr(m.into_values().collect())),
+                    ("entries", Val::Obj(m) | Val::Instance(_, m)) => {
+                        Ok(Val::Arr(m.into_iter().map(|(k, v)| Val::Arr(vec![Val::Str(k), v])).collect()))
+                    }
                     _ => Err(EvalFlow::RuntimeTrap(format!("TypeError: Object.{name} failed"))),
                 };
             }
@@ -1045,9 +1345,36 @@ impl<'a> Env<'a> {
                 let target = args.first().map(|a| self.eval_expr(a)).transpose()?.unwrap_or(Val::Undefined);
                 return Ok(Val::Bool(matches!(target, Val::Arr(_))));
             }
+            // Namespace import call (`import * as M from './mod'` -> `M.foo(...)`).
+            let qualified = format!("{ns}.{name}");
+            if let Some(helper) = self.module.helpers.iter().find(|h| h.name == qualified) {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for a in args {
+                    evaluated.push(self.eval_expr(a)?);
+                }
+                return self.call_fn(helper, &evaluated);
+            }
         }
 
-        // Mutating methods on lvalues (`arr.push`, `arr.pop`, `arr.shift`, `set.add`, `set.delete`, `map.set`, `map.delete`).
+        // User-defined class instance method call (writes mutated `this` back to its lvalue!).
+        if let Some(lv) = expr_to_lvalue(obj_expr)
+            && let Ok(Val::Instance(cls_name, _)) = self.eval_lvalue(&lv)
+            && let Some(method) =
+                self.module.classes.iter().find(|c| c.name == cls_name).and_then(|c| c.methods.iter().find(|m| m.name == name))
+        {
+            let mut evaluated = Vec::with_capacity(args.len());
+            for a in args {
+                evaluated.push(self.eval_expr(a)?);
+            }
+            let receiver = self.eval_lvalue(&lv)?;
+            self.this_stack.push(receiver);
+            let res = self.call_fn(method, &evaluated);
+            let updated = self.this_stack.pop().unwrap_or(Val::Undefined);
+            self.assign(&lv, AssignOp::Set, updated)?;
+            return res;
+        }
+
+        // Mutating container methods on lvalues.
         if matches!(name, "push" | "pop" | "shift" | "unshift" | "add" | "delete" | "set" | "clear")
             && let Some(lv) = expr_to_lvalue(obj_expr)
         {
@@ -1081,10 +1408,7 @@ impl<'a> Env<'a> {
                     }
                     container.clone()
                 }
-                (Val::Set(s), "delete") => {
-                    let removed = vals.first().is_some_and(|v| s.remove(v));
-                    Val::Bool(removed)
-                }
+                (Val::Set(s), "delete") => Val::Bool(vals.first().is_some_and(|v| s.remove(v))),
                 (Val::Set(s), "clear") => {
                     s.clear();
                     Val::Undefined
@@ -1110,6 +1434,58 @@ impl<'a> Env<'a> {
         let target = self.eval_expr(obj_expr)?;
         if optional && matches!(target, Val::Null | Val::Undefined) {
             return Ok(Val::Undefined);
+        }
+        // Class method call on a non-lvalue expression (e.g. `new Foo().bar()`).
+        if let Val::Instance(ref cls_name, _) = target
+            && let Some(method) =
+                self.module.classes.iter().find(|c| c.name == *cls_name).and_then(|c| c.methods.iter().find(|m| m.name == name))
+        {
+            let mut evaluated = Vec::with_capacity(args.len());
+            for a in args {
+                evaluated.push(self.eval_expr(a)?);
+            }
+            self.this_stack.push(target);
+            let res = self.call_fn(method, &evaluated);
+            self.this_stack.pop();
+            return res;
+        }
+        // Promise `.then` / `.catch` scheduling as interleaved microtasks!
+        if let Val::Promise(p) = target {
+            match (p.as_ref(), name) {
+                (PromiseVal::Resolved(val), "then") => {
+                    if let Some(Expr::Arrow { params, body }) = args.first() {
+                        let mut cap = self.capture_locals();
+                        if let Some(param) = params.first() {
+                            cap.insert(param.clone(), val.clone());
+                        }
+                        self.schedule_task(true, "promise.then".to_owned(), cap, body.clone());
+                    }
+                    return Ok(Val::Promise(Box::new(PromiseVal::Resolved(Val::Undefined))));
+                }
+                (PromiseVal::Rejected(err), "catch") => {
+                    if let Some(Expr::Arrow { params, body }) = args.first() {
+                        let mut cap = self.capture_locals();
+                        if let Some(param) = params.first() {
+                            cap.insert(param.clone(), Val::Str(err.clone()));
+                        }
+                        self.schedule_task(true, "promise.catch".to_owned(), cap, body.clone());
+                    }
+                    return Ok(Val::Promise(Box::new(PromiseVal::Resolved(Val::Undefined))));
+                }
+                (PromiseVal::Rejected(err), "then") => {
+                    if let Some(Expr::Arrow { params, body }) = args.get(1) {
+                        let mut cap = self.capture_locals();
+                        if let Some(param) = params.first() {
+                            cap.insert(param.clone(), Val::Str(err.clone()));
+                        }
+                        self.schedule_task(true, "promise.onReject".to_owned(), cap, body.clone());
+                        return Ok(Val::Promise(Box::new(PromiseVal::Resolved(Val::Undefined))));
+                    }
+                    return Ok(Val::Promise(p));
+                }
+                (PromiseVal::Resolved(_), "catch") => return Ok(Val::Promise(p)),
+                _ => return Err(EvalFlow::RuntimeTrap(format!("TypeError: Promise.{name} is not a function"))),
+            }
         }
         match (target, name) {
             (Val::Arr(xs), "filter") => {
@@ -1228,6 +1604,29 @@ impl<'a> Env<'a> {
                 let p = args.first().map(|a| self.eval_expr(a)).transpose()?.map_or_else(String::new, |v| v.to_key_string());
                 Ok(Val::Bool(s.contains(&p)))
             }
+            (Val::Str(s), "repeat") => {
+                let n = args.first().map(|a| self.eval_expr(a)).transpose()?.map_or(0.0, |v| v.as_num());
+                if n.is_nan() || n < 0.0 || n > 1024.0 {
+                    return Err(EvalFlow::RuntimeTrap(format!("RangeError: Invalid count value: {n}")));
+                }
+                Ok(Val::Str(s.repeat(n as usize)))
+            }
+            (Val::Str(s), "split") => {
+                let sep = args.first().map(|a| self.eval_expr(a)).transpose()?.map_or_else(String::new, |v| v.to_key_string());
+                let parts = if sep.is_empty() {
+                    s.chars().map(|c| Val::Str(c.to_string())).collect()
+                } else {
+                    s.split(&sep).map(|p| Val::Str(p.to_owned())).collect()
+                };
+                Ok(Val::Arr(parts))
+            }
+            (Val::Regex(pat, flags), "test") => {
+                let input = args.first().map(|a| self.eval_expr(a)).transpose()?.map_or_else(String::new, |v| v.to_key_string());
+                let matched = crate::flow::regex::Regex::parse(&pat, &flags)
+                    .and_then(|re| re.test(&input))
+                    .ok_or_else(|| EvalFlow::RuntimeTrap(format!("SyntaxError: Unsupported regular expression: /{pat}/{flags}")))?;
+                Ok(Val::Bool(matched))
+            }
             (Val::Str(s), "slice") => {
                 let chars: Vec<char> = s.chars().collect();
                 let len = chars.len() as isize;
@@ -1243,8 +1642,17 @@ impl<'a> Env<'a> {
     }
 }
 
+fn split_top_await(stmt: &Stmt) -> Option<(Option<String>, &Expr)> {
+    match stmt {
+        Stmt::Let { name, init: Expr::Await(inner) } => Some((Some(name.clone()), inner)),
+        Stmt::Expr(Expr::Await(inner)) => Some((None, inner)),
+        _ => None,
+    }
+}
+
 fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
     match expr {
+        Expr::This => Some(LValue::This),
         Expr::Var(name) => Some(LValue::Var(name.clone())),
         Expr::Member { obj, prop, optional: false } => Some(LValue::Member(Box::new(expr_to_lvalue(obj)?), prop.clone())),
         Expr::Index { obj, idx, optional: false } => Some(LValue::Index(Box::new(expr_to_lvalue(obj)?), (**idx).clone())),
@@ -1261,11 +1669,13 @@ fn read_member(val: &Val, prop: &str, optional: bool) -> Result<Val, EvalFlow> {
                 Err(EvalFlow::RuntimeTrap(format!("TypeError: Cannot read properties of {val} (reading '{prop}')")))
             }
         }
-        Val::Obj(map) => Ok(map.get(prop).cloned().unwrap_or(Val::Undefined)),
+        Val::Obj(map) | Val::Instance(_, map) => Ok(map.get(prop).cloned().unwrap_or(Val::Undefined)),
         Val::Arr(xs) if prop == "length" => Ok(Val::num(xs.len() as f64)),
         Val::Str(s) if prop == "length" => Ok(Val::num(s.encode_utf16().count() as f64)),
         Val::Set(s) if prop == "size" => Ok(Val::num(s.len() as f64)),
         Val::Map(m) if prop == "size" => Ok(Val::num(m.len() as f64)),
+        Val::Regex(pat, _) if prop == "source" => Ok(Val::Str(pat.clone())),
+        Val::Regex(_, flags) if prop == "flags" => Ok(Val::Str(flags.clone())),
         _ => Ok(Val::Undefined),
     }
 }
@@ -1279,7 +1689,7 @@ fn read_index(val: &Val, idx: &Val, optional: bool) -> Result<Val, EvalFlow> {
                 Err(EvalFlow::RuntimeTrap(format!("TypeError: Cannot read properties of {val} (reading '{idx}')")))
             }
         }
-        Val::Obj(map) => Ok(map.get(&idx.to_key_string()).cloned().unwrap_or(Val::Undefined)),
+        Val::Obj(map) | Val::Instance(_, map) => Ok(map.get(&idx.to_key_string()).cloned().unwrap_or(Val::Undefined)),
         Val::Arr(xs) => {
             let n = idx.as_num();
             if n >= 0.0 && n.fract() == 0.0 { Ok(xs.get(n as usize).cloned().unwrap_or(Val::Undefined)) } else { Ok(Val::Undefined) }
@@ -1336,15 +1746,19 @@ fn eval_binary(op: BinOp, l: Val, r: Val) -> Val {
             _ => Val::Bool(l.as_num() >= r.as_num()),
         },
         BinOp::In => match r {
-            Val::Obj(m) => Val::Bool(m.contains_key(&l.to_key_string())),
+            Val::Obj(m) | Val::Instance(_, m) => Val::Bool(m.contains_key(&l.to_key_string())),
             _ => Val::Bool(false),
         },
-        BinOp::And | BinOp::Or | BinOp::Nullish => unreachable!("short-circuited"),
+        BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Instanceof => unreachable!("handled above"),
     }
 }
 
-fn format_state(module: &SpecModule, state: &State) -> String {
-    module.vars.iter().zip(state).map(|(v, val)| format!("{} = {val}", v.name)).collect::<Vec<_>>().join(", ")
+fn format_state(module: &SpecModule, state: &MachineState) -> String {
+    let mut base = module.vars.iter().zip(&state.vars).map(|(v, val)| format!("{} = {val}", v.name)).collect::<Vec<_>>().join(", ");
+    if !state.tasks.is_empty() {
+        base.push_str(&format!(" [{} pending]", state.tasks.len()));
+    }
+    base
 }
 
 fn format_call(name: &str, args: &[Val]) -> String {
@@ -1356,39 +1770,59 @@ fn format_call(name: &str, args: &[Val]) -> String {
     }
 }
 
-fn state_as_object(module: &SpecModule, state: &State) -> Val {
+fn state_as_object(module: &SpecModule, state: &MachineState) -> Val {
     let mut map = BTreeMap::new();
-    for (v, val) in module.vars.iter().zip(state) {
+    for (v, val) in module.vars.iter().zip(&state.vars) {
         map.insert(v.name.clone(), val.clone());
     }
     Val::Obj(map)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TaskShape {
+    is_microtask: bool,
+    label: String,
+    captured: BTreeMap<String, Val>,
+    body: Vec<Stmt>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StateKey {
+    vars: Vec<Val>,
+    task_shapes: Vec<TaskShape>,
 }
 
 fn state_key(
     module: &SpecModule,
     consts: &HashMap<String, Val>,
     var_index: &HashMap<String, usize>,
-    state: &State,
+    state: &MachineState,
     view: Option<&FnSpec>,
-) -> State {
-    let raw = if let Some(view_fn) = view {
+) -> StateKey {
+    let raw_vars = if let Some(view_fn) = view {
         let mut copy = state.clone();
         let mut env = Env::new(module, consts, var_index, &mut copy);
         match env.call_fn(view_fn, &[]) {
             Ok(v) => vec![v],
-            Err(_) => state.clone(),
+            Err(_) => state.vars.clone(),
         }
     } else {
-        state.clone()
+        state.vars.clone()
     };
+    let task_shapes: Vec<TaskShape> = state
+        .tasks
+        .iter()
+        .map(|t| TaskShape { is_microtask: t.is_microtask, label: t.label.clone(), captured: t.captured.clone(), body: t.body.clone() })
+        .collect();
     if module.symmetric_groups.is_empty() {
-        return raw;
+        return StateKey { vars: raw_vars, task_shapes };
     }
     let mut maps = vec![HashMap::new(); module.symmetric_groups.len()];
-    raw.iter().map(|v| v.canonicalize(&module.symmetric_groups, &mut maps)).collect()
+    let vars = raw_vars.iter().map(|v| v.canonicalize(&module.symmetric_groups, &mut maps)).collect();
+    StateKey { vars, task_shapes }
 }
 
-fn reconstruct_trace(module: &SpecModule, states: &[State], parent: &[Option<(usize, String)>], mut idx: usize) -> Vec<TraceStep> {
+fn reconstruct_trace(module: &SpecModule, states: &[MachineState], parent: &[Option<(usize, String)>], mut idx: usize) -> Vec<TraceStep> {
     let mut rev = Vec::new();
     loop {
         let summary = format_state(module, &states[idx]);
@@ -1430,34 +1864,85 @@ fn enumerate_action_args(action: &ActionSpec) -> Vec<Vec<Val>> {
     acc
 }
 
-/// Model-check a TypeScript specification module using native Rust BFS + Tarjan SCC liveness.
-pub fn check_spec(module: &SpecModule) -> CheckReport {
-    let started = Instant::now();
-    let deadline = Duration::from_millis(MAX_WALL_MS);
-    let var_index: HashMap<String, usize> = module.vars.iter().enumerate().map(|(i, v)| (v.name.clone(), i)).collect();
+struct AbstractGraph {
+    inits: HashSet<Val>,
+    transitions: HashSet<(Val, Val)>,
+}
 
-    // Evaluate module-level `const` bindings once in declaration order.
+/// Explore the abstract target of `@refines` into `(inits, transitions)` keyed by state object.
+fn explore_abstract_graph(abs: &SpecModule) -> AbstractGraph {
+    let started = Instant::now();
+    let deadline = Duration::from_millis(MAX_WALL_MS / 2);
+    let var_index: HashMap<String, usize> = abs.vars.iter().enumerate().map(|(i, v)| (v.name.clone(), i)).collect();
+    let consts = eval_consts(abs, &var_index);
+    let init_states = build_init_states(abs, &consts, &var_index).unwrap_or_default();
+    let action_args: Vec<Vec<Vec<Val>>> = abs.actions.iter().map(enumerate_action_args).collect();
+    let mut states: Vec<MachineState> = Vec::new();
+    let mut visited: HashMap<StateKey, usize> = HashMap::new();
+    let mut queue = VecDeque::new();
+    let mut inits = HashSet::new();
+    let mut transitions = HashSet::new();
+    for init in init_states {
+        let key = state_key(abs, &consts, &var_index, &init, None);
+        if visited.contains_key(&key) {
+            continue;
+        }
+        let id = states.len();
+        visited.insert(key, id);
+        inits.insert(state_as_object(abs, &init));
+        states.push(init);
+        queue.push_back(id);
+    }
+    while let Some(cur) = queue.pop_front() {
+        if started.elapsed() > deadline || states.len() >= MAX_STATES / 4 {
+            break;
+        }
+        let prev = states[cur].clone();
+        let prev_obj = state_as_object(abs, &prev);
+        for (ai, action) in abs.actions.iter().enumerate() {
+            for args in &action_args[ai] {
+                let mut next = prev.clone();
+                let mut env = Env::new(abs, &consts, &var_index, &mut next);
+                if env.call_fn(&action.func, args).is_err() || next == prev {
+                    continue;
+                }
+                transitions.insert((prev_obj.clone(), state_as_object(abs, &next)));
+                let key = state_key(abs, &consts, &var_index, &next, None);
+                if !visited.contains_key(&key) && states.len() < MAX_STATES / 4 {
+                    let id = states.len();
+                    visited.insert(key, id);
+                    states.push(next);
+                    queue.push_back(id);
+                }
+            }
+        }
+    }
+    AbstractGraph { inits, transitions }
+}
+
+fn eval_consts(module: &SpecModule, var_index: &HashMap<String, usize>) -> HashMap<String, Val> {
     let mut consts = HashMap::new();
-    let mut empty_state = vec![Val::Undefined; module.vars.len()];
+    let mut empty_state = MachineState { vars: vec![Val::Undefined; module.vars.len()], tasks: Vec::new(), next_task_id: 1 };
     for (name, expr) in &module.consts {
-        let mut env = Env::new(module, &consts, &var_index, &mut empty_state);
+        let mut env = Env::new(module, &consts, var_index, &mut empty_state);
         if let Ok(val) = env.eval_expr(expr) {
             consts.insert(name.clone(), val);
         }
     }
+    consts
+}
 
-    // Build initial state(s): deterministic initializer or Cartesian product of uninitialized domains.
-    let mut init_states: Vec<State> = vec![vec![Val::Undefined; module.vars.len()]];
+fn build_init_states(module: &SpecModule, consts: &HashMap<String, Val>, var_index: &HashMap<String, usize>) -> Option<Vec<MachineState>> {
+    let mut init_states: Vec<MachineState> =
+        vec![MachineState { vars: vec![Val::Undefined; module.vars.len()], tasks: Vec::new(), next_task_id: 1 }];
     for (vi, var) in module.vars.iter().enumerate() {
         let mut next_inits = Vec::new();
         for base in &init_states {
             if let Some(init_expr) = &var.init {
                 let mut st = base.clone();
-                let mut env = Env::new(module, &consts, &var_index, &mut st);
-                let Ok(val) = env.eval_expr(init_expr) else {
-                    return CheckReport { states_explored: 0, transitions: 0, exhaustive: false, violations: Vec::new() };
-                };
-                st[vi] = val;
+                let mut env = Env::new(module, consts, var_index, &mut st);
+                let val = env.eval_expr(init_expr).ok()?;
+                st.vars[vi] = val;
                 next_inits.push(st);
             } else if let Some(dom) = &var.domain {
                 for val in dom.enumerate(MAX_DOMAIN_VALUES) {
@@ -1465,7 +1950,7 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
                         break;
                     }
                     let mut st = base.clone();
-                    st[vi] = val;
+                    st.vars[vi] = val;
                     next_inits.push(st);
                 }
             } else {
@@ -1474,8 +1959,23 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
         }
         init_states = next_inits;
     }
+    Some(init_states)
+}
+
+/// Model-check a TypeScript specification module using native Rust BFS, async/timer interleaving,
+/// `@refines` refinement checking, and Tarjan SCC temporal liveness.
+pub fn check_spec(module: &SpecModule) -> CheckReport {
+    let started = Instant::now();
+    let deadline = Duration::from_millis(MAX_WALL_MS);
+    let var_index: HashMap<String, usize> = module.vars.iter().enumerate().map(|(i, v)| (v.name.clone(), i)).collect();
+    let consts = eval_consts(module, &var_index);
+    let Some(init_states) = build_init_states(module, &consts, &var_index) else {
+        return CheckReport { states_explored: 0, transitions: 0, exhaustive: false, violations: Vec::new() };
+    };
 
     let view_fn = module.properties.iter().find(|p| p.kind == PropKind::View).map(|p| &p.func);
+    let refines_prop = module.properties.iter().find(|p| p.kind == PropKind::Refines);
+    let abstract_graph = module.refines_target.as_deref().map(explore_abstract_graph);
     let constraints: Vec<&FnSpec> = module.properties.iter().filter(|p| p.kind == PropKind::Constraint).map(|p| &p.func).collect();
     let action_constraints: Vec<&FnSpec> =
         module.properties.iter().filter(|p| p.kind == PropKind::ActionConstraint).map(|p| &p.func).collect();
@@ -1486,17 +1986,17 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
 
     let action_args: Vec<Vec<Vec<Val>>> = module.actions.iter().map(enumerate_action_args).collect();
 
-    let mut states: Vec<State> = Vec::new();
+    let mut states: Vec<MachineState> = Vec::new();
     let mut parent: Vec<Option<(usize, String)>> = Vec::new();
-    let mut visited: HashMap<State, usize> = HashMap::new();
-    let mut edges: Vec<Vec<(usize, usize, String)>> = Vec::new();
+    let mut visited: HashMap<StateKey, usize> = HashMap::new();
+    let mut edges: Vec<Vec<(usize, Option<usize>, String)>> = Vec::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut violations: Vec<Violation> = Vec::new();
     let mut reported_props: BTreeSet<String> = BTreeSet::new();
     let mut exhaustive = true;
     let mut total_transitions = 0usize;
 
-    let check_state_constraints = |state: &State| -> bool {
+    let check_state_constraints = |state: &MachineState| -> bool {
         for c in &constraints {
             let mut copy = state.clone();
             let mut env = Env::new(module, &consts, &var_index, &mut copy);
@@ -1508,9 +2008,16 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
         true
     };
 
-    let check_state_invariants = |state: &State,
+    let eval_refines = |state: &MachineState| -> Option<Val> {
+        let prop = refines_prop?;
+        let mut copy = state.clone();
+        let mut env = Env::new(module, &consts, &var_index, &mut copy);
+        env.call_fn(&prop.func, &[]).ok()
+    };
+
+    let check_state_invariants = |state: &MachineState,
                                   idx: usize,
-                                  states: &[State],
+                                  states: &[MachineState],
                                   parent: &[Option<(usize, String)>],
                                   reported_props: &mut BTreeSet<String>,
                                   violations: &mut Vec<Violation>| {
@@ -1573,15 +2080,31 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
         parent.push(None);
         edges.push(Vec::new());
         queue.push_back(idx);
+        if let (Some(prop), Some(abs)) = (refines_prop, &abstract_graph)
+            && !reported_props.contains(&prop.func.name)
+            && let Some(mapped) = eval_refines(&states[idx])
+            && !abs.inits.contains(&mapped)
+        {
+            reported_props.insert(prop.func.name.clone());
+            violations.push(Violation {
+                kind: ViolationKind::Refinement,
+                property: prop.func.name.clone(),
+                span: prop.func.span,
+                detail: format!("`@refines` mapping `{}` produced non-initial abstract state {mapped}", prop.func.name),
+                trace: reconstruct_trace(module, &states, &parent, idx),
+                cycle_start: None,
+            });
+        }
         check_state_invariants(&states[idx], idx, &states, &parent, &mut reported_props, &mut violations);
     }
 
     let all_safety_reported = |reported: &BTreeSet<String>| -> bool {
         !module.check_deadlock
             && eventually_props.is_empty()
-            && (!invariants.is_empty() || !always_props.is_empty())
+            && (!invariants.is_empty() || !always_props.is_empty() || refines_prop.is_some())
             && invariants.iter().all(|p| reported.contains(&p.func.name))
             && always_props.iter().all(|p| reported.contains(&p.func.name))
+            && refines_prop.is_none_or(|p| reported.contains(&p.func.name))
     };
 
     while let Some(cur_idx) = queue.pop_front() {
@@ -1595,7 +2118,16 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
         let prev_state = states[cur_idx].clone();
         let prev_obj =
             if !always_props.is_empty() || !action_constraints.is_empty() { Some(state_as_object(module, &prev_state)) } else { None };
+        let prev_abs = if abstract_graph.is_some() { eval_refines(&prev_state) } else { None };
 
+        // Candidate step runner (shared between exported actions and pending async/timer tasks).
+        enum StepOutcome {
+            Ok(MachineState),
+            Err(String, MachineState),
+        }
+        let mut step_candidates: Vec<(Option<usize>, String, StepOutcome)> = Vec::new();
+
+        // 1. Fire exported actions.
         for (act_idx, action) in module.actions.iter().enumerate() {
             for args in &action_args[act_idx] {
                 if started.elapsed() > deadline {
@@ -1608,101 +2140,155 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
                 let label = format_call(&action.func.name, args);
                 match call_res {
                     Err(EvalFlow::RuntimeTrap(msg)) => {
-                        let key = format!("action:{}", action.func.name);
-                        if reported_props.insert(key) {
-                            let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
-                            trace.push(TraceStep { action: label, state_summary: format_state(module, &next_state) });
-                            violations.push(Violation {
-                                kind: ViolationKind::ActionRuntimeError,
-                                property: action.func.name.clone(),
-                                span: action.func.span,
-                                detail: format!("action `{}` threw {msg}", action.func.name),
-                                trace,
-                                cycle_start: None,
-                            });
-                        }
-                        continue;
+                        step_candidates.push((Some(act_idx), label, StepOutcome::Err(msg, next_state)));
                     }
                     Err(EvalFlow::UserThrow(msg)) if module.strict_throws => {
-                        let key = format!("action:{}", action.func.name);
-                        if reported_props.insert(key) {
-                            let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
-                            trace.push(TraceStep { action: label, state_summary: format_state(module, &next_state) });
-                            violations.push(Violation {
-                                kind: ViolationKind::ActionRuntimeError,
-                                property: action.func.name.clone(),
-                                span: action.func.span,
-                                detail: format!("action `{}` threw {msg}", action.func.name),
-                                trace,
-                                cycle_start: None,
-                            });
-                        }
-                        continue;
+                        step_candidates.push((Some(act_idx), label, StepOutcome::Err(msg, next_state)));
                     }
-                    Err(_) => continue,
-                    Ok(_) => {}
-                }
-                if next_state == prev_state {
-                    continue;
-                }
-                if !check_state_constraints(&next_state) {
-                    continue;
-                }
-                if let Some(prev_val) = &prev_obj {
-                    let mut pruned = false;
-                    for ac in &action_constraints {
-                        let mut copy = next_state.clone();
-                        let mut env = Env::new(module, &consts, &var_index, &mut copy);
-                        let call_args = if ac.params.is_empty() { &[][..] } else { std::slice::from_ref(prev_val) };
-                        if !matches!(env.call_fn(ac, call_args), Ok(v) if v.truthy()) {
-                            pruned = true;
-                            break;
+                    Ok(Val::Promise(p)) if matches!(*p, PromiseVal::Rejected(_)) => {
+                        if let PromiseVal::Rejected(msg) = *p {
+                            step_candidates.push((
+                                Some(act_idx),
+                                label,
+                                StepOutcome::Err(format!("UnhandledPromiseRejection: {msg}"), next_state),
+                            ));
                         }
                     }
-                    if pruned {
+                    Err(_) => {}
+                    Ok(_) => {
+                        if next_state != prev_state {
+                            step_candidates.push((Some(act_idx), label, StepOutcome::Ok(next_state)));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Interleave pending microtasks and timers (`setTimeout`, `Promise.then`, `await` continuations).
+        let has_micro = prev_state.tasks.iter().any(|t| t.is_microtask);
+        for ti in 0..prev_state.tasks.len() {
+            let task = &prev_state.tasks[ti];
+            if has_micro && !task.is_microtask {
+                continue;
+            }
+            let mut next_state = prev_state.clone();
+            let popped = next_state.tasks.remove(ti);
+            let mut env = Env::new(module, &consts, &var_index, &mut next_state);
+            env.scopes.push(popped.captured);
+            let run_res = env.exec_seq(&popped.body);
+            env.scopes.pop();
+            let label = format!("<{}>", popped.label);
+            match run_res {
+                Err(EvalFlow::RuntimeTrap(msg)) => step_candidates.push((None, label, StepOutcome::Err(msg, next_state))),
+                Err(EvalFlow::UserThrow(msg)) if module.strict_throws => {
+                    step_candidates.push((None, label, StepOutcome::Err(msg, next_state)))
+                }
+                Ok(()) | Err(EvalFlow::Return(_)) => step_candidates.push((None, label, StepOutcome::Ok(next_state))),
+                Err(_) => {}
+            }
+        }
+
+        for (act_opt, label, outcome) in step_candidates {
+            match outcome {
+                StepOutcome::Err(msg, err_state) => {
+                    let prop_name = act_opt.map_or_else(|| label.clone(), |ai| module.actions[ai].func.name.clone());
+                    let prop_span =
+                        act_opt.map(|ai| module.actions[ai].func.span).or_else(|| module.vars.first().map(|v| v.span)).unwrap_or_default();
+                    let key = format!("action:{prop_name}");
+                    if reported_props.insert(key) {
+                        let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
+                        trace.push(TraceStep { action: label, state_summary: format_state(module, &err_state) });
+                        violations.push(Violation {
+                            kind: ViolationKind::ActionRuntimeError,
+                            property: prop_name.clone(),
+                            span: prop_span,
+                            detail: format!("`{prop_name}` threw {msg}"),
+                            trace,
+                            cycle_start: None,
+                        });
+                    }
+                }
+                StepOutcome::Ok(next_state) => {
+                    if !check_state_constraints(&next_state) {
                         continue;
                     }
-                    for prop in &always_props {
-                        if reported_props.contains(&prop.func.name) {
+                    if let Some(prev_val) = &prev_obj {
+                        let mut pruned = false;
+                        for ac in &action_constraints {
+                            let mut copy = next_state.clone();
+                            let mut env = Env::new(module, &consts, &var_index, &mut copy);
+                            let call_args = if ac.params.is_empty() { &[][..] } else { std::slice::from_ref(prev_val) };
+                            if !matches!(env.call_fn(ac, call_args), Ok(v) if v.truthy()) {
+                                pruned = true;
+                                break;
+                            }
+                        }
+                        if pruned {
                             continue;
                         }
-                        let mut copy = next_state.clone();
-                        let mut env = Env::new(module, &consts, &var_index, &mut copy);
-                        let call_args = if prop.func.params.is_empty() { &[][..] } else { std::slice::from_ref(prev_val) };
-                        if matches!(env.call_fn(&prop.func, call_args), Ok(v) if !v.truthy()) {
-                            reported_props.insert(prop.func.name.clone());
-                            let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
-                            trace.push(TraceStep { action: label.clone(), state_summary: format_state(module, &next_state) });
-                            violations.push(Violation {
-                                kind: ViolationKind::ActionProperty,
-                                property: prop.func.name.clone(),
-                                span: prop.func.span,
-                                detail: format!("`@always` property `{}` violated by {label}", prop.func.name),
-                                trace,
-                                cycle_start: None,
-                            });
+                        for prop in &always_props {
+                            if reported_props.contains(&prop.func.name) {
+                                continue;
+                            }
+                            let mut copy = next_state.clone();
+                            let mut env = Env::new(module, &consts, &var_index, &mut copy);
+                            let call_args = if prop.func.params.is_empty() { &[][..] } else { std::slice::from_ref(prev_val) };
+                            if matches!(env.call_fn(&prop.func, call_args), Ok(v) if !v.truthy()) {
+                                reported_props.insert(prop.func.name.clone());
+                                let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
+                                trace.push(TraceStep { action: label.clone(), state_summary: format_state(module, &next_state) });
+                                violations.push(Violation {
+                                    kind: ViolationKind::ActionProperty,
+                                    property: prop.func.name.clone(),
+                                    span: prop.func.span,
+                                    detail: format!("`@always` property `{}` violated by {label}", prop.func.name),
+                                    trace,
+                                    cycle_start: None,
+                                });
+                            }
                         }
                     }
-                }
-                total_transitions += 1;
-                let key = state_key(module, &consts, &var_index, &next_state, view_fn);
-                let next_idx = if let Some(&existing) = visited.get(&key) {
-                    existing
-                } else {
-                    if states.len() >= MAX_STATES {
-                        exhaustive = false;
-                        continue;
+                    if let (Some(prop), Some(abs), Some(before_abs)) = (refines_prop, &abstract_graph, &prev_abs)
+                        && !reported_props.contains(&prop.func.name)
+                        && let Some(after_abs) = eval_refines(&next_state)
+                        && after_abs != *before_abs
+                        && !abs.transitions.contains(&(before_abs.clone(), after_abs.clone()))
+                    {
+                        reported_props.insert(prop.func.name.clone());
+                        let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
+                        trace.push(TraceStep { action: label.clone(), state_summary: format_state(module, &next_state) });
+                        violations.push(Violation {
+                            kind: ViolationKind::Refinement,
+                            property: prop.func.name.clone(),
+                            span: prop.func.span,
+                            detail: format!(
+                                "`@refines` `{}` violated: abstract transition {before_abs} -> {after_abs} is not allowed",
+                                prop.func.name
+                            ),
+                            trace,
+                            cycle_start: None,
+                        });
                     }
-                    let id = states.len();
-                    visited.insert(key, id);
-                    states.push(next_state);
-                    parent.push(Some((cur_idx, label.clone())));
-                    edges.push(Vec::new());
-                    queue.push_back(id);
-                    check_state_invariants(&states[id], id, &states, &parent, &mut reported_props, &mut violations);
-                    id
-                };
-                edges[cur_idx].push((next_idx, act_idx, label));
+                    total_transitions += 1;
+                    let key = state_key(module, &consts, &var_index, &next_state, view_fn);
+                    let next_idx = if let Some(&existing) = visited.get(&key) {
+                        existing
+                    } else {
+                        if states.len() >= MAX_STATES {
+                            exhaustive = false;
+                            continue;
+                        }
+                        let id = states.len();
+                        visited.insert(key, id);
+                        states.push(next_state);
+                        parent.push(Some((cur_idx, label.clone())));
+                        edges.push(Vec::new());
+                        queue.push_back(id);
+                        check_state_invariants(&states[id], id, &states, &parent, &mut reported_props, &mut violations);
+                        id
+                    };
+                    edges[cur_idx].push((next_idx, act_opt, label));
+                }
             }
         }
     }
@@ -1751,14 +2337,12 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
                 if !is_terminal && !has_internal_edge {
                     continue;
                 }
-                // Under weak fairness (`@fair`), an infinite cycle is only a valid counterexample
-                // if every fair action continuously enabled across the SCC is taken inside it.
                 let fair_ok = fair_actions.iter().all(|&fa| {
-                    let always_enabled = comp.iter().all(|&u| edges[u].iter().any(|&(_, a, _)| a == fa));
+                    let always_enabled = comp.iter().all(|&u| edges[u].iter().any(|&(_, a, _)| a == Some(fa)));
                     if !always_enabled {
                         return true;
                     }
-                    comp.iter().any(|&u| edges[u].iter().any(|&(v, a, _)| a == fa && in_comp.contains(&v)))
+                    comp.iter().any(|&u| edges[u].iter().any(|&(v, a, _)| a == Some(fa) && in_comp.contains(&v)))
                 });
                 if !fair_ok {
                     continue;
@@ -1766,11 +2350,8 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
                 let entry = comp[0];
                 let mut trace = reconstruct_trace(module, &states, &parent, entry);
                 let cycle_start = trace.len() - 1;
-                if has_internal_edge {
-                    // Find a concrete closed cycle starting and ending at `entry` within `in_comp`.
-                    if let Some(cycle_steps) = find_cycle_in_scc(module, &states, &edges, &in_comp, entry) {
-                        trace.extend(cycle_steps);
-                    }
+                if has_internal_edge && let Some(cycle_steps) = find_cycle_in_scc(module, &states, &edges, &in_comp, entry) {
+                    trace.extend(cycle_steps);
                 }
                 reported_props.insert(prop.func.name.clone());
                 violations.push(Violation {
@@ -1795,8 +2376,8 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
 
 fn find_cycle_in_scc(
     module: &SpecModule,
-    states: &[State],
-    edges: &[Vec<(usize, usize, String)>],
+    states: &[MachineState],
+    edges: &[Vec<(usize, Option<usize>, String)>],
     in_comp: &BTreeSet<usize>,
     start: usize,
 ) -> Option<Vec<TraceStep>> {
@@ -1882,6 +2463,7 @@ mod tests {
                 domain: None,
             }],
             consts: Vec::new(),
+            classes: Vec::new(),
             helpers: Vec::new(),
             actions: vec![ActionSpec {
                 func: FnSpec {
@@ -1889,6 +2471,7 @@ mod tests {
                     span: Span::default(),
                     params: vec![("from".into(), Some(acct.clone())), ("to".into(), Some(acct)), ("amount".into(), Some(amount_domain))],
                     body,
+                    is_async: false,
                 },
                 fair: false,
             }],
@@ -1911,11 +2494,14 @@ mod tests {
                             Box::new(Expr::Lit(Val::num(0.0))),
                         )),
                     )))],
+                    is_async: false,
                 },
+                target: None,
             }],
             symmetric_groups: Vec::new(),
             check_deadlock: false,
             strict_throws: false,
+            refines_target: None,
         }
     }
 
@@ -1932,7 +2518,6 @@ mod tests {
         assert_eq!(unguarded.violations[0].kind, ViolationKind::Invariant);
         assert_eq!(unguarded.violations[0].trace.len(), 3);
 
-        // Wide `number` domain (-3..3) catches negative transfer even with `balances[from] < amount` guard!
         let wide = check_spec(&bank_module(true, Domain::Number));
         assert_eq!(wide.violations.len(), 1);
         assert_eq!(wide.violations[0].trace.len(), 2);
@@ -1944,6 +2529,7 @@ mod tests {
         let module = SpecModule {
             vars: vec![StateVar { name: "active".into(), span: Span::default(), init: Some(Expr::NewSet(None)), domain: None }],
             consts: Vec::new(),
+            classes: Vec::new(),
             helpers: Vec::new(),
             actions: vec![ActionSpec {
                 func: FnSpec {
@@ -1956,6 +2542,7 @@ mod tests {
                         args: vec![Expr::Var("u".into())],
                         optional: false,
                     })],
+                    is_async: false,
                 },
                 fair: true,
             }],
@@ -1970,15 +2557,17 @@ mod tests {
                         Box::new(Expr::Member { obj: Box::new(Expr::Var("active".into())), prop: "size".into(), optional: false }),
                         Box::new(Expr::Lit(Val::num(3.0))),
                     )))],
+                    is_async: false,
                 },
+                target: None,
             }],
             symmetric_groups: vec![vec!["u1".into(), "u2".into(), "u3".into()]],
             check_deadlock: false,
             strict_throws: false,
+            refines_target: None,
         };
         let report = check_spec(&module);
         assert!(report.exhaustive);
-        // With 3 symmetric users, 2^3 = 8 concrete subsets collapse to 4 canonical orbit sizes (0, 1, 2, 3)!
         assert_eq!(report.states_explored, 4);
         assert!(report.violations.is_empty(), "fair activate reaches all 3 users: {:?}", report.violations);
     }

@@ -32,6 +32,14 @@ impl Regex {
         self.parsed.node.nullable()
     }
 
+    /// Whether the pattern matches anywhere in `input`, or `None` when the pattern uses features
+    /// outside the automaton (backreferences or size bounds).
+    pub fn test(&self, input: &str) -> Option<bool> {
+        let nfa = nfa::build(&self.parsed.node, self.flags)?;
+        let chars: Vec<u32> = input.chars().map(u32::from).collect();
+        Some((0..=chars.len()).any(|at| nfa.matches(nfa.start, &chars, at, nfa::Policy::Must)))
+    }
+
     /// An input on which a failing match backtracks for over a million steps; `None` when the
     /// pattern has none, or has a backreference or is too large to prove one for.
     pub fn attack(&self) -> Option<Attack> {

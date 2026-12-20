@@ -221,3 +221,172 @@ export function run() {
     // conservative, ensure no panic/FP occurred.
     let _ = findings;
 }
+
+#[test]
+fn cross_file_imported_class_and_refines_check_passes_and_catches_refinement_break() {
+    let ledger_ts = r#"
+export type Account = "a" | "b";
+
+export class TwoPhaseLedger {
+  balances: { a: number; b: number };
+  pending: { from: Account; to: Account; amt: number } | null = null;
+
+  constructor(init: { a: number; b: number }) {
+    this.balances = { a: init.a, b: init.b };
+  }
+
+  begin(from: Account, to: Account, amt: number) {
+    if (this.pending !== null) return;
+    if (this.balances[from] < amt) return;
+    this.pending = { from, to, amt };
+  }
+
+  commit() {
+    if (this.pending === null) return;
+    const p = this.pending;
+    this.balances[p.from] -= p.amt;
+    this.balances[p.to] += p.amt;
+    this.pending = null;
+  }
+
+  rollback() {
+    this.pending = null;
+  }
+}
+"#;
+    let abstract_bank = r#"
+let balances = { a: 2, b: 2 };
+
+export const transfer = (from: "a" | "b", to: "a" | "b", amt: 1 | 2) => {
+  if (balances[from] < amt) return;
+  balances[from] -= amt;
+  balances[to] += amt;
+};
+
+export const noOverdraft = () => balances.a >= 0 && balances.b >= 0;
+"#;
+    let concrete_spec = r#"
+import { TwoPhaseLedger, type Account } from "./ledger.ts";
+
+const ledger = new TwoPhaseLedger({ a: 2, b: 2 });
+
+export const begin = (from: Account, to: Account, amt: 1 | 2) => {
+  ledger.begin(from, to, amt);
+};
+
+export const commit = () => {
+  ledger.commit();
+};
+
+export const rollback = () => {
+  ledger.rollback();
+};
+
+/** @view */
+export const view = () => ({
+  balances: { ...ledger.balances },
+  pending: ledger.pending === null ? null : { ...ledger.pending },
+});
+
+/** @refines ./abstract-bank.tla.ts */
+export const refinesBank = () => ({
+  balances: { ...ledger.balances },
+});
+
+export const nonNegative = () => ledger.balances.a >= 0 && ledger.balances.b >= 0;
+"#;
+    let ok = run_rules(
+        &[("src/ledger.ts", ledger_ts), ("src/abstract-bank.tla.ts", abstract_bank), ("src/ledger.tla.ts", concrete_spec)],
+        &["spec-invariant-violation"],
+    );
+    assert!(ok.is_empty(), "valid TwoPhaseLedger refines abstract bank: {ok:?}");
+
+    // Break `commit()` so it mints an extra +1 on the receiver -> violates `@refines`!
+    let broken_ledger = ledger_ts.replace("this.balances[p.to] += p.amt;", "this.balances[p.to] += p.amt + 1;");
+    let broken = run_rules(
+        &[("src/ledger.ts", &broken_ledger), ("src/abstract-bank.tla.ts", abstract_bank), ("src/ledger.tla.ts", concrete_spec)],
+        &["spec-invariant-violation"],
+    );
+    assert_eq!(broken.len(), 1, "broken ledger should violate @refines: {broken:?}");
+    assert!(broken[0].message.contains("@refines"), "{}", broken[0].message);
+}
+
+#[test]
+fn async_await_timer_and_promise_interleaving_catches_race_and_try_switch_work() {
+    // Async interleaving race: `start()` sets `busy = true`, suspends at `await`, and `cancel()`
+    // resets `aborted = true` before `start()` resumes and overwrites `status = "done"`!
+    let async_race = r#"
+let status: "idle" | "aborted" | "done" = "idle";
+let aborted = false;
+
+export const run = async () => {
+  if (aborted || status !== "idle") return;
+  await Promise.resolve(1);
+  status = "done";
+};
+
+export const abort = () => {
+  aborted = true;
+  status = "aborted";
+};
+
+export const neverDoneWhenAborted = () => !(aborted && status === "done");
+"#;
+    let race = run_rules(&[("async-race.tla.ts", async_race)], &["spec-invariant-violation"]);
+    assert_eq!(race.len(), 1, "expected async await interleaving race: {race:?}");
+    assert!(race[0].message.contains("neverDoneWhenAborted"), "{}", race[0].message);
+    assert!(race[0].message.contains("resume await"), "{}", race[0].message);
+
+    // Timer race with `setTimeout` caught, then fixed by `clearTimeout` + `try`/`switch` + RegExp.
+    let timer_race = r#"
+let firedAfterClose = false;
+let closed = false;
+let timerId = 0;
+
+export const arm = () => {
+  if (timerId !== 0 || closed) return;
+  timerId = setTimeout(() => {
+    if (closed) firedAfterClose = true;
+  }, 100);
+};
+
+export const close = () => {
+  closed = true;
+};
+
+export const noFireAfterClose = () => !firedAfterClose;
+"#;
+    let tf = run_rules(&[("timer.tla.ts", timer_race)], &["spec-invariant-violation"]);
+    assert_eq!(tf.len(), 1, "expected setTimeout interleaving race: {tf:?}");
+
+    let timer_fixed = timer_race.replace("closed = true;", "closed = true;\n  clearTimeout(timerId);");
+    let tf_ok = run_rules(&[("timer.tla.ts", &timer_fixed)], &["spec-invariant-violation"]);
+    assert!(tf_ok.is_empty(), "clearTimeout should prevent fire after close: {tf_ok:?}");
+
+    // `try`/`catch`/`finally` + `switch` + `RegExp.test` work cleanly.
+    let control_flow = r#"
+let mode: "a" | "b" = "a";
+let cleaned = true;
+
+export const step = (kind: "ok-1" | "fail-2") => {
+  cleaned = false;
+  try {
+    switch (/^ok-\d+$/.test(kind) ? "ok" : "fail") {
+      case "fail":
+        throw new Error("boom");
+      case "ok":
+        mode = "b";
+        break;
+    }
+  } catch (e) {
+    mode = "a";
+  } finally {
+    cleaned = true;
+  }
+};
+
+export const alwaysCleaned = () => cleaned && /^[ab]$/.test(mode);
+"#;
+    let cf = run_rules(&[("cf.tla.ts", control_flow)], &["spec-invariant-violation"]);
+    assert!(cf.is_empty(), "try/catch/finally + switch should preserve alwaysCleaned: {cf:?}");
+}
