@@ -6,19 +6,42 @@
 //! deadlock checks, and Tarjan-SCC temporal liveness with shortest counterexample / lasso traces.
 
 use crate::finding::Span;
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
+use xxhash_rust::xxh3::Xxh3;
 
-const MAX_STATES: usize = 50_000;
+const MAX_STATES: usize = 1_000_000;
 const MAX_INIT_STATES: usize = 4_096;
 const MAX_DOMAIN_VALUES: usize = 128;
 const MAX_ACTION_ARGS: usize = 512;
 const MAX_EVAL_STEPS: usize = 2_000;
 const MAX_PENDING_TASKS: usize = 8;
-const MAX_WALL_MS: u64 = 2_000;
+const MAX_WALL_MS: u64 = 10_000;
+const PAR_FRONTIER_THRESHOLD: usize = 8;
+
+/// Identity hasher for 128-bit `xxh3_128` state fingerprints (avoids re-hashing with SipHash).
+#[derive(Default)]
+struct U128PassHasher(u64);
+
+impl Hasher for U128PassHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+        }
+    }
+    fn write_u128(&mut self, i: u128) {
+        self.0 = i as u64;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FingerprintMap = HashMap<u128, usize, std::hash::BuildHasherDefault<U128PassHasher>>;
 
 /// Ordered finite/special JS number so `Val` can be hashed and ordered deterministically.
 #[derive(Clone, Copy, Debug)]
@@ -645,7 +668,7 @@ impl<'a> Env<'a> {
         var_index: &'a HashMap<String, usize>,
         state: &'a mut MachineState,
     ) -> Self {
-        Self { module, consts, var_index, state, scopes: vec![BTreeMap::new()], this_stack: Vec::new(), steps: 0 }
+        Self { module, consts, var_index, state, scopes: Vec::new(), this_stack: Vec::new(), steps: 0 }
     }
 
     fn tick(&mut self) -> Result<(), EvalFlow> {
@@ -679,6 +702,9 @@ impl<'a> Env<'a> {
     }
 
     fn bind_local(&mut self, name: String, val: Val) {
+        if self.scopes.is_empty() {
+            self.scopes.push(BTreeMap::new());
+        }
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name, val);
         }
@@ -1268,13 +1294,16 @@ impl<'a> Env<'a> {
     }
 
     fn call_fn(&mut self, func: &FnSpec, args: &[Val]) -> Result<Val, EvalFlow> {
-        let mut frame = BTreeMap::new();
-        for ((param, _), val) in func.params.iter().zip(args.iter().chain(std::iter::repeat(&Val::Undefined))) {
-            frame.insert(param.clone(), val.clone());
+        let saved_depth = self.scopes.len();
+        if !func.params.is_empty() {
+            let mut frame = BTreeMap::new();
+            for ((param, _), val) in func.params.iter().zip(args.iter().chain(std::iter::repeat(&Val::Undefined))) {
+                frame.insert(param.clone(), val.clone());
+            }
+            self.scopes.push(frame);
         }
-        self.scopes.push(frame);
         let res = self.exec_seq(&func.body).map(|()| Val::Undefined);
-        self.scopes.pop();
+        self.scopes.truncate(saved_depth);
         match res {
             Ok(v) | Err(EvalFlow::Return(v)) => {
                 if func.is_async && !matches!(v, Val::Promise(_)) {
@@ -1786,40 +1815,123 @@ struct TaskShape {
     body: Vec<Stmt>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct StateKey {
-    vars: Vec<Val>,
-    task_shapes: Vec<TaskShape>,
+fn hash_str(h: &mut Xxh3, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
 }
 
-fn state_key(
+fn hash_val(h: &mut Xxh3, v: &Val) {
+    match v {
+        Val::Null => h.update(&[0]),
+        Val::Undefined => h.update(&[1]),
+        Val::Bool(b) => h.update(&[2, u8::from(*b)]),
+        Val::Num(n) => {
+            h.update(&[3]);
+            h.update(&n.key_bits().to_le_bytes());
+        }
+        Val::Str(s) => {
+            h.update(&[4]);
+            hash_str(h, s);
+        }
+        Val::Arr(items) => {
+            h.update(&[5]);
+            h.update(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_val(h, item);
+            }
+        }
+        Val::Obj(map) => {
+            h.update(&[6]);
+            h.update(&(map.len() as u64).to_le_bytes());
+            for (k, val) in map {
+                hash_str(h, k);
+                hash_val(h, val);
+            }
+        }
+        Val::Instance(cls, fields) => {
+            h.update(&[7]);
+            hash_str(h, cls);
+            h.update(&(fields.len() as u64).to_le_bytes());
+            for (k, val) in fields {
+                hash_str(h, k);
+                hash_val(h, val);
+            }
+        }
+        Val::Set(set) => {
+            h.update(&[8]);
+            h.update(&(set.len() as u64).to_le_bytes());
+            for item in set {
+                hash_val(h, item);
+            }
+        }
+        Val::Map(map) => {
+            h.update(&[9]);
+            h.update(&(map.len() as u64).to_le_bytes());
+            for (k, val) in map {
+                hash_val(h, k);
+                hash_val(h, val);
+            }
+        }
+        Val::Promise(p) => match p.as_ref() {
+            PromiseVal::Resolved(v) => {
+                h.update(&[10]);
+                hash_val(h, v);
+            }
+            PromiseVal::Rejected(msg) => {
+                h.update(&[11]);
+                hash_str(h, msg);
+            }
+        },
+        Val::Regex(pat, flags) => {
+            h.update(&[12]);
+            hash_str(h, pat);
+            hash_str(h, flags);
+        }
+    }
+}
+
+/// Deterministic 128-bit fingerprint of a state (under optional `@view` and `@symmetric` orbit
+/// canonicalization), avoiding storing full cloned `Val` trees in `visited`.
+fn state_fingerprint(
     module: &SpecModule,
     consts: &HashMap<String, Val>,
     var_index: &HashMap<String, usize>,
     state: &MachineState,
     view: Option<&FnSpec>,
-) -> StateKey {
-    let raw_vars = if let Some(view_fn) = view {
+) -> u128 {
+    let mut h = Xxh3::new();
+    let hash_vars = |h: &mut Xxh3, vars: &[Val]| {
+        h.update(&(vars.len() as u64).to_le_bytes());
+        if module.symmetric_groups.is_empty() {
+            for v in vars {
+                hash_val(h, v);
+            }
+        } else {
+            let mut maps = vec![HashMap::new(); module.symmetric_groups.len()];
+            for v in vars {
+                let canon = v.canonicalize(&module.symmetric_groups, &mut maps);
+                hash_val(h, &canon);
+            }
+        }
+    };
+    if let Some(view_fn) = view {
         let mut copy = state.clone();
         let mut env = Env::new(module, consts, var_index, &mut copy);
         match env.call_fn(view_fn, &[]) {
-            Ok(v) => vec![v],
-            Err(_) => state.vars.clone(),
+            Ok(v) => hash_vars(&mut h, std::slice::from_ref(&v)),
+            Err(_) => hash_vars(&mut h, &state.vars),
         }
     } else {
-        state.vars.clone()
-    };
-    let task_shapes: Vec<TaskShape> = state
-        .tasks
-        .iter()
-        .map(|t| TaskShape { is_microtask: t.is_microtask, label: t.label.clone(), captured: t.captured.clone(), body: t.body.clone() })
-        .collect();
-    if module.symmetric_groups.is_empty() {
-        return StateKey { vars: raw_vars, task_shapes };
+        hash_vars(&mut h, &state.vars);
     }
-    let mut maps = vec![HashMap::new(); module.symmetric_groups.len()];
-    let vars = raw_vars.iter().map(|v| v.canonicalize(&module.symmetric_groups, &mut maps)).collect();
-    StateKey { vars, task_shapes }
+    h.update(&(state.tasks.len() as u64).to_le_bytes());
+    for t in &state.tasks {
+        let shape = TaskShape { is_microtask: t.is_microtask, label: t.label.clone(), captured: t.captured.clone(), body: t.body.clone() };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        shape.hash(&mut hasher);
+        h.update(&hasher.finish().to_le_bytes());
+    }
+    h.digest128()
 }
 
 fn reconstruct_trace(module: &SpecModule, states: &[MachineState], parent: &[Option<(usize, String)>], mut idx: usize) -> Vec<TraceStep> {
@@ -1878,12 +1990,12 @@ fn explore_abstract_graph(abs: &SpecModule) -> AbstractGraph {
     let init_states = build_init_states(abs, &consts, &var_index).unwrap_or_default();
     let action_args: Vec<Vec<Vec<Val>>> = abs.actions.iter().map(enumerate_action_args).collect();
     let mut states: Vec<MachineState> = Vec::new();
-    let mut visited: HashMap<StateKey, usize> = HashMap::new();
+    let mut visited: HashMap<u128, usize> = HashMap::new();
     let mut queue = VecDeque::new();
     let mut inits = HashSet::new();
     let mut transitions = HashSet::new();
     for init in init_states {
-        let key = state_key(abs, &consts, &var_index, &init, None);
+        let key = state_fingerprint(abs, &consts, &var_index, &init, None);
         if visited.contains_key(&key) {
             continue;
         }
@@ -1907,7 +2019,7 @@ fn explore_abstract_graph(abs: &SpecModule) -> AbstractGraph {
                     continue;
                 }
                 transitions.insert((prev_obj.clone(), state_as_object(abs, &next)));
-                let key = state_key(abs, &consts, &var_index, &next, None);
+                let key = state_fingerprint(abs, &consts, &var_index, &next, None);
                 if !visited.contains_key(&key) && states.len() < MAX_STATES / 4 {
                     let id = states.len();
                     visited.insert(key, id);
@@ -1986,11 +2098,12 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
 
     let action_args: Vec<Vec<Vec<Val>>> = module.actions.iter().map(enumerate_action_args).collect();
 
+    let needs_graph = module.check_deadlock || !eventually_props.is_empty();
     let mut states: Vec<MachineState> = Vec::new();
     let mut parent: Vec<Option<(usize, String)>> = Vec::new();
-    let mut visited: HashMap<StateKey, usize> = HashMap::new();
+    let mut visited: FingerprintMap = FingerprintMap::default();
     let mut edges: Vec<Vec<(usize, Option<usize>, String)>> = Vec::new();
-    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut frontier: Vec<usize> = Vec::new();
     let mut violations: Vec<Violation> = Vec::new();
     let mut reported_props: BTreeSet<String> = BTreeSet::new();
     let mut exhaustive = true;
@@ -2015,62 +2128,36 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
         env.call_fn(&prop.func, &[]).ok()
     };
 
-    let check_state_invariants = |state: &MachineState,
-                                  idx: usize,
-                                  states: &[MachineState],
-                                  parent: &[Option<(usize, String)>],
-                                  reported_props: &mut BTreeSet<String>,
-                                  violations: &mut Vec<Violation>| {
-        for prop in &invariants {
-            if reported_props.contains(&prop.func.name) {
+    type InvariantHit = (usize, ViolationKind, String);
+    let eval_invariants_for = |state: &MachineState, skip: &BTreeSet<String>| -> Vec<InvariantHit> {
+        let mut broken = Vec::new();
+        for (pi, prop) in invariants.iter().enumerate() {
+            if skip.contains(&prop.func.name) {
                 continue;
             }
             let mut copy = state.clone();
             let mut env = Env::new(module, &consts, &var_index, &mut copy);
             match env.call_fn(&prop.func, &[]) {
                 Ok(v) if prop.kind == PropKind::Invariant && !v.truthy() => {
-                    reported_props.insert(prop.func.name.clone());
-                    violations.push(Violation {
-                        kind: ViolationKind::Invariant,
-                        property: prop.func.name.clone(),
-                        span: prop.func.span,
-                        detail: format!("invariant `{}` returned `false`", prop.func.name),
-                        trace: reconstruct_trace(module, states, parent, idx),
-                        cycle_start: None,
-                    });
+                    broken.push((pi, ViolationKind::Invariant, format!("invariant `{}` returned `false`", prop.func.name)));
                 }
                 Err(EvalFlow::RuntimeTrap(msg)) => {
-                    reported_props.insert(prop.func.name.clone());
-                    violations.push(Violation {
-                        kind: ViolationKind::CheckRuntimeError,
-                        property: prop.func.name.clone(),
-                        span: prop.func.span,
-                        detail: format!("`{}` threw {msg}", prop.func.name),
-                        trace: reconstruct_trace(module, states, parent, idx),
-                        cycle_start: None,
-                    });
+                    broken.push((pi, ViolationKind::CheckRuntimeError, format!("`{}` threw {msg}", prop.func.name)));
                 }
                 Err(EvalFlow::UserThrow(msg)) if module.strict_throws => {
-                    reported_props.insert(prop.func.name.clone());
-                    violations.push(Violation {
-                        kind: ViolationKind::CheckRuntimeError,
-                        property: prop.func.name.clone(),
-                        span: prop.func.span,
-                        detail: format!("`{}` threw {msg}", prop.func.name),
-                        trace: reconstruct_trace(module, states, parent, idx),
-                        cycle_start: None,
-                    });
+                    broken.push((pi, ViolationKind::CheckRuntimeError, format!("`{}` threw {msg}", prop.func.name)));
                 }
                 _ => {}
             }
         }
+        broken
     };
 
     for init in init_states {
         if !check_state_constraints(&init) {
             continue;
         }
-        let key = state_key(module, &consts, &var_index, &init, view_fn);
+        let key = state_fingerprint(module, &consts, &var_index, &init, view_fn);
         if visited.contains_key(&key) {
             continue;
         }
@@ -2078,8 +2165,10 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
         visited.insert(key, idx);
         states.push(init);
         parent.push(None);
-        edges.push(Vec::new());
-        queue.push_back(idx);
+        if needs_graph {
+            edges.push(Vec::new());
+        }
+        frontier.push(idx);
         if let (Some(prop), Some(abs)) = (refines_prop, &abstract_graph)
             && !reported_props.contains(&prop.func.name)
             && let Some(mapped) = eval_refines(&states[idx])
@@ -2095,59 +2184,78 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
                 cycle_start: None,
             });
         }
-        check_state_invariants(&states[idx], idx, &states, &parent, &mut reported_props, &mut violations);
+        for (pi, kind, detail) in eval_invariants_for(&states[idx], &reported_props) {
+            let prop = invariants[pi];
+            if reported_props.insert(prop.func.name.clone()) {
+                violations.push(Violation {
+                    kind,
+                    property: prop.func.name.clone(),
+                    span: prop.func.span,
+                    detail,
+                    trace: reconstruct_trace(module, &states, &parent, idx),
+                    cycle_start: None,
+                });
+            }
+        }
     }
 
     let all_safety_reported = |reported: &BTreeSet<String>| -> bool {
-        !module.check_deadlock
-            && eventually_props.is_empty()
+        !needs_graph
             && (!invariants.is_empty() || !always_props.is_empty() || refines_prop.is_some())
             && invariants.iter().all(|p| reported.contains(&p.func.name))
             && always_props.iter().all(|p| reported.contains(&p.func.name))
             && refines_prop.is_none_or(|p| reported.contains(&p.func.name))
     };
 
-    while let Some(cur_idx) = queue.pop_front() {
-        if all_safety_reported(&reported_props) {
-            break;
+    enum StepLabel {
+        Action(usize, usize),
+        Task(String),
+    }
+    impl StepLabel {
+        fn resolve(&self, module: &SpecModule, action_args: &[Vec<Vec<Val>>]) -> String {
+            match self {
+                Self::Action(ai, arg_i) => format_call(&module.actions[*ai].func.name, &action_args[*ai][*arg_i]),
+                Self::Task(s) => s.clone(),
+            }
         }
-        if started.elapsed() > deadline || states.len() >= MAX_STATES {
-            exhaustive = false;
-            break;
-        }
-        let prev_state = states[cur_idx].clone();
-        let prev_obj =
-            if !always_props.is_empty() || !action_constraints.is_empty() { Some(state_as_object(module, &prev_state)) } else { None };
-        let prev_abs = if abstract_graph.is_some() { eval_refines(&prev_state) } else { None };
+    }
 
-        // Candidate step runner (shared between exported actions and pending async/timer tasks).
+    enum ExpandedStep {
+        Err { act_opt: Option<usize>, label: StepLabel, msg: String, err_state: MachineState },
+        AlwaysBroken { prop_idx: usize, label: StepLabel, next_state: MachineState },
+        RefineBroken { label: StepLabel, before_abs: Val, after_abs: Val, next_state: MachineState },
+        Ok { act_opt: Option<usize>, label: StepLabel, key: u128, next_state: MachineState },
+    }
+
+    let expand_one = |cur_idx: usize, prev_state: &MachineState, seen: &FingerprintMap| -> (usize, bool, usize, Vec<ExpandedStep>) {
+        if started.elapsed() > deadline {
+            return (cur_idx, false, 0, Vec::new());
+        }
+        let prev_obj =
+            if !always_props.is_empty() || !action_constraints.is_empty() { Some(state_as_object(module, prev_state)) } else { None };
+        let prev_abs = if abstract_graph.is_some() { eval_refines(prev_state) } else { None };
+
         enum StepOutcome {
             Ok(MachineState),
             Err(String, MachineState),
         }
-        let mut step_candidates: Vec<(Option<usize>, String, StepOutcome)> = Vec::new();
+        let mut raw_steps: Vec<(Option<usize>, StepLabel, StepOutcome)> = Vec::new();
+        let mut seen_transitions = 0usize;
 
-        // 1. Fire exported actions.
         for (act_idx, action) in module.actions.iter().enumerate() {
-            for args in &action_args[act_idx] {
-                if started.elapsed() > deadline {
-                    exhaustive = false;
-                    break;
-                }
+            for (arg_idx, args) in action_args[act_idx].iter().enumerate() {
                 let mut next_state = prev_state.clone();
                 let mut env = Env::new(module, &consts, &var_index, &mut next_state);
                 let call_res = env.call_fn(&action.func, args);
-                let label = format_call(&action.func.name, args);
+                let label = StepLabel::Action(act_idx, arg_idx);
                 match call_res {
-                    Err(EvalFlow::RuntimeTrap(msg)) => {
-                        step_candidates.push((Some(act_idx), label, StepOutcome::Err(msg, next_state)));
-                    }
+                    Err(EvalFlow::RuntimeTrap(msg)) => raw_steps.push((Some(act_idx), label, StepOutcome::Err(msg, next_state))),
                     Err(EvalFlow::UserThrow(msg)) if module.strict_throws => {
-                        step_candidates.push((Some(act_idx), label, StepOutcome::Err(msg, next_state)));
+                        raw_steps.push((Some(act_idx), label, StepOutcome::Err(msg, next_state)))
                     }
                     Ok(Val::Promise(p)) if matches!(*p, PromiseVal::Rejected(_)) => {
                         if let PromiseVal::Rejected(msg) = *p {
-                            step_candidates.push((
+                            raw_steps.push((
                                 Some(act_idx),
                                 label,
                                 StepOutcome::Err(format!("UnhandledPromiseRejection: {msg}"), next_state),
@@ -2155,16 +2263,12 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
                         }
                     }
                     Err(_) => {}
-                    Ok(_) => {
-                        if next_state != prev_state {
-                            step_candidates.push((Some(act_idx), label, StepOutcome::Ok(next_state)));
-                        }
-                    }
+                    Ok(_) if next_state != *prev_state => raw_steps.push((Some(act_idx), label, StepOutcome::Ok(next_state))),
+                    Ok(_) => {}
                 }
             }
         }
 
-        // 2. Interleave pending microtasks and timers (`setTimeout`, `Promise.then`, `await` continuations).
         let has_micro = prev_state.tasks.iter().any(|t| t.is_microtask);
         for ti in 0..prev_state.tasks.len() {
             let task = &prev_state.tasks[ti];
@@ -2177,37 +2281,19 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
             env.scopes.push(popped.captured);
             let run_res = env.exec_seq(&popped.body);
             env.scopes.pop();
-            let label = format!("<{}>", popped.label);
+            let label = StepLabel::Task(format!("<{}>", popped.label));
             match run_res {
-                Err(EvalFlow::RuntimeTrap(msg)) => step_candidates.push((None, label, StepOutcome::Err(msg, next_state))),
-                Err(EvalFlow::UserThrow(msg)) if module.strict_throws => {
-                    step_candidates.push((None, label, StepOutcome::Err(msg, next_state)))
-                }
-                Ok(()) | Err(EvalFlow::Return(_)) => step_candidates.push((None, label, StepOutcome::Ok(next_state))),
+                Err(EvalFlow::RuntimeTrap(msg)) => raw_steps.push((None, label, StepOutcome::Err(msg, next_state))),
+                Err(EvalFlow::UserThrow(msg)) if module.strict_throws => raw_steps.push((None, label, StepOutcome::Err(msg, next_state))),
+                Ok(()) | Err(EvalFlow::Return(_)) => raw_steps.push((None, label, StepOutcome::Ok(next_state))),
                 Err(_) => {}
             }
         }
 
-        for (act_opt, label, outcome) in step_candidates {
+        let mut out = Vec::with_capacity(raw_steps.len());
+        for (act_opt, label, outcome) in raw_steps {
             match outcome {
-                StepOutcome::Err(msg, err_state) => {
-                    let prop_name = act_opt.map_or_else(|| label.clone(), |ai| module.actions[ai].func.name.clone());
-                    let prop_span =
-                        act_opt.map(|ai| module.actions[ai].func.span).or_else(|| module.vars.first().map(|v| v.span)).unwrap_or_default();
-                    let key = format!("action:{prop_name}");
-                    if reported_props.insert(key) {
-                        let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
-                        trace.push(TraceStep { action: label, state_summary: format_state(module, &err_state) });
-                        violations.push(Violation {
-                            kind: ViolationKind::ActionRuntimeError,
-                            property: prop_name.clone(),
-                            span: prop_span,
-                            detail: format!("`{prop_name}` threw {msg}"),
-                            trace,
-                            cycle_start: None,
-                        });
-                    }
-                }
+                StepOutcome::Err(msg, err_state) => out.push(ExpandedStep::Err { act_opt, label, msg, err_state }),
                 StepOutcome::Ok(next_state) => {
                     if !check_state_constraints(&next_state) {
                         continue;
@@ -2226,71 +2312,190 @@ pub fn check_spec(module: &SpecModule) -> CheckReport {
                         if pruned {
                             continue;
                         }
-                        for prop in &always_props {
-                            if reported_props.contains(&prop.func.name) {
-                                continue;
-                            }
+                        for (prop_idx, prop) in always_props.iter().enumerate() {
                             let mut copy = next_state.clone();
                             let mut env = Env::new(module, &consts, &var_index, &mut copy);
                             let call_args = if prop.func.params.is_empty() { &[][..] } else { std::slice::from_ref(prev_val) };
                             if matches!(env.call_fn(&prop.func, call_args), Ok(v) if !v.truthy()) {
-                                reported_props.insert(prop.func.name.clone());
-                                let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
-                                trace.push(TraceStep { action: label.clone(), state_summary: format_state(module, &next_state) });
-                                violations.push(Violation {
-                                    kind: ViolationKind::ActionProperty,
-                                    property: prop.func.name.clone(),
-                                    span: prop.func.span,
-                                    detail: format!("`@always` property `{}` violated by {label}", prop.func.name),
-                                    trace,
-                                    cycle_start: None,
-                                });
+                                let label_copy = match &label {
+                                    StepLabel::Action(a, b) => StepLabel::Action(*a, *b),
+                                    StepLabel::Task(s) => StepLabel::Task(s.clone()),
+                                };
+                                out.push(ExpandedStep::AlwaysBroken { prop_idx, label: label_copy, next_state: next_state.clone() });
                             }
                         }
                     }
-                    if let (Some(prop), Some(abs), Some(before_abs)) = (refines_prop, &abstract_graph, &prev_abs)
-                        && !reported_props.contains(&prop.func.name)
+                    if let (Some(abs), Some(before_abs)) = (&abstract_graph, &prev_abs)
                         && let Some(after_abs) = eval_refines(&next_state)
                         && after_abs != *before_abs
                         && !abs.transitions.contains(&(before_abs.clone(), after_abs.clone()))
                     {
-                        reported_props.insert(prop.func.name.clone());
-                        let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
-                        trace.push(TraceStep { action: label.clone(), state_summary: format_state(module, &next_state) });
-                        violations.push(Violation {
-                            kind: ViolationKind::Refinement,
-                            property: prop.func.name.clone(),
-                            span: prop.func.span,
-                            detail: format!(
-                                "`@refines` `{}` violated: abstract transition {before_abs} -> {after_abs} is not allowed",
-                                prop.func.name
-                            ),
-                            trace,
-                            cycle_start: None,
+                        let label_copy = match &label {
+                            StepLabel::Action(a, b) => StepLabel::Action(*a, *b),
+                            StepLabel::Task(s) => StepLabel::Task(s.clone()),
+                        };
+                        out.push(ExpandedStep::RefineBroken {
+                            label: label_copy,
+                            before_abs: before_abs.clone(),
+                            after_abs,
+                            next_state: next_state.clone(),
                         });
                     }
-                    total_transitions += 1;
-                    let key = state_key(module, &consts, &var_index, &next_state, view_fn);
-                    let next_idx = if let Some(&existing) = visited.get(&key) {
-                        existing
-                    } else {
-                        if states.len() >= MAX_STATES {
-                            exhaustive = false;
-                            continue;
-                        }
-                        let id = states.len();
-                        visited.insert(key, id);
-                        states.push(next_state);
-                        parent.push(Some((cur_idx, label.clone())));
-                        edges.push(Vec::new());
-                        queue.push_back(id);
-                        check_state_invariants(&states[id], id, &states, &parent, &mut reported_props, &mut violations);
-                        id
-                    };
-                    edges[cur_idx].push((next_idx, act_opt, label));
+                    let key = state_fingerprint(module, &consts, &var_index, &next_state, view_fn);
+                    if !needs_graph && seen.contains_key(&key) {
+                        seen_transitions += 1;
+                        continue;
+                    }
+                    out.push(ExpandedStep::Ok { act_opt, label, key, next_state });
                 }
             }
         }
+        (cur_idx, true, seen_transitions, out)
+    };
+
+    // Level-synchronous BFS: parallelizes frontier expansion and invariant checks across all cores
+    // with `rayon` while committing states in deterministic frontier order for shortest traces.
+    while !frontier.is_empty() {
+        if all_safety_reported(&reported_props) {
+            break;
+        }
+        if started.elapsed() > deadline || states.len() >= MAX_STATES {
+            exhaustive = false;
+            break;
+        }
+        let layer_results: Vec<(usize, bool, usize, Vec<ExpandedStep>)> = if frontier.len() >= PAR_FRONTIER_THRESHOLD {
+            frontier.par_iter().map(|&cur_idx| expand_one(cur_idx, &states[cur_idx], &visited)).collect()
+        } else {
+            frontier.iter().map(|&cur_idx| expand_one(cur_idx, &states[cur_idx], &visited)).collect()
+        };
+
+        let mut next_frontier = Vec::new();
+        for (cur_idx, completed, seen_count, steps) in layer_results {
+            total_transitions += seen_count;
+            if !completed {
+                exhaustive = false;
+            }
+            for step in steps {
+                match step {
+                    ExpandedStep::Err { act_opt, label, msg, err_state } => {
+                        let label_str = label.resolve(module, &action_args);
+                        let prop_name = act_opt.map_or_else(|| label_str.clone(), |ai| module.actions[ai].func.name.clone());
+                        let prop_span = act_opt
+                            .map(|ai| module.actions[ai].func.span)
+                            .or_else(|| module.vars.first().map(|v| v.span))
+                            .unwrap_or_default();
+                        let key = format!("action:{prop_name}");
+                        if reported_props.insert(key) {
+                            let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
+                            trace.push(TraceStep { action: label_str, state_summary: format_state(module, &err_state) });
+                            violations.push(Violation {
+                                kind: ViolationKind::ActionRuntimeError,
+                                property: prop_name.clone(),
+                                span: prop_span,
+                                detail: format!("`{prop_name}` threw {msg}"),
+                                trace,
+                                cycle_start: None,
+                            });
+                        }
+                    }
+                    ExpandedStep::AlwaysBroken { prop_idx, label, next_state } => {
+                        let prop = always_props[prop_idx];
+                        if reported_props.insert(prop.func.name.clone()) {
+                            let label_str = label.resolve(module, &action_args);
+                            let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
+                            trace.push(TraceStep { action: label_str.clone(), state_summary: format_state(module, &next_state) });
+                            violations.push(Violation {
+                                kind: ViolationKind::ActionProperty,
+                                property: prop.func.name.clone(),
+                                span: prop.func.span,
+                                detail: format!("`@always` property `{}` violated by {label_str}", prop.func.name),
+                                trace,
+                                cycle_start: None,
+                            });
+                        }
+                    }
+                    ExpandedStep::RefineBroken { label, before_abs, after_abs, next_state } => {
+                        if let Some(prop) = refines_prop
+                            && reported_props.insert(prop.func.name.clone())
+                        {
+                            let label_str = label.resolve(module, &action_args);
+                            let mut trace = reconstruct_trace(module, &states, &parent, cur_idx);
+                            trace.push(TraceStep { action: label_str, state_summary: format_state(module, &next_state) });
+                            violations.push(Violation {
+                                kind: ViolationKind::Refinement,
+                                property: prop.func.name.clone(),
+                                span: prop.func.span,
+                                detail: format!(
+                                    "`@refines` `{}` violated: abstract transition {before_abs} -> {after_abs} is not allowed",
+                                    prop.func.name
+                                ),
+                                trace,
+                                cycle_start: None,
+                            });
+                        }
+                    }
+                    ExpandedStep::Ok { act_opt, label, key, next_state } => {
+                        total_transitions += 1;
+                        let next_idx = if let Some(&existing) = visited.get(&key) {
+                            existing
+                        } else {
+                            if states.len() >= MAX_STATES {
+                                exhaustive = false;
+                                continue;
+                            }
+                            let id = states.len();
+                            visited.insert(key, id);
+                            states.push(next_state);
+                            parent.push(Some((cur_idx, label.resolve(module, &action_args))));
+                            if needs_graph {
+                                edges.push(Vec::new());
+                            }
+                            next_frontier.push(id);
+                            id
+                        };
+                        if needs_graph {
+                            edges[cur_idx].push((next_idx, act_opt, label.resolve(module, &action_args)));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !invariants.is_empty() && !next_frontier.is_empty() {
+            let inv_hits: Vec<(usize, Vec<InvariantHit>)> = if next_frontier.len() >= PAR_FRONTIER_THRESHOLD {
+                next_frontier
+                    .par_iter()
+                    .filter_map(|&id| {
+                        let broken = eval_invariants_for(&states[id], &reported_props);
+                        (!broken.is_empty()).then_some((id, broken))
+                    })
+                    .collect()
+            } else {
+                next_frontier
+                    .iter()
+                    .filter_map(|&id| {
+                        let broken = eval_invariants_for(&states[id], &reported_props);
+                        (!broken.is_empty()).then_some((id, broken))
+                    })
+                    .collect()
+            };
+            for (id, broken) in inv_hits {
+                for (pi, kind, detail) in broken {
+                    let prop = invariants[pi];
+                    if reported_props.insert(prop.func.name.clone()) {
+                        violations.push(Violation {
+                            kind,
+                            property: prop.func.name.clone(),
+                            span: prop.func.span,
+                            detail,
+                            trace: reconstruct_trace(module, &states, &parent, id),
+                            cycle_start: None,
+                        });
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
     }
 
     // Deadlock check when `@noDeadlock` is requested and exploration finished cleanly.

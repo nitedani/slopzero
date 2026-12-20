@@ -406,19 +406,27 @@ fn restores_target(cx: &Cx, stmt: &Statement, target: &str, saved_name: &str) ->
 }
 
 fn is_local_in_block(cx: &Cx, block_id: NodeId, target: &str) -> bool {
-    // Only consider a plain identifier local if it is declared inside the enclosing function
-    // (not module-level and not a member expression on an outer object).
+    // Member expressions (`this.x`, `ctx.costly`, `res.edns`) always mutate shared state.
     if target.contains('.') {
         return false;
     }
     let owner_fn = cx.enclosing_function(block_id).unwrap_or(block_id);
     let owner_span = cx.semantic.nodes().kind(owner_fn).span();
+    let is_sync_iife = cx.ancestors(owner_fn).take(2).any(|(pid, kind)| {
+        matches!(kind, AstKind::CallExpression(c) if c.callee.get_inner_expression().span() == owner_span || c.arguments.iter().any(|a| a.span() == owner_span))
+            || matches!(cx.parent(pid).1, AstKind::CallExpression(c) if c.callee.span().contains_inclusive(owner_span))
+    });
     let scoping = cx.semantic.scoping();
     for sym in scoping.symbol_ids() {
         if scoping.symbol_name(sym) == target {
-            let decl_span = cx.semantic.nodes().kind(scoping.symbol_declaration(sym)).span();
+            let decl_id = scoping.symbol_declaration(sym);
+            let decl_span = cx.semantic.nodes().kind(decl_id).span();
             if owner_span.contains_inclusive(decl_span) {
-                // Local to this function — unless captured by an inner closure, throwing discards it.
+                return true;
+            }
+            // A local variable of an enclosing function mutated only inside a synchronous IIFE or
+            // `forEach` callback is discarded along with the outer frame if a throw unwinds it.
+            if is_sync_iife && cx.enclosing_function(decl_id).is_some() {
                 return true;
             }
         }

@@ -390,3 +390,24 @@ export const alwaysCleaned = () => cleaned && /^[ab]$/.test(mode);
     let cf = run_rules(&[("cf.tla.ts", control_flow)], &["spec-invariant-violation"]);
     assert!(cf.is_empty(), "try/catch/finally + switch should preserve alwaysCleaned: {cf:?}");
 }
+
+#[test]
+fn parallel_bfs_explores_past_50k_states_cleanly() {
+    // 40 x 40 x 40 = 64,000 reachable states (exceeds the legacy 50,000-state cap).
+    // Violated only at the final corner (39, 39, 39) at BFS depth 117.
+    let grid = r#"
+let a = 0;
+let b = 0;
+let c = 0;
+
+export const incA = () => { if (a < 39) a += 1; };
+export const incB = () => { if (b < 39) b += 1; };
+export const incC = () => { if (c < 39) c += 1; };
+
+/** @invariant */
+export const notCorner = () => !(a === 39 && b === 39 && c === 39);
+"#;
+    let findings = run_rules(&[("grid.tla.ts", grid)], &["spec-invariant-violation"]);
+    assert_eq!(findings.len(), 1, "expected parallel BFS to explore past 50k states and hit (39,39,39): {findings:?}");
+    assert!(findings[0].message.contains("notCorner"), "{}", findings[0].message);
+}
