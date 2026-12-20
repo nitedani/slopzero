@@ -209,11 +209,22 @@ fn returned_from<'b, 'a>(statements: &'b [Statement<'a>]) -> Option<&'b Expressi
 }
 
 /// `expect(x)`, `expect.soft(x)`, `expect.poll(fn)`: the call a matcher chain starts from.
-fn is_expect_base(call: &CallExpression) -> bool {
+/// Ignores locally declared `function expect(...)` helpers that are not the test runner's matcher.
+fn is_expect_base(cx: &Cx, call: &CallExpression) -> bool {
+    let is_runner_expect = |id: &oxc_ast::ast::IdentifierReference| {
+        if id.name != "expect" {
+            return false;
+        }
+        let scoping = cx.semantic.scoping();
+        let Some(sym) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
+            return true;
+        };
+        scoping.symbol_flags(sym).is_import()
+    };
     match call.callee.get_inner_expression() {
-        Expression::Identifier(id) => id.name == "expect",
+        Expression::Identifier(id) => is_runner_expect(id),
         Expression::StaticMemberExpression(m) => {
-            matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "expect")
+            matches!(m.object.get_inner_expression(), Expression::Identifier(id) if is_runner_expect(id))
                 && matches!(m.property.name.as_str(), "soft" | "poll" | "element")
         }
         _ => false,
@@ -265,7 +276,7 @@ pub fn walk(cx: &Cx, out: &mut Vec<Finding>) {
                         roles.insert(callback, Role { block, concurrent: inherited || chain.contains(&"concurrent") });
                     }
                     registrations.push(Registration { call, node: node.id(), block, chain });
-                } else if is_expect_base(call) {
+                } else if is_expect_base(cx, call) {
                     expects.push((node.id(), call));
                 } else if matches!(chain.as_slice(), ["vi" | "jest", "mock"]) {
                     mocks.push(call);
@@ -335,13 +346,13 @@ fn without_extension(specifier: &str) -> &str {
 /// `expect(x);` with no matcher, and `expect(x).toBeTruthy;` with a matcher that is never called.
 fn invalid_expect(cx: &Cx, node: NodeId, expression: &Expression, out: &mut Vec<Finding>) {
     match expression.get_inner_expression() {
-        Expression::CallExpression(call) if is_expect_base(call) => {
+        Expression::CallExpression(call) if is_expect_base(cx, call) => {
             out.push(cx.finding(&INVALID_EXPECT_CALL, node, "`expect(…)` has no matcher, so it checks nothing".to_string()));
         }
         Expression::StaticMemberExpression(m) => {
             let name = m.property.name.as_str();
             let matcher = name.starts_with("to") && name[2..].starts_with(|c: char| c.is_ascii_uppercase());
-            if (matcher || matches!(name, "not" | "resolves" | "rejects")) && starts_from_expect(&m.object) {
+            if (matcher || matches!(name, "not" | "resolves" | "rejects")) && starts_from_expect(cx, &m.object) {
                 let message = format!("`.{name}` is read and never called, so it checks nothing");
                 out.push(cx.finding(&INVALID_EXPECT_CALL, node, message));
             }
@@ -351,10 +362,10 @@ fn invalid_expect(cx: &Cx, node: NodeId, expression: &Expression, out: &mut Vec<
 }
 
 /// Whether a member chain starts from an `expect(…)` call.
-fn starts_from_expect(e: &Expression) -> bool {
+fn starts_from_expect(cx: &Cx, e: &Expression) -> bool {
     match e.get_inner_expression() {
-        Expression::CallExpression(call) => is_expect_base(call),
-        Expression::StaticMemberExpression(m) => starts_from_expect(&m.object),
+        Expression::CallExpression(call) => is_expect_base(cx, call),
+        Expression::StaticMemberExpression(m) => starts_from_expect(cx, &m.object),
         _ => false,
     }
 }
@@ -391,17 +402,18 @@ fn conditional_expect(cx: &Cx, node: NodeId, roles: &BTreeMap<NodeId, Role>, see
         match kind {
             AstKind::IfStatement(i) if !i.test.span().contains_inclusive(child) => {
                 let in_consequent = i.consequent.span().contains_inclusive(child);
-                let other = if in_consequent { i.alternate.as_ref().map(GetSpan::span) } else { Some(i.consequent.span()) };
+                let other_stmt = if in_consequent { i.alternate.as_ref() } else { Some(&i.consequent) };
+                let other = other_stmt.map(GetSpan::span);
+                let other_fails = other_stmt.is_some_and(|s| branch_fails(s));
+                let siblings = cx.sibling_statements(id).unwrap_or_default();
+                let pre_asserted = siblings
+                    .iter()
+                    .take_while(|s| s.span().end <= i.span.start)
+                    .any(|s| asserts_branch_condition(cx, s, &i.test, in_consequent));
                 // A branch that returns or throws leaves the other path to the statements after the `if`.
-                let after =
-                    (in_consequent && i.alternate.is_none() && !super::can_complete(std::slice::from_ref(&i.consequent))).then(|| {
-                        cx.sibling_statements(id)
-                            .unwrap_or_default()
-                            .iter()
-                            .filter(|s| s.span().start >= i.span.end)
-                            .any(|s| asserts(s.span()))
-                    });
-                if other.is_none_or(|s| !asserts(s)) && after != Some(true) {
+                let after = (in_consequent && i.alternate.is_none() && !super::can_complete(std::slice::from_ref(&i.consequent)))
+                    .then(|| siblings.iter().filter(|s| s.span().start >= i.span.end).any(|s| asserts(s.span())));
+                if other.is_none_or(|s| !asserts(s)) && !other_fails && !pre_asserted && after != Some(true) {
                     conditions.push((i.test.span(), "only when this `if` holds"));
                 }
             }
@@ -414,10 +426,13 @@ fn conditional_expect(cx: &Cx, node: NodeId, roles: &BTreeMap<NodeId, Role>, see
             AstKind::LogicalExpression(l) if l.right.span().contains_inclusive(child) => {
                 conditions.push((l.left.span(), "only when the left side of this condition allows it"));
             }
-            AstKind::CatchClause(_) => {
+            AstKind::CatchClause(c) => {
                 let (statement, AstKind::TryStatement(t)) = cx.parent(id) else { break };
-                let after = cx.sibling_statements(statement).unwrap_or_default().iter().filter(|s| s.span().start >= t.span.end);
-                if !fails_on_its_own(t.block.body.iter().chain(after)) {
+                let after: Vec<&Statement> =
+                    cx.sibling_statements(statement).unwrap_or_default().iter().filter(|s| s.span().start >= t.span.end).collect();
+                if !fails_on_its_own(t.block.body.iter().chain(after.iter().copied()))
+                    && !catch_assignment_asserted_after(&c.body.body, &after)
+                {
                     reason.get_or_insert("only when the `try` above throws");
                 }
             }
@@ -472,6 +487,129 @@ fn reads_local(cx: &Cx, condition: Span, body: Span) -> bool {
 /// Statements that fail the test when the `try` before the `catch` does not throw: a `throw`, a
 /// call of `fail()`, `expect.fail()` or `expect.unreachable()`, or an assertion of one literal
 /// against another, `expect(true).toBe(false)`.
+fn branch_fails(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::BlockStatement(b) => fails_on_its_own(&b.body),
+        other => fails_on_its_own(std::slice::from_ref(other)),
+    }
+}
+
+/// Whether `stmt` already asserted the boolean condition controlling `if (test)` before entering
+/// `in_consequent` (e.g. `expect(r.success).toBe(false)` before `if (!r.success)`, or
+/// `expect(res).toBeTruthy()` before `if (res)`).
+fn asserts_branch_condition(cx: &Cx, stmt: &Statement, test: &Expression, in_consequent: bool) -> bool {
+    let Statement::ExpressionStatement(e) = stmt else { return false };
+    let Expression::CallExpression(call) = e.expression.get_inner_expression() else { return false };
+    let (expr, want_truthy) = unwrap_condition(cx, test, in_consequent);
+    if let Some(a) = super::assertion(call)
+        && let Some(subject) = a.subject
+    {
+        let subj = cx.text()[subject.span().start as usize..subject.span().end as usize].trim();
+        if subj != expr {
+            return false;
+        }
+        let arg_bool = a.arguments.first().and_then(Argument::as_expression).and_then(|e| match e.get_inner_expression() {
+            Expression::BooleanLiteral(b) => Some(b.value),
+            _ => None,
+        });
+        let matched = match a.matcher {
+            "toBe" | "toEqual" | "toStrictEqual" => arg_bool.map(|b| if a.negated { !b } else { b }),
+            "toBeTruthy" | "toBeDefined" | "toBeInstanceOf" => Some(!a.negated),
+            "toBeFalsy" => Some(a.negated),
+            "toBeNull" | "toBeUndefined" | "toBeNil" => a.negated.then_some(true),
+            _ => None,
+        };
+        if matched == Some(want_truthy) {
+            return true;
+        }
+    }
+    // `assert(cond)` / `assert.ok(cond)` dominating `if (cond)`
+    if want_truthy
+        && matches!(super::callee_name(&call.callee), Some("assert" | "ok" | "invariant"))
+        && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
+    {
+        let arg_src = cx.text()[arg.span().start as usize..arg.span().end as usize].trim();
+        return arg_src == expr;
+    }
+    false
+}
+
+/// Strips outer `!` / `=== true` / `=== false` / `!== undefined` / `!== null` from an `if` test
+/// to recover the tested expression text and required boolean sense.
+fn unwrap_condition<'a>(cx: &'a Cx, test: &Expression, in_consequent: bool) -> (&'a str, bool) {
+    let mut e = test.get_inner_expression();
+    let mut truthy = in_consequent;
+    loop {
+        match e {
+            Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::LogicalNot => {
+                truthy = !truthy;
+                e = u.argument.get_inner_expression();
+            }
+            Expression::BinaryExpression(b) => {
+                let (lhs, rhs) = (b.left.get_inner_expression(), b.right.get_inner_expression());
+                let eq = matches!(b.operator, oxc_ast::ast::BinaryOperator::StrictEquality | oxc_ast::ast::BinaryOperator::Equality);
+                let ne = matches!(b.operator, oxc_ast::ast::BinaryOperator::StrictInequality | oxc_ast::ast::BinaryOperator::Inequality);
+                if (eq || ne)
+                    && let Expression::BooleanLiteral(bl) = rhs
+                {
+                    if (bl.value && ne) || (!bl.value && eq) {
+                        truthy = !truthy;
+                    }
+                    e = lhs;
+                    continue;
+                }
+                if ne && rhs.is_null_or_undefined() {
+                    e = lhs;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    (cx.text()[e.span().start as usize..e.span().end as usize].trim(), truthy)
+}
+
+/// Whether a variable assigned inside `catch` (e.g. `error = e`) is asserted to be defined/truthy
+/// after the `try/catch`, so the test fails if `try` never threw.
+fn catch_assignment_asserted_after(catch_body: &[Statement], after: &[&Statement]) -> bool {
+    let mut assigned = Vec::new();
+    for s in catch_body {
+        if let Statement::ExpressionStatement(e) = s
+            && let Expression::AssignmentExpression(a) = e.expression.get_inner_expression()
+            && let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+        {
+            assigned.push(id.name.as_str());
+        }
+    }
+    if assigned.is_empty() {
+        return false;
+    }
+    after.iter().any(|s| {
+        let Statement::ExpressionStatement(e) = s else { return false };
+        let Expression::CallExpression(call) = e.expression.get_inner_expression() else { return false };
+        let Some(a) = super::assertion(call) else { return false };
+        let Some(subject) = a.subject else { return false };
+        let Expression::Identifier(id) = subject.get_inner_expression() else { return false };
+        if !assigned.contains(&id.name.as_str()) {
+            return false;
+        }
+        match a.matcher {
+            "toBeDefined" | "toBeTruthy" | "toBeInstanceOf" => !a.negated,
+            "toBeUndefined" | "toBeNull" | "toBeFalsy" => a.negated,
+            "toBe" | "toEqual" | "toStrictEqual" => {
+                a.arguments.first().and_then(Argument::as_expression).is_some_and(|arg| match arg.get_inner_expression() {
+                    Expression::BooleanLiteral(b) => b.value != a.negated,
+                    Expression::Identifier(id) if id.name == "undefined" => a.negated,
+                    Expression::NullLiteral(_) => a.negated,
+                    _ => !a.negated,
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
 fn fails_on_its_own<'b, 'a: 'b>(statements: impl IntoIterator<Item = &'b Statement<'a>>) -> bool {
     statements.into_iter().any(|s| match s {
         Statement::ThrowStatement(_) => true,
@@ -609,7 +747,7 @@ fn container(cx: &Cx, call: NodeId, roles: &BTreeMap<NodeId, Role>) -> Option<No
 /// A snapshot matcher inside a concurrent test whose `expect` is not the test's own.
 fn concurrent_snapshot(cx: &Cx, node: NodeId, call: &CallExpression, roles: &BTreeMap<NodeId, Role>, out: &mut Vec<Finding>) {
     let Expression::StaticMemberExpression(matcher) = call.callee.get_inner_expression() else { return };
-    let Some(expect) = expect_identifier(&matcher.object) else { return };
+    let Some(expect) = expect_identifier(cx, &matcher.object) else { return };
     let Some(test) = cx.ancestors(node).find(|(id, _)| roles.get(id).is_some_and(|r| r.block == Block::Test)).map(|(id, _)| id) else {
         return;
     };
@@ -629,9 +767,9 @@ fn concurrent_snapshot(cx: &Cx, node: NodeId, call: &CallExpression, roles: &BTr
 }
 
 /// The `expect` identifier a matcher chain starts from.
-fn expect_identifier<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b oxc_ast::ast::IdentifierReference<'a>> {
+fn expect_identifier<'b, 'a>(cx: &Cx, e: &'b Expression<'a>) -> Option<&'b oxc_ast::ast::IdentifierReference<'a>> {
     match e.get_inner_expression() {
-        Expression::CallExpression(call) if is_expect_base(call) => match call.callee.get_inner_expression() {
+        Expression::CallExpression(call) if is_expect_base(cx, call) => match call.callee.get_inner_expression() {
             Expression::Identifier(id) => Some(id),
             Expression::StaticMemberExpression(m) => match m.object.get_inner_expression() {
                 Expression::Identifier(id) => Some(id),
@@ -639,7 +777,7 @@ fn expect_identifier<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b oxc_ast::ast::
             },
             _ => None,
         },
-        Expression::StaticMemberExpression(m) => expect_identifier(&m.object),
+        Expression::StaticMemberExpression(m) => expect_identifier(cx, &m.object),
         _ => None,
     }
 }

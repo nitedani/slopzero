@@ -21,10 +21,21 @@ pub static RULE: Rule = Rule {
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.of_kind(AstType::CallExpression) {
         if let AstKind::CallExpression(call) = node.kind()
-            && super::callee_name(&call.callee) == Some("setInterval")
+            && is_global_set_interval(&call.callee)
             && matches!(cx.parent(node.id()).1, AstKind::ExpressionStatement(_))
         {
             out.push(cx.finding(&RULE, node.id(), "this interval can never be cleared".to_string()));
         }
+    }
+}
+
+fn is_global_set_interval(callee: &oxc_ast::ast::Expression) -> bool {
+    match callee.get_inner_expression() {
+        oxc_ast::ast::Expression::Identifier(id) => id.name == "setInterval",
+        oxc_ast::ast::Expression::StaticMemberExpression(m) => {
+            m.property.name == "setInterval"
+                && matches!(m.object.get_inner_expression(), oxc_ast::ast::Expression::Identifier(id) if matches!(id.name.as_str(), "window" | "globalThis" | "self"))
+        }
+        _ => false,
     }
 }

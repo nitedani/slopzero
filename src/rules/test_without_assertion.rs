@@ -44,11 +44,15 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 || body_text.contains("assertType")
                 || body_text.contains("Expect<")
                 || body_text.contains("assertEqual")
+                || body_text.contains(" satisfies ")
+                || (body_text.contains("type ") && body_text.contains("extends "))
             {
                 continue;
             }
-            if (title_lower.contains("passing") || title_lower.contains("valid"))
-                && (body_text.contains(".parse(") || body_text.contains(".validate("))
+            // Positive validation tests (`schema.parse(input)` / `await schema.parseAsync(input)`)
+            // outside a `try` block fail the test by throwing on invalid input.
+            if (body_text.contains(".parse(") || body_text.contains(".parseAsync(") || body_text.contains(".validate("))
+                && !body_text.contains("try")
             {
                 continue;
             }

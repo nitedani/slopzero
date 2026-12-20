@@ -119,6 +119,8 @@ fn written(kind: &AstKind, hasher: &mut Xxh3) {
             text(hasher, e.operator.as_str());
             hasher.update(&[u8::from(e.prefix)]);
         }
+        AstKind::Function(f) => hasher.update(&[u8::from(f.r#async), u8::from(f.generator)]),
+        AstKind::ArrowFunctionExpression(f) => hasher.update(&[u8::from(f.r#async)]),
         _ => {}
     }
 }

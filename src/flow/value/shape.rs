@@ -239,7 +239,9 @@ fn unmodified(d: &mut ValueDomain, cx: &Cx, found: &Loop, region: &[bool]) {
             return;
         }
     }
-    if read.iter().any(|l| writes(cx, region, *l, NONE)) {
+    let mut check_region = region.to_vec();
+    check_region[found.head as usize] = true;
+    if read.iter().any(|l| writes(cx, &check_region, *l, NONE)) {
         return;
     }
     let span = body.blocks[found.head as usize].span;

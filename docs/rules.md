@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 518 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 524 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,9 +8,9 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 187 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 191 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 41 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| async | 43 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
@@ -30,7 +30,13 @@ What one file's syntax, scopes and control flow show.
 | `array-callback-return` | P1 | local | correctness | A `.filter`, `.find`, `.some`, `.every`, `.reduce`, `.flatMap` or `.sort` callback with a block body where a path, or a bare `return`, gives no value; a callback with no `return` at all is `map-without-return` |
 | `async-promise-executor` | P1 | local | async | `new Promise(async (resolve) => …)`: a throw inside the executor becomes an unhandled rejection and the promise never settles |
 | `async-read-before-await` | P1 | local | async | A property of an object read into a local before an `await` that receives that same object, and only used after the `await` |
+| `cached-rejected-promise` | P2 | local | async | Memoizing a Promise in a cache (`cache[key] = p` / `cache.set(key, p)`) without evicting it on rejection permanently poisons future retries after a transient failure |
 | `date-month-zero-indexed-bug` | P2 | local | correctness | Off-by-one 0-indexed `Date` month bug: `setMonth(12)`/`setUTCMonth(12)` overflowing to next year, formatting `getMonth()`/`getUTCMonth()` without `+ 1`, or comparing `getMonth() === 12` |
+| `git-ls-files-whitespace-split` | P2 | local | correctness | Splitting `git ls-files`, `git diff --name-only`, or `git status --porcelain` output on `/\s+/` (without `-z`) silently corrupts file paths containing spaces |
+| `lossy-multimap-from-entries` | P2 | local | correctness | Converting `URLSearchParams` or `FormData` into `new Map(...)` or `Object.fromEntries(...)` silently drops duplicate values for repeated keys |
+| `throwing-timer-reject-arg` | P1 | local | async | Calling a user callback inside `setTimeout(() => reject(fn(...)))` without `try/catch` inside the timer lets a throw escape the Promise constructor as an uncaught exception |
+| `unescaped-regex-source-concat` | P2 | local | correctness | Concatenating `re.source` directly between `^`/`$` anchors or neighboring patterns in `new RegExp(...)` without `(?:...)` grouping lets top-level `\|` alternation escape the anchors |
+| `unrestored-state-on-throw` | P2 | local | correctness | Pushing onto or mutating shared state around a throwing call and restoring it only on the normal path permanently corrupts the shared state when the call throws |
 | `date-utc-two-digit-year` | P2 | local | correctness | `Date.UTC(year, ...)` with a non-constant or two-digit year silently maps years 0-99 into 1900-1999 |
 | `defensive-optional-chain-after-assert` | P3 | local | readability | Optional chaining `x?.` on a binding already narrowed non-null by `assert(x)` in the same block |
 | `edge-top-level-node-import` | P1 | local | architecture | A top-level static `node:*` builtin import in an edge/worker-targeted package crashes non-Node runtimes at module load |

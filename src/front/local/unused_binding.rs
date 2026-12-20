@@ -74,6 +74,17 @@ fn exempt(cx: &Cx, symbol: SymbolId, declaration: NodeId) -> bool {
                 return true;
             }
         }
+        AstKind::TSTypeAliasDeclaration(d) if cx.is_test() => {
+            if let oxc_ast::ast::TSType::TSTypeReference(r) = &d.type_annotation
+                && let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &r.type_name
+                && matches!(
+                    id.name.as_str(),
+                    "Expect" | "Assert" | "AssertTrue" | "AssertFalse" | "AssertEqual" | "IsExact" | "Equal" | "NotEqual"
+                )
+            {
+                return true;
+            }
+        }
         _ => {}
     }
     for ancestor in nodes.ancestor_kinds(declaration) {

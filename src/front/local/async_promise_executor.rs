@@ -32,14 +32,39 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let executor = new.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression);
-        let is_async = match executor {
-            Some(Expression::ArrowFunctionExpression(f)) => f.r#async,
-            Some(Expression::FunctionExpression(f)) => f.r#async,
-            _ => false,
+        let (is_async, handled) = match executor {
+            Some(Expression::ArrowFunctionExpression(f)) => {
+                let stmts = match &f.body {
+                    oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) => Some(b.statements.as_slice()),
+                    _ => None,
+                };
+                (f.r#async, f.r#async && stmts.is_some_and(|s| fully_caught_with_reject(cx, &f.params, s)))
+            }
+            Some(Expression::FunctionExpression(f)) => {
+                (f.r#async, f.r#async && f.body.as_ref().is_some_and(|b| fully_caught_with_reject(cx, &f.params, &b.statements)))
+            }
+            _ => (false, false),
         };
-        if is_async {
+        if is_async && !handled {
             let message = "an `async` executor: what it throws becomes an unhandled rejection, and this promise never settles".to_string();
             out.push(cx.finding(&RULE, node.id(), message));
         }
     }
+}
+
+/// An `async (resolve, reject) => { try { ... } catch (err) { ... reject(...) ... } }` executor
+/// wraps every statement in `try/catch` and forwards failures to `reject`, so throws settle the
+/// outer promise rather than becoming unhandled rejections.
+fn fully_caught_with_reject(cx: &Cx, params: &oxc_ast::ast::FormalParameters, statements: &[oxc_ast::ast::Statement]) -> bool {
+    let Some(reject_name) = params.items.get(1).and_then(|p| p.pattern.get_identifier_name()).map(|a| a.as_str()) else {
+        return false;
+    };
+    let [oxc_ast::ast::Statement::TryStatement(t)] = statements else {
+        return false;
+    };
+    let Some(handler) = &t.handler else {
+        return false;
+    };
+    let catch_text = &cx.text()[handler.body.span.start as usize..handler.body.span.end as usize];
+    catch_text.contains(&format!("{reject_name}("))
 }

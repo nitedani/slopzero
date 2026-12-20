@@ -97,6 +97,7 @@ fn stateful(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.finding(&STATEFUL_REGEX_LASTINDEX, found.node, message));
         }
     }
+    crate::front::local::astra_wave6::check_retained_regexp_lastindex(cx, &STATEFUL_REGEX_LASTINDEX, out);
 }
 
 fn non_global(cx: &Cx, out: &mut Vec<Finding>) {

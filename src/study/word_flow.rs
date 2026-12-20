@@ -1290,7 +1290,7 @@ fn domain(p: &Program, v: &Value) -> Option<ValueDomain> {
             (ty.is_none_or(|t| t.split('|').any(|part| matches!(part, "string" | "any")))).then_some(PathString)
         }
         Value::Field(_) | Value::String => Some(PathString),
-        Value::Number | Value::Flag(_) | Value::Encoded(_) => Some(DollarFree),
+        Value::Number | Value::Integer(_) | Value::Flag(_) | Value::Encoded(_) => Some(DollarFree),
         Value::Literal(s) if !s.contains('$') => Some(DollarFree),
         Value::Text(_, parts) if parts.iter().all(|v| domain(p, v).is_some()) => {
             Some(if parts.iter().all(|v| domain(p, v) == Some(DollarFree)) { DollarFree } else { PathString })
@@ -1564,7 +1564,24 @@ pub(super) fn replacements(program: &Program) -> Vec<ReplaceTemplateCaseIr> {
             }
         }
     }
-    obs.substitutions
+    // Deduplicate cases emitted across multiple callers of the same `.replace(...)` site:
+    // keep one case per `(path, line, column, token)`, preferring `DollarFree`/`SafeCallback`
+    // only when no caller proved `PathString` (and never emitting 100+ identical copies).
+    let mut dedup: BTreeMap<(String, u32, u32, String), ReplaceTemplateCaseIr> = BTreeMap::new();
+    for case in obs.substitutions {
+        let key = (case.replace_site.path.clone(), case.replace_site.line, case.replace_site.column, case.token.clone());
+        match dedup.get_mut(&key) {
+            None => {
+                dedup.insert(key, case);
+            }
+            Some(existing) => {
+                if existing.domain == ValueDomain::DollarFree && case.domain != ValueDomain::DollarFree {
+                    *existing = case;
+                }
+            }
+        }
+    }
+    dedup.into_values().collect()
 }
 
 fn has_description(v: &Value) -> bool {

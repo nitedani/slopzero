@@ -224,7 +224,7 @@ struct Parser {
 /// One member of a class, as written.
 enum Member {
     Set(Set),
-    Char(u32),
+    Char(u32, bool),
 }
 
 impl Parser {
@@ -616,10 +616,10 @@ impl Parser {
                 let c = self.next()?;
                 let high = self.class_atom(c)?;
                 match (low, high) {
-                    (Member::Char(low), Member::Char(high)) if low <= high => members.push(Member::Set(Set::of([(low, high)]))),
-                    (Member::Char(_), Member::Char(_)) => return None,
+                    (Member::Char(low, _), Member::Char(high, _)) if low <= high => members.push(Member::Set(Set::of([(low, high)]))),
+                    (Member::Char(_, _), Member::Char(_, _)) => return None,
                     _ if self.flags.unicode => return None,
-                    (low, high) => members.extend([low, Member::Char('-' as u32), high]),
+                    (low, high) => members.extend([low, Member::Char('-' as u32, false), high]),
                 }
             } else {
                 members.push(low);
@@ -629,22 +629,25 @@ impl Parser {
         let mut set = Set::default();
         let mut split = false;
         let mut combining = false;
-        let mut previous: Option<u32> = None;
+        let mut previous: Option<(u32, bool)> = None;
         for member in &members {
             match member {
                 Member::Set(s) => {
                     set = set.union(s);
                     previous = None;
                 }
-                &Member::Char(c) => {
+                &Member::Char(c, escaped) => {
                     let units = surrogates(c).filter(|_| !self.flags.unicode);
-                    split |= units.is_some() || previous.is_some_and(|p| (0xD800..=0xDBFF).contains(&p) && (0xDC00..=0xDFFF).contains(&c));
-                    combining |= is_combining(c) && previous.is_some_and(|p| !is_combining(p));
+                    split |=
+                        units.is_some() || previous.is_some_and(|(p, _)| (0xD800..=0xDBFF).contains(&p) && (0xDC00..=0xDFFF).contains(&c));
+                    // Explicit `\uXXXX` escapes intentionally list individual code points rather
+                    // than pasting a combined grapheme cluster into `[...]`.
+                    combining |= !escaped && is_combining(c) && previous.is_some_and(|(p, pe)| !pe && !is_combining(p));
                     match units {
                         Some((high, low)) => set = set.union(&Set::of([(high, high), (low, low)])),
                         None => set = set.union(&Set::char(c)),
                     }
-                    previous = Some(c);
+                    previous = Some((c, escaped));
                 }
             }
         }
@@ -663,17 +666,20 @@ impl Parser {
 
     fn class_atom(&mut self, c: char) -> Option<Member> {
         if c != '\\' {
-            return Some(Member::Char(c as u32));
+            return Some(Member::Char(c as u32, false));
         }
         let c = self.next()?;
         if let Some(set) = self.class_escape(c) {
             return Some(Member::Set(set));
         }
-        Some(Member::Char(match c {
-            'b' => 0x08,
-            '-' => '-' as u32,
-            c => self.char_escape(c)?,
-        }))
+        Some(Member::Char(
+            match c {
+                'b' => 0x08,
+                '-' => '-' as u32,
+                c => self.char_escape(c)?,
+            },
+            true,
+        ))
     }
 }
 

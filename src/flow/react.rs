@@ -17,9 +17,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// What the program's components prove, and of DOM event misuse, all its functions.
 pub fn findings(program: &Program) -> Vec<FlowFinding> {
     let mut out = Vec::new();
+    let has_react = program.files.iter().any(|f| {
+        f.flows.iter().flatten().flat_map(|b| &b.ops).any(|op| matches!(op, Op::Alloc { kind: AllocKind::Jsx, .. }))
+            || f.imports.iter().any(|i| {
+                let s = i.specifier.as_str();
+                s == "react" || s.starts_with("react/") || s == "preact" || s.starts_with("preact/") || s.contains("/react")
+            })
+    });
     for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
         dom_events(program, file, &mut out);
         for component in &facts.components {
+            if !has_react && component.cells.is_empty() && component.effects.is_empty() {
+                continue;
+            }
             let tree = Tree::new(program, file, component);
             tree.mutations(&mut out);
             tree.impurities(&mut out);

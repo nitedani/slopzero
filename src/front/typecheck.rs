@@ -635,7 +635,9 @@ const MISSING_TYPES: &[&str] =
 
 /// The rules that would report every parameter of a JavaScript file, where each one is `any`
 /// or untyped collections widen to `unknown`.
-static NEED_ANNOTATIONS: [&Rule; 6] = [
+static NEED_ANNOTATIONS: [&Rule; 8] = [
+    &CONFUSING_VOID_EXPRESSION,
+    &IMPLIED_EVAL,
     &UNSAFE_ANY_LEAK,
     &UNSAFE_ARGUMENT,
     &UNCHECKED_REJECTION_PARAMETER,
@@ -1262,8 +1264,12 @@ fn filter_file(
             continue;
         }
         if std::ptr::eq(rule, &FLOATING_PROMISE)
-            && outermost_call(&semantic, range)
-                .is_some_and(|c| returns_argument(c) || is_zero_delete_splice(c) || handled_by_callee(program, &path, &lines, c))
+            && outermost_call(&semantic, range).is_some_and(|c| {
+                returns_argument(c)
+                    || is_zero_delete_splice(c)
+                    || (frame.message.id.starts_with("floatingPromiseArray") && is_container_removal(c))
+                    || handled_by_callee(program, &path, &lines, c)
+            })
         {
             continue;
         }
@@ -1408,6 +1414,13 @@ fn is_zero_delete_splice(call: &CallExpression) -> bool {
             .get(1)
             .and_then(Argument::as_expression)
             .is_some_and(|e| matches!(e.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 0.0))
+}
+
+/// `arr.pop()`, `arr.shift()`, `arr.splice(...)`: removes already-tracked elements from a
+/// container rather than launching new asynchronous tasks.
+fn is_container_removal(call: &CallExpression) -> bool {
+    matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+        if matches!(m.property.name.as_str(), "pop" | "shift" | "splice"))
 }
 
 /// A call to a sync function of this program that handles a promise it is passed and hands back what
@@ -1786,6 +1799,10 @@ fn constant(e: &Expression) -> Option<Constant> {
 
 fn async_in_context(semantic: &Semantic, node: NodeId) -> bool {
     let nodes = semantic.nodes();
+    // React Server Functions (`'use server'` at module or function level) must be `async`.
+    if nodes.program().directives.iter().any(|d| d.directive.as_str() == "use server") {
+        return true;
+    }
     let mut ancestors = std::iter::once(node).chain(nodes.ancestor_ids(node));
     let context = ancestors.find(|id| {
         matches!(
@@ -1794,6 +1811,17 @@ fn async_in_context(semantic: &Semantic, node: NodeId) -> bool {
         )
     });
     let Some(function) = context else { return false };
+    let has_use_server = match nodes.kind(function) {
+        AstKind::Function(f) => f.body.as_ref().is_some_and(|b| b.directives.iter().any(|d| d.directive.as_str() == "use server")),
+        AstKind::ArrowFunctionExpression(f) => match &f.body {
+            ArrowFunctionBody::FunctionBody(b) => b.directives.iter().any(|d| d.directive.as_str() == "use server"),
+            _ => false,
+        },
+        _ => false,
+    };
+    if has_use_server {
+        return true;
+    }
     let parent = match nodes.kind(function) {
         kind @ (AstKind::MethodDefinition(_) | AstKind::ObjectMethodProperty(_)) => kind,
         _ => match ancestors.by_ref().map(|id| nodes.kind(id)).find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_))) {
@@ -1803,6 +1831,7 @@ fn async_in_context(semantic: &Semantic, node: NodeId) -> bool {
     };
     match parent {
         AstKind::ObjectMethodProperty(_) | AstKind::ObjectProperty(_) => true,
+        AstKind::VariableDeclarator(d) => d.type_annotation.is_some(),
         AstKind::MethodDefinition(_) => {
             ancestors.find_map(|id| match nodes.kind(id) {
                 AstKind::Class(class) => Some(!class.implements.is_empty()),
@@ -1823,6 +1852,18 @@ fn async_in_context(semantic: &Semantic, node: NodeId) -> bool {
 
 fn own_reexport(program: &Program, path: &RepoPath, semantic: &Semantic, node: NodeId) -> bool {
     let nodes = semantic.nodes();
+    let span = nodes.kind(node).span();
+    // Defining or implementing a property/method named in a `@deprecated` interface/type signature
+    // is not calling a deprecated API.
+    if std::iter::once(node).chain(nodes.ancestor_ids(node)).take(3).any(|id| match nodes.kind(id) {
+        AstKind::ObjectProperty(p) => p.key.span().contains_inclusive(span),
+        AstKind::ObjectMethodProperty(p) => p.key.span().contains_inclusive(span),
+        AstKind::MethodDefinition(m) => m.key.span().contains_inclusive(span),
+        AstKind::PropertyDefinition(p) => p.key.span().contains_inclusive(span),
+        _ => false,
+    }) {
+        return true;
+    }
     let Some(specifier) = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
         AstKind::ExportSpecifier(s) => Some(s),
         _ => None,

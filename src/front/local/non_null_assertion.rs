@@ -235,12 +235,19 @@ fn checks_index(cx: &Cx, test: &Expression, index: &ComputedMemberExpression, ye
     [(&e.left, &e.right, e.operator), (&e.right, &e.left, e.operator.compare_inverse_operator().unwrap_or(e.operator))].into_iter().any(
         |(left, right, op)| {
             let (left, right) = (left.get_inner_expression(), right.get_inner_expression());
-            if is_last_index && length(left) && matches!(right, Expression::NumericLiteral(n) if n.value == 0.0) {
-                return matches!(
-                    (op, yes),
-                    (BinaryOperator::GreaterThan | BinaryOperator::Inequality | BinaryOperator::StrictInequality, true)
-                        | (BinaryOperator::LessEqualThan | BinaryOperator::Equality | BinaryOperator::StrictEquality, false)
-                );
+            if is_last_index && length(left) && let Expression::NumericLiteral(n) = right {
+                let holds = match (op, yes) {
+                    (BinaryOperator::GreaterThan, true) => n.value >= 0.0,
+                    (BinaryOperator::GreaterEqualThan | BinaryOperator::Equality | BinaryOperator::StrictEquality, true) => n.value >= 1.0,
+                    (BinaryOperator::Inequality | BinaryOperator::StrictInequality, true) => n.value == 0.0,
+                    (BinaryOperator::LessEqualThan, false) => n.value >= 0.0,
+                    (BinaryOperator::LessThan, false) => n.value >= 1.0,
+                    (BinaryOperator::Equality | BinaryOperator::StrictEquality, false) => n.value == 0.0,
+                    _ => false,
+                };
+                if holds {
+                    return true;
+                }
             }
             if left.content_eq(property) && length(right) {
                 return matches!((op, yes), (BinaryOperator::LessThan, true) | (BinaryOperator::GreaterEqualThan, false));

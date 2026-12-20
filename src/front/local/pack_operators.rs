@@ -602,7 +602,7 @@ fn optional_chain(cx: &Cx, id: NodeId, c: &ChainExpression, checked: bool, out: 
         AstKind::ForOfStatement(f) if is(&f.right) => Some("iterating it throws a `TypeError`"),
         // `a?.length | 0` turns `undefined` into 0 on purpose; arithmetic gives `NaN`.
         AstKind::BinaryExpression(b) if b.operator.is_arithmetic() && b.operator != BinaryOperator::Addition => {
-            Some("arithmetic on it gives `NaN`")
+            (!optional_base_guarded(cx, id, c)).then_some("arithmetic on it gives `NaN`")
         }
         _ if checked => None,
         AstKind::CallExpression(call) if is(&call.callee) => Some("calling it throws a `TypeError`"),
@@ -620,6 +620,38 @@ fn optional_chain(cx: &Cx, id: NodeId, c: &ChainExpression, checked: bool, out: 
     }
 }
 
+/// Whether a dominating `if (!base || ...) throw/return` in the same block guarantees the
+/// optional base of `a.b?.c` is present before the arithmetic expression runs.
+fn optional_base_guarded(cx: &Cx, id: NodeId, chain: &ChainExpression) -> bool {
+    let base_span = match &chain.expression {
+        oxc_ast::ast::ChainElement::StaticMemberExpression(m) if m.optional => m.object.get_inner_expression().span(),
+        oxc_ast::ast::ChainElement::ComputedMemberExpression(m) if m.optional => m.object.get_inner_expression().span(),
+        _ => return false,
+    };
+    let base_text = cx.text()[base_span.start as usize..base_span.end as usize].trim();
+    if base_text.is_empty() {
+        return false;
+    }
+    let negated = format!("!{base_text}");
+    let eq_null = format!("{base_text} == null");
+    let eq_undef = format!("{base_text} === undefined");
+    cx.ancestors(id).any(|(_, kind)| {
+        let stmts: &[oxc_ast::ast::Statement] = match kind {
+            AstKind::BlockStatement(b) => &b.body,
+            AstKind::FunctionBody(b) => &b.statements,
+            _ => return false,
+        };
+        stmts.iter().take_while(|s| s.span().end <= chain.span.start).any(|s| {
+            let oxc_ast::ast::Statement::IfStatement(i) = s else { return false };
+            if super::can_complete(std::slice::from_ref(&i.consequent)) {
+                return false;
+            }
+            let test_text = &cx.text()[i.test.span().start as usize..i.test.span().end as usize];
+            test_text.contains(&negated) || test_text.contains(&eq_null) || test_text.contains(&eq_undef)
+        })
+    })
+}
+
 /// A number literal whose written value is not the double the program holds.
 fn precision(cx: &Cx, id: NodeId, value: f64, raw: &str, out: &mut Vec<Finding>) {
     let raw = raw.replace('_', "");
@@ -627,6 +659,10 @@ fn precision(cx: &Cx, id: NodeId, value: f64, raw: &str, out: &mut Vec<Finding>)
         u128::from_str_radix(digits, radix).is_ok_and(|exact| exact > 1 << 53 && value as u128 != exact)
     } else if raw.len() > 1 && raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()) {
         false
+    } else if raw.bytes().all(|b| b.is_ascii_digit()) {
+        // Pure decimal integers like `2**63 = 9223372036854775808` are exact IEEE-754 doubles even
+        // though `{value:e}` prints a shorter rounded decimal.
+        raw.parse::<u128>().map_or(true, |exact| !value.is_finite() || value as u128 != exact)
     } else {
         !value.is_finite() || significant(&raw) != significant(&format!("{value:e}"))
     };

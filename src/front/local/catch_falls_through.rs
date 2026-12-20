@@ -152,12 +152,13 @@ fn unchecked_read_after(cx: &Cx, symbol: SymbolId, after: Span, has_type_annotat
     (!checked).then_some(span)
 }
 
-/// `assert(false, …)`, `invariant(false)`, `process.exit(1)`: a call that never returns.
+/// `assert(false, …)`, `assert.fail(…)`, `invariant(false)`, `process.exit(1)`: a call that never returns.
 fn fails(e: &Expression) -> bool {
     let Expression::CallExpression(call) = e.get_inner_expression() else { return false };
     let first_is_false = matches!(call.arguments.first().and_then(|a| a.as_expression()).map(Expression::get_inner_expression), Some(Expression::BooleanLiteral(b)) if !b.value);
     match super::callee_name(&call.callee) {
         Some(name) if name == "invariant" || name.starts_with("assert") => first_is_false,
+        Some("fail" | "unreachable") => matches!(super::root_name(&call.callee), Some("assert" | "expect" | "fail")),
         Some("exit") => super::root_name(&call.callee) == Some("process"),
         _ => false,
     }

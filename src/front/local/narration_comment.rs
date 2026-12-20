@@ -86,6 +86,11 @@ fn restates(comment: &str, line: &str) -> bool {
     {
         return false;
     }
+    // Single-token section headings like `// ZodMiniString` split into 3+ camelCase words
+    // but are not prose narration.
+    if comment.split_whitespace().count() < MIN_WORDS {
+        return false;
+    }
     let said: Vec<String> =
         comment.split(|c: char| !c.is_alphanumeric()).flat_map(words).filter(|w| w.len() > 1 && !STOPWORDS.contains(&w.as_str())).collect();
     let code: Vec<String> = line.split(|c: char| !c.is_alphanumeric() && c != '_').flat_map(words).collect();
