@@ -122,7 +122,57 @@ fn tokens(t: &Trace) -> BTreeSet<String> {
         .iter()
         .filter_map(|v| match v {
             Kind::Text(s) if s.starts_with('/') || s.starts_with("x-") => Some(s.to_string()),
-            Kind::Field(_, k) if !matches!(*k, "size" | "length" | "status" | "body" | "headers" | "signal" | "method") => {
+            Kind::Field(_, k)
+                if !matches!(
+                    *k,
+                    "size"
+                        | "length"
+                        | "status"
+                        | "body"
+                        | "headers"
+                        | "signal"
+                        | "method"
+                        | "ok"
+                        | "error"
+                        | "message"
+                        | "value"
+                        | "name"
+                        | "id"
+                        | "data"
+                        | "type"
+                        | "code"
+                        | "url"
+                        | "port"
+                        | "path"
+                        | "text"
+                        | "json"
+                        | "state"
+                        | "done"
+                        | "time"
+                        | "now"
+                        | "pid"
+                        | "stdout"
+                        | "stderr"
+                        | "stdin"
+                        | "exitCode"
+                        | "killed"
+                        | "stack"
+                        | "cause"
+                        | "result"
+                        | "options"
+                        | "config"
+                        | "default"
+                        | "current"
+                        | "target"
+                        | "index"
+                        | "count"
+                        | "key"
+                        | "host"
+                        | "env"
+                        | "args"
+                        | "webSocketDebuggerUrl"
+                ) =>
+            {
                 Some(k.to_string())
             }
             _ => None,
@@ -186,6 +236,21 @@ fn renewer(t: &Trace, id: FunctionId, timer: usize, events: Range<usize>, topolo
     });
     if topology == RenewerTopology::PostReplyTimeout && rearm.is_none() {
         return None;
+    }
+    // A readiness/startup poll (`while (Date.now() < deadline) { if (await fetch(...)) return endpoint; await sleep(100) }`)
+    // exits as soon as the endpoint responds rather than renewing an active lease indefinitely.
+    if topology == RenewerTopology::AsyncSleepLoop {
+        let returns_value = t.events[events.clone()].iter().any(|e| matches!(e.action, Action::Exit(Some(_))));
+        let deadline_bounded = t.events[events.clone()].iter().any(|e| {
+            let Action::Branch { value, .. } = e.action else { return false };
+            matches!(
+                t.values[value],
+                Kind::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b) if clock(t, a) || clock(t, b)
+            )
+        });
+        if returns_value && deadline_bounded {
+            return None;
+        }
     }
     let guarded = t.writes(events.start..i).any(|(_, cell, v)| {
         t.bool_value(v) == Some(true)

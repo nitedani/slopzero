@@ -677,6 +677,11 @@ fn is_safe_literal_ts_type(cx: &Cx, ty: &oxc_ast::ast::TSType, depth: usize) -> 
         return false;
     }
     match ty {
+        oxc_ast::ast::TSType::TSNumberKeyword(_)
+        | oxc_ast::ast::TSType::TSBigIntKeyword(_)
+        | oxc_ast::ast::TSType::TSBooleanKeyword(_)
+        | oxc_ast::ast::TSType::TSUndefinedKeyword(_)
+        | oxc_ast::ast::TSType::TSNullKeyword(_) => true,
         oxc_ast::ast::TSType::TSLiteralType(lit) => match &lit.literal {
             oxc_ast::ast::TSLiteral::StringLiteral(s) => {
                 s.value.as_str().is_some_and(|v| !v.bytes().any(|b| b".*+?^${}()|[]\\".contains(&b)))
