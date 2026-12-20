@@ -91,6 +91,43 @@ pub(super) fn valid_after_edits(path: &RepoPath, text: &str, edits: &[(u32, u32,
     crate::front::parse(&allocator, path, &edited).diagnostics.is_empty()
 }
 
+/// Fast path for [`valid_after_edits`] when all edits sit inside a single newline-terminated
+/// top-level statement span `[s_start..s_end]`: parses only that statement slice in microseconds,
+/// falling back to full-file [`valid_after_edits`] if the slice spans multiple statements or fails.
+pub(super) fn valid_after_edits_in_spans(path: &RepoPath, text: &str, top_spans: &[(u32, u32)], edits: &[(u32, u32, &str)]) -> bool {
+    if edits.is_empty() {
+        return false;
+    }
+    let mut min_start = u32::MAX;
+    let mut max_end = 0u32;
+    for &(s, e, _) in edits {
+        if s > e || e as usize > text.len() {
+            return false;
+        }
+        min_start = min_start.min(s);
+        max_end = max_end.max(e);
+    }
+    if let Some(&(s_start, s_end)) =
+        top_spans.iter().find(|&&(st, en)| st <= min_start && max_end <= en && (en - st) as usize * 2 < text.len())
+    {
+        let end_usize = s_end as usize;
+        let clean_boundary = end_usize == text.len() || matches!(text.as_bytes().get(end_usize), Some(b'\n' | b'\r'));
+        if clean_boundary && let Some(slice) = text.get(s_start as usize..end_usize) {
+            let shifted: Vec<(u32, u32, &str)> = edits.iter().map(|&(s, e, t)| (s - s_start, e - s_start, t)).collect();
+            if let Some(edited_slice) = apply_edits(slice, &shifted) {
+                if edited_slice == slice {
+                    return false;
+                }
+                let allocator = Allocator::default();
+                if crate::front::parse(&allocator, path, &edited_slice).diagnostics.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    valid_after_edits(path, text, edits)
+}
+
 /// Apply non-overlapping byte edits to `text`, returning `None` if any range is out of bounds or overlaps.
 pub(super) fn apply_edits(text: &str, edits: &[(u32, u32, &str)]) -> Option<String> {
     let mut sorted: Vec<(usize, usize, &str)> = edits.iter().map(|&(s, e, t)| (s as usize, e as usize, t)).collect();

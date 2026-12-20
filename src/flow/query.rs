@@ -284,24 +284,152 @@ fn writes_at(body: &FlowBody, entering: &[BTreeSet<Def>], local: Local, point: P
 
 pub(super) fn definitions(body: &FlowBody, local: Local, block: BlockId, at: u32) -> Vec<Def> {
     let entering = reaching(body, local);
-    if entering[block as usize].is_empty() {
+    definitions_from(body, &entering, local, block, at)
+}
+
+pub(crate) fn reaching_table(body: &FlowBody, local: Local) -> Vec<BTreeSet<Def>> {
+    reaching(body, local)
+}
+
+pub(crate) fn definitions_from(body: &FlowBody, entering: &[BTreeSet<Def>], local: Local, block: BlockId, at: u32) -> Vec<Def> {
+    if entering.get(block as usize).is_none_or(BTreeSet::is_empty) {
         return Vec::new();
     }
-    writes_at(body, &entering, local, Point { block, at }).into_iter().collect()
+    writes_at(body, entering, local, Point { block, at }).into_iter().collect()
+}
+
+/// Precomputed CFG adjacency and dominator bitsets for fast per-block guard queries.
+pub(crate) struct GuardIndex {
+    succs: Vec<Vec<BlockId>>,
+    preds: Vec<Vec<BlockId>>,
+    reachable: Vec<bool>,
+    doms: Vec<Vec<u64>>,
+    words: usize,
+    branches: Vec<BlockId>,
+}
+
+impl GuardIndex {
+    pub(crate) fn new(body: &FlowBody) -> Self {
+        let n = body.blocks.len();
+        let succs: Vec<Vec<BlockId>> = (0..n as BlockId).map(|b| next(body, b).collect()).collect();
+        let mut preds = vec![Vec::new(); n];
+        for (from, list) in succs.iter().enumerate() {
+            for &to in list {
+                preds[to as usize].push(from as BlockId);
+            }
+        }
+        let mut reachable = vec![false; n];
+        if n > 0 {
+            reachable[0] = true;
+            let mut stack = vec![0u32];
+            while let Some(b) = stack.pop() {
+                for &to in &succs[b as usize] {
+                    if !std::mem::replace(&mut reachable[to as usize], true) {
+                        stack.push(to);
+                    }
+                }
+            }
+        }
+        let words = n.div_ceil(64).max(1);
+        let mut doms = vec![vec![u64::MAX; words]; n];
+        if n > 0 {
+            doms[0].fill(0);
+            doms[0][0] = 1;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &(b, _) in &body.order {
+                    if b == 0 || !reachable[b as usize] {
+                        continue;
+                    }
+                    let mut next_dom = vec![u64::MAX; words];
+                    let mut any_pred = false;
+                    for &p in &preds[b as usize] {
+                        if !reachable[p as usize] {
+                            continue;
+                        }
+                        any_pred = true;
+                        for (dst, &src) in next_dom.iter_mut().zip(&doms[p as usize]) {
+                            *dst &= src;
+                        }
+                    }
+                    if !any_pred {
+                        continue;
+                    }
+                    next_dom[b as usize / 64] |= 1u64 << (b as usize % 64);
+                    if next_dom != doms[b as usize] {
+                        doms[b as usize] = next_dom;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let branches: Vec<BlockId> =
+            body.order.iter().filter_map(|&(id, _)| matches!(body.blocks[id as usize].term, Term::Branch { .. }).then_some(id)).collect();
+        Self { succs, preds, reachable, doms, words, branches }
+    }
+
+    fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        self.reachable[b as usize] && (self.doms[b as usize][a as usize / 64] & (1u64 << (a as usize % 64))) != 0
+    }
+
+    fn bypassed_branch(&self, body: &FlowBody, id: BlockId, target: BlockId) -> bool {
+        let branch = &body.blocks[id as usize];
+        if id != target && branch.unwind.is_none() {
+            // `id` already dominates `target` in `succs`, so cutting `id`'s outgoing edges
+            // disconnects entry `0` from `target` without needing a DFS.
+            return false;
+        }
+        let use_at = body.blocks[target as usize].ops.start;
+        let stop = branch.ops.end;
+        let mut seen = vec![false; self.succs.len()];
+        let mut stack = vec![0u32];
+        while let Some(b) = stack.pop() {
+            if std::mem::replace(&mut seen[b as usize], true) {
+                continue;
+            }
+            if b == target && (id != target || use_at < stop) {
+                return true;
+            }
+            if b == id {
+                if stop > branch.ops.start
+                    && let Some(u) = branch.unwind
+                {
+                    stack.push(u);
+                }
+            } else {
+                stack.extend(&self.succs[b as usize]);
+            }
+        }
+        false
+    }
+
+    /// Branches every path to `block` must take in the same direction (in `body.order` order).
+    pub(crate) fn guard_edges(&self, body: &FlowBody, block: BlockId) -> Vec<(BlockId, bool)> {
+        if self.succs.is_empty() || !self.reachable[block as usize] {
+            return Vec::new();
+        }
+        let mut before = reaching_to(&self.preds, block);
+        before[block as usize] = true;
+        let mut out = Vec::new();
+        for &id in &self.branches {
+            if !self.dominates(id, block) {
+                continue;
+            }
+            let Term::Branch { then, otherwise, .. } = body.blocks[id as usize].term else { continue };
+            let holds = before[then as usize];
+            if holds != before[otherwise as usize] && !self.bypassed_branch(body, id, block) {
+                out.push((id, holds));
+            }
+        }
+        let _ = self.words;
+        out
+    }
 }
 
 /// Branches every path to the use must take in the same direction.
 pub(super) fn guard_edges(body: &FlowBody, block: BlockId) -> impl Iterator<Item = (BlockId, bool)> {
-    let mut before = reaching_to(&predecessors(body), block);
-    before[block as usize] = true;
-    let use_at = Point { block, at: body.blocks[block as usize].ops.start };
-    body.order.iter().filter_map(move |&(id, _)| {
-        let branch = &body.blocks[id as usize];
-        let Term::Branch { then, otherwise, .. } = branch.term else { return None };
-        let holds = before[then as usize];
-        let test = Point { block: id, at: branch.ops.end };
-        (holds != before[otherwise as usize] && !bypassed(body, &[test], &[use_at])).then_some((id, holds))
-    })
+    GuardIndex::new(body).guard_edges(body, block).into_iter()
 }
 
 pub(super) fn between(

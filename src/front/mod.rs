@@ -189,6 +189,83 @@ pub fn facts(path: &RepoPath, text: &str, policy: &FilePolicy) -> Option<FileFac
     Some(extract(&local::Cx::new(&semantic, path, &lines, kind(&semantic, policy.kind), policy), false))
 }
 
+/// Minimal `FileFacts` needed by `plan::blunder` and `plan::legality::behavior` (imports, exports,
+/// declarations, functions, and optionally lowered `flows`/`atoms`), skipping all ~300 local rules
+/// and unrelated whole-program study extractors.
+pub fn blunder_facts(path: &RepoPath, text: &str, policy: &FilePolicy, lower: bool) -> Option<FileFacts> {
+    let allocator = Allocator::default();
+    let parsed = parse(&allocator, path, text);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let lines = local::LineIndex::new(text);
+    let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
+    let cx = local::Cx::new(&semantic, path, &lines, kind(&semantic, policy.kind), policy);
+    let (module, _) = library::imports(&cx);
+    let mut bindings = module.bindings.clone();
+    library::bind(&cx, &module.imports, &mut bindings);
+    let functions = functions::functions(&cx, &bindings);
+    let types = functions::types(&cx, &bindings);
+    let decls = decls::decls(&cx, &module, &functions, &types);
+    let lowered = if lower { flow::lower(&cx, &functions, &bindings) } else { flow::Lowered::default() };
+    Some(FileFacts::from(SourceFacts {
+        path: path.clone(),
+        kind: cx.kind,
+        parsed: true,
+        imports: module.imports,
+        exports: module.exports,
+        stars: module.stars,
+        globs: module.globs,
+        open_imports: module.open_imports,
+        config_paths: Vec::new(),
+        suppressions: Vec::new(),
+        functions,
+        statements: Vec::new(),
+        types,
+        shapes: Vec::new(),
+        member_reads: Vec::new(),
+        env_reads: Vec::new(),
+        comment_refs: Vec::new(),
+        decisions: Vec::new(),
+        components: Vec::new(),
+        class_states: Vec::new(),
+        module_state_slots: Vec::new(),
+        seams: Seams::default(),
+        async_traces: Vec::new(),
+        renders: Vec::new(),
+        names: NameUses::default(),
+        unions: Vec::new(),
+        literal_tests: Vec::new(),
+        decls,
+        machines: Vec::new(),
+        casts: Vec::new(),
+        initializer: lowered.initializer,
+        flows: lowered.flows,
+        atoms: lowered.atoms,
+        regexes: Vec::new(),
+        imported_sites: Vec::new(),
+        type_exposers: Vec::new(),
+        references: Default::default(),
+        lines: (0, 0),
+        rewrites: Default::default(),
+        constant_dial: Default::default(),
+        wire_identity: Default::default(),
+        transaction: Default::default(),
+        listener_dispatch: Default::default(),
+        retry_protocol: Default::default(),
+        literal_catalog: Default::default(),
+        constructor_projection: Default::default(),
+        regexp_language: Default::default(),
+        index_policy: Default::default(),
+        import_emission: Default::default(),
+        response_encoding: Default::default(),
+        generated_encoder: Default::default(),
+        retry_snapshot: Default::default(),
+        length_unit: Default::default(),
+        issue_paths: Vec::new(),
+    }))
+}
+
 fn parse<'a>(allocator: &'a Allocator, path: &RepoPath, text: &'a str) -> ParserReturn<'a> {
     #[cfg(test)]
     tests::count_parse(path);

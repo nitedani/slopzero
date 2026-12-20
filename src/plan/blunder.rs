@@ -366,8 +366,8 @@ fn check_rewritten_file(
     mapped: &[(Span, Span)],
 ) -> Option<Blunder> {
     let facts = &program.files[file];
-    let analysis = recheck::analyze_as(program, cx.policy, file, edited);
-    let new = &analysis.facts;
+    let new = recheck::blunder_facts_as(program, cx.policy, file, edited)?;
+    let new = &new;
     if !new.parsed {
         return None;
     }

@@ -387,6 +387,21 @@ pub fn analyze_as(program: &Program, policy: &Policy, file: FileId, text: &str) 
     )
 }
 
+/// Minimal `FileFacts` of `text` as `file` for `blunder::check_rewritten_file`, skipping all
+/// local lint rules and unrelated study extractors.
+pub fn blunder_facts_as(program: &Program, policy: &Policy, file: FileId, text: &str) -> Option<crate::model::FileFacts> {
+    let facts = &program.files[file];
+    let package = program.workspace.package_of(&facts.path);
+    let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
+    let released = package.is_some_and(|p| p.released());
+    front::blunder_facts(
+        &facts.path,
+        text,
+        &FilePolicy { kind: facts.kind, jsx, released, bin: program.workspace.is_bin(&facts.path), policy },
+        true,
+    )
+}
+
 fn diff_byte_range(before: &str, after: &str) -> (usize, usize) {
     let b = before.as_bytes();
     let a = after.as_bytes();

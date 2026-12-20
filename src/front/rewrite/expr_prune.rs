@@ -2,7 +2,7 @@
 
 use super::{
     FileRewriteCx, RewriteCandidate, TextReplacement, contains_ident, fresh_ident, header_insert_offset, line_indent, line_start, newline,
-    statement_deletion_bounds, valid_after_edits,
+    statement_deletion_bounds, valid_after_edits_in_spans,
 };
 use crate::model::{FileId, Nullability, RepoPath, TyTag};
 use oxc_allocator::Allocator;
@@ -239,7 +239,8 @@ pub fn synthesize_file(file: &FileRewriteCx<'_>, ctx: &ExprFileContext, findings
         return Vec::new();
     }
     with_semantic_nodes(file.path, file.text, |program, semantic| {
-        let scx = SynthCx { file, ctx, program, semantic };
+        let top_spans: Vec<(u32, u32)> = program.body.iter().map(|s| (s.span().start, s.span().end)).collect();
+        let scx = SynthCx { file, ctx, program, semantic, top_spans, used_idents_cache: std::cell::OnceCell::new() };
         let mut out = Vec::new();
         for f in findings {
             let Some(category) = category_of(f.rule) else { continue };
@@ -256,7 +257,8 @@ pub fn synthesize_file(file: &FileRewriteCx<'_>, ctx: &ExprFileContext, findings
 /// Synthesize proactive mined candidates (`N02`, `N07`, `N10`, `N12`, `N13`, `N16`, `N18`) for a file.
 pub fn synthesize_mined_for_file(file: &FileRewriteCx<'_>, ctx: &ExprFileContext) -> Vec<RewriteCandidate> {
     with_semantic_nodes(file.path, file.text, |program, semantic| {
-        let scx = SynthCx { file, ctx, program, semantic };
+        let top_spans: Vec<(u32, u32)> = program.body.iter().map(|s| (s.span().start, s.span().end)).collect();
+        let scx = SynthCx { file, ctx, program, semantic, top_spans, used_idents_cache: std::cell::OnceCell::new() };
         let mut out = Vec::new();
         out.extend(scx.mined_n02_node_engine_api());
         out.extend(scx.mined_n07_spread_concat_filter());
@@ -1478,6 +1480,8 @@ struct SynthCx<'f, 'a> {
     ctx: &'f ExprFileContext,
     program: &'a oxc_ast::ast::Program<'a>,
     semantic: &'a Semantic<'a>,
+    top_spans: Vec<(u32, u32)>,
+    used_idents_cache: std::cell::OnceCell<BTreeSet<String>>,
 }
 
 impl<'f, 'a> SynthCx<'f, 'a> {
@@ -1684,8 +1688,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         true
     }
 
-    fn used_idents(&self) -> BTreeSet<String> {
-        self.semantic.scoping().symbol_ids().map(|s| self.semantic.scoping().symbol_name(s).to_string()).collect()
+    fn used_idents(&self) -> &BTreeSet<String> {
+        self.used_idents_cache
+            .get_or_init(|| self.semantic.scoping().symbol_ids().map(|s| self.semantic.scoping().symbol_name(s).to_string()).collect())
     }
 
     /// Build a validated `RewriteCandidate` checking non-overlap and 0 Oxc parse diagnostics.
@@ -1707,7 +1712,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             }
         }
         let borrowed: Vec<(u32, u32, &str)> = edits.iter().map(|(s, e, t)| (*s, *e, t.as_str())).collect();
-        if !valid_after_edits(self.file.path, self.text(), &borrowed) {
+        if !valid_after_edits_in_spans(self.file.path, self.text(), &self.top_spans, &borrowed) {
             return None;
         }
         let file = self.file_id();
@@ -1878,7 +1883,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         }
         let raw = self.slice(span).trim();
         let base = derive_regex_const_name(raw);
-        let name = fresh_ident(&self.used_idents(), self.text(), &base);
+        let name = fresh_ident(self.used_idents(), self.text(), &base);
         let insert = header_insert_offset(self.text()) as u32;
         let nl = self.nl();
         let semi = if self.text().contains(";\n") { ";" } else { "" };
@@ -1921,7 +1926,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let top_collision = scoping
             .symbol_ids()
             .any(|s| s != sym && scoping.symbol_scope_id(s) == scoping.root_scope_id() && scoping.symbol_name(s) == old_name);
-        let new_name = if top_collision { fresh_ident(&self.used_idents(), self.text(), old_name) } else { old_name.to_string() };
+        let new_name = if top_collision { fresh_ident(self.used_idents(), self.text(), old_name) } else { old_name.to_string() };
         let fn_raw = dedent_block(self.slice(func.span), line_indent(self.text(), func.span.start as usize));
         let hoisted_body = if new_name != old_name {
             let rel_start = (id.span.start - func.span.start) as usize;
@@ -2361,7 +2366,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             }
         }
         let inner_text = self.slice(inner.span).trim();
-        let var = fresh_ident(&self.used_idents(), self.text(), "branchValue");
+        let var = fresh_ident(self.used_idents(), self.text(), "branchValue");
         let insert_at = line_start(self.text(), stmt_span.start as usize) as u32;
         let decl = format!("{indent}const {var} = {inner_text}{semi}{nl}");
         // Also strip redundant surrounding parens around inner if present.
@@ -2440,7 +2445,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let raw = self.slice(lit.span);
         let value = lit.value.as_str()?;
         let base = screaming_snake(value, "LITERAL");
-        let name = fresh_ident(&self.used_idents(), self.text(), &base);
+        let name = fresh_ident(self.used_idents(), self.text(), &base);
         let insert = header_insert_offset(self.text()) as u32;
         let nl = self.nl();
         let semi = if self.text().contains(";\n") { ";" } else { "" };
@@ -2530,7 +2535,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let total_mentions = count_ident_occurrences(body_text, var_name);
         let indexed_mentions = body_text.matches(&idx_expr).count();
         if total_mentions > 0 && total_mentions == indexed_mentions {
-            let item_name = fresh_ident(&self.used_idents(), self.text(), "item");
+            let item_name = fresh_ident(self.used_idents(), self.text(), "item");
             let new_body = body_text.replace(&idx_expr, &item_name);
             let repl = format!("for (const {item_name} of {arr_text}) {new_body}");
             return self.single_edit(
@@ -2699,7 +2704,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let AstKind::CallExpression(call) = self.semantic.nodes().kind(node) else { return None };
         let cb = call.arguments.first()?;
         let cb_text = self.slice(cb.span()).trim();
-        let param = fresh_ident(&self.used_idents(), self.text(), "x");
+        let param = fresh_ident(self.used_idents(), self.text(), "x");
         let repl = if cb_text == "parseInt" || cb_text == "Number.parseInt" {
             format!("({param}) => {cb_text}({param}, 10)")
         } else {
@@ -3127,7 +3132,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         };
         let first_stmt = body_stmts.first()?;
         let ev_text = self.slice(m.object.span()).trim();
-        let var = fresh_ident(&self.used_idents(), self.text(), "currentTarget");
+        let var = fresh_ident(self.used_idents(), self.text(), "currentTarget");
         let indent = line_indent(self.text(), first_stmt.span().start as usize);
         let nl = self.nl();
         let semi = if self.text().contains(";\n") { ";" } else { "" };
@@ -3669,7 +3674,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             }
         }
         let catch_write_end = catch_write_end?;
-        let flag = fresh_ident(&self.used_idents(), self.text(), "hasError");
+        let flag = fresh_ident(self.used_idents(), self.text(), "hasError");
         let decl_indent = line_indent(self.text(), decl_stmt_span.start as usize);
         let nl = self.nl();
         let semi = if self.text().contains(";\n") { ";" } else { "" };
@@ -3977,7 +3982,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             Expression::StaticMemberExpression(m) => format!("cached{}", m.property.name),
             _ => "cachedAlloc".to_string(),
         };
-        let name = fresh_ident(&self.used_idents(), self.text(), &base);
+        let name = fresh_ident(self.used_idents(), self.text(), &base);
         let indent = line_indent(self.text(), loop_span.start as usize);
         let nl = self.nl();
         let semi = if self.text().contains(";\n") { ";" } else { "" };
@@ -4426,7 +4431,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 cons_exprs.into_iter().filter(|(k, _)| alt_exprs.contains_key(k)).max_by_key(|(k, _)| k.len())
             {
                 let a_spans = &alt_exprs[&expr_text];
-                let var = fresh_ident(&self.used_idents(), self.text(), "sharedValue");
+                let var = fresh_ident(self.used_idents(), self.text(), "sharedValue");
                 let indent = line_indent(self.text(), if_stmt.span.start as usize);
                 let nl = self.nl();
                 let semi = if self.text().contains(";\n") { ";" } else { "" };

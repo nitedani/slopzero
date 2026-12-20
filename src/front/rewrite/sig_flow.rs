@@ -2,7 +2,7 @@
 
 use super::{
     FileRewriteCx, RewriteCandidate, TextReplacement, apply_edits, fresh_ident, header_insert_offset, line_indent, newline,
-    statement_deletion_bounds, valid_after_edits,
+    statement_deletion_bounds, valid_after_edits, valid_after_edits_in_spans,
 };
 use crate::model::{FileId, Nullability, RepoPath, TyTag, TypeEvidence};
 use oxc_allocator::Allocator;
@@ -94,7 +94,11 @@ fn validate_single_file(cx: &FileRewriteCx<'_>, edits: &[TextReplacement]) -> bo
         return false;
     }
     let raw: Vec<(u32, u32, &str)> = edits.iter().filter(|e| e.file == cx.file).map(|e| (e.start, e.end, e.text.as_str())).collect();
-    raw.len() == edits.len() && valid_after_edits(cx.path, cx.text, &raw)
+    if raw.len() != edits.len() {
+        return false;
+    }
+    let top_spans: Vec<(u32, u32)> = cx.facts.decls.iter().map(|d| (d.span.start, d.span.end)).collect();
+    valid_after_edits_in_spans(cx.path, cx.text, &top_spans, &raw)
 }
 
 fn params_of_kind<'a>(kind: &AstKind<'a>) -> Option<&'a FormalParameters<'a>> {

@@ -6,7 +6,7 @@ use crate::flow::{
     interp::Cx,
     observe::{self, ResolvedTarget},
     promises,
-    query::Def,
+    query::{self, Def, GuardIndex},
 };
 use crate::model::{
     BinOp, BlockId, CalleeRef, Const, FileId, FileKind, FlowBody, FunctionId, Key, Local, Op, Program, Slot, Term, Test, TypeRef, UnOp,
@@ -762,6 +762,8 @@ impl<'p> Trace<'p> {
         let mut defs = BTreeMap::new();
         // Repeated reads at the same join must address the same object fields.
         let mut joins = BTreeMap::new();
+        let mut guard_index: Option<GuardIndex> = None;
+        let mut reaching_cache: BTreeMap<Local, Vec<BTreeSet<Def>>> = BTreeMap::new();
         let mut result = None;
         let mut reachable = BTreeSet::from([0]);
         for &(block, _) in &body.order {
@@ -772,6 +774,8 @@ impl<'p> Trace<'p> {
             if self.lifecycle {
                 reachable.extend(body.blocks[block as usize].unwind);
             }
+            let mut block_guards: Option<Vec<(BlockId, bool)>> = None;
+            let block_start = body.blocks[block as usize].ops.start;
             for (at, op) in body.block_ops(block) {
                 let point = Point { id, block, at };
                 self.path.push(point);
@@ -779,10 +783,12 @@ impl<'p> Trace<'p> {
                 if matches!(op, Op::Call { .. } | Op::Store { .. } | Op::StoreOuter { .. } | Op::Delete { .. } | Op::Await { .. })
                     || op.defines().is_some_and(|l| body.locals[l as usize].captured)
                 {
-                    for g in observe::guards(&cx, at) {
-                        let mut v = locals[g.on as usize];
-                        let mut holds = g.holds;
-                        match *g.test {
+                    let edges = block_guards
+                        .get_or_insert_with(|| guard_index.get_or_insert_with(|| GuardIndex::new(body)).guard_edges(body, block));
+                    for &(branch_id, mut holds) in edges.iter() {
+                        let Term::Branch { on, ref test, .. } = body.blocks[branch_id as usize].term else { continue };
+                        let mut v = locals[on as usize];
+                        match *test {
                             Test::Truthy => {
                                 if let Kind::Not(a) = self.values[v] {
                                     v = a;
@@ -805,7 +811,14 @@ impl<'p> Trace<'p> {
                 }
                 for l in op.uses() {
                     if cx.defs[l as usize].is_none() && locals[l as usize] != entry[l as usize] {
-                        let reaching = observe::reaching(&cx, l, at);
+                        let intra = (block_start..at).rev().find(|&i| body.ops[i as usize].defines() == Some(l));
+                        let reaching = match intra {
+                            Some(last) => vec![Def::Op(last)],
+                            None => {
+                                let table = reaching_cache.entry(l).or_insert_with(|| query::reaching_table(body, l));
+                                query::definitions_from(body, table, l, block, at)
+                            }
+                        };
                         let values = reaching.into_iter().filter_map(|d| match d {
                             Def::Entry => Some(entry[l as usize]),
                             Def::Op(i) => defs.get(&i).copied(),
