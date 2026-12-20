@@ -33,6 +33,10 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if called.into_iter().any(|t| program.summaries[*t].trust != Trust::Exact) {
             continue;
         }
+        let title_lower = title.to_ascii_lowercase();
+        if title_lower.contains("type error") || title_lower.contains("type-error") || title_lower.contains("type assertion") {
+            continue;
+        }
         let path = program.function_path(id);
         if let Some(body_text) = program.snapshot.text(path).and_then(|t| t.get(function.span.start as usize..function.span.end as usize))
             && (body_text.contains("@ts-expect-error")

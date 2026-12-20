@@ -594,6 +594,9 @@ impl<'p> Tree<'p> {
     fn impurities(&self, out: &mut Vec<FlowFinding>) {
         let written = self.refs_written_outside();
         for (index, cx) in self.members.iter().filter(|(index, _)| self.role(*index) & RENDER != 0) {
+            if self.facts.functions[*index].is_async {
+                continue;
+            }
             let values = &self.values[index];
             let v = |l: Local| values[l as usize];
             for (at, op) in cx.body.ops.iter().enumerate() {

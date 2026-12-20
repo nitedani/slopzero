@@ -531,6 +531,9 @@ const VOID_ELEMENTS: &[&str] =
     &["area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"];
 
 fn void_children(cx: &Cx, element: &JSXElement, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     let opening = &element.opening_element;
     let Some(tag) = intrinsic(opening).filter(|t| VOID_ELEMENTS.contains(t)) else { return };
     let children = element.children.iter().any(|c| !matches!(c, JSXChild::Text(t) if t.value.as_str().trim().is_empty()));
@@ -976,7 +979,7 @@ fn reshaped(cx: &Cx, root: &IdentifierReference) -> Option<&'static str> {
 const FIXED_VALUE_TYPES: &[&str] = &["button", "checkbox", "image", "hidden", "radio", "reset", "submit"];
 
 fn controlled(cx: &Cx, tag: &str, opening: &JSXOpeningElement, out: &mut Vec<Finding>) {
-    if !matches!(tag, "input" | "textarea" | "select") || spreads(opening) {
+    if cx.is_test() || !matches!(tag, "input" | "textarea" | "select") || spreads(opening) {
         return;
     }
     // Only React keeps `<input value="…" />` read-only without `onChange`; server/HTML JSX runtimes

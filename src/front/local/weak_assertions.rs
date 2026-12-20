@@ -38,6 +38,12 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if !cx.is_test() {
         return;
     }
+    // Type-only test suites (`types.test.tsx`, `middlewareTypes.test.tsx`) keep a stub
+    // `expect(x).toBeDefined()` only so Vitest counts the test while tsc checks the types.
+    let lower_name = cx.path().file_name().to_ascii_lowercase();
+    if lower_name.ends_with("types.test.ts") || lower_name.ends_with("types.test.tsx") || lower_name.ends_with(".test-d.ts") {
+        return;
+    }
     // Per test block: (its node, assertions, weak ones).
     let mut tests: BTreeMap<usize, (oxc_semantic::NodeId, usize, usize)> = BTreeMap::new();
     for node in cx.of_kind(AstType::CallExpression) {

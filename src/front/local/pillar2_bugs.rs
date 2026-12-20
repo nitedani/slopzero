@@ -780,7 +780,15 @@ fn dynamic_input_candidate_name<'a>(cx: &Cx<'_, 'a>, expr: &'a Expression<'a>) -
         }
         Expression::CallExpression(call) => {
             let name = super::callee_name(&call.callee)?;
-            matches!(name, "basename" | "dirname" | "extname" | "join" | "resolve" | "relative").then_some(name)
+            let is_path_call = match call.callee.get_inner_expression() {
+                Expression::Identifier(_) => matches!(name, "basename" | "dirname" | "extname" | "relative"),
+                Expression::StaticMemberExpression(m) => {
+                    matches!(name, "basename" | "dirname" | "extname" | "join" | "resolve" | "relative")
+                        && super::root_name(&m.object).is_some_and(|r| matches!(r, "path" | "posix" | "win32" | "Path"))
+                }
+                _ => false,
+            };
+            is_path_call.then_some(name)
         }
         _ => None,
     }

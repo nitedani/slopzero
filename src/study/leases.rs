@@ -84,6 +84,7 @@ struct LeaseProgramIr {
     holders: Vec<LeaseHolderIr>,
     renewers: Vec<LeaseRenewerIr>,
     route_links: Vec<RouteLinkIr>,
+    small_program: bool,
 }
 
 fn platform(t: &Trace, c: &Call, key: &str) -> bool {
@@ -267,7 +268,7 @@ fn clock(t: &Trace, v: usize) -> bool {
 }
 
 fn extract(p: &Program) -> LeaseProgramIr {
-    let mut ir = LeaseProgramIr::default();
+    let mut ir = LeaseProgramIr { small_program: p.files.len() <= 8, ..LeaseProgramIr::default() };
     let timers = order_flow::global_users(p, "setTimeout")
         .chain(order_flow::global_users(p, "setInterval"))
         .chain(order_flow::method_users(p, &["setTimeout", "setInterval"]))
@@ -519,7 +520,7 @@ fn pair_automata(ir: &LeaseProgramIr) -> Vec<LeasePair<'_>> {
     if ir.renewers.is_empty() || ir.holders.is_empty() {
         return Vec::new();
     }
-    let sole_pair = ir.renewers.len() == 1 && ir.holders.len() == 1;
+    let sole_pair = ir.small_program && ir.renewers.len() == 1 && ir.holders.len() == 1;
     let mut pairs = Vec::new();
     let mut seen = BTreeSet::new();
 

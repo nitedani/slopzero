@@ -1036,13 +1036,57 @@ fn needs_program(rule: &'static Rule, frame: &Frame) -> bool {
 
 fn local_filter_drop(rule: &'static Rule, frame: &Frame, semantic: &Semantic, node: Option<NodeId>, range: Range) -> bool {
     (std::ptr::eq(rule, &INCONSISTENT_RETURN) && node.is_some_and(|n| returns_checked_elsewhere(semantic, n, &frame.message.id)))
-        || (std::ptr::eq(rule, &UNNECESSARY_CONDITION) && node.is_some_and(|n| inside_runtime_assert(semantic, n)))
+        || (std::ptr::eq(rule, &UNNECESSARY_CONDITION)
+            && node.is_some_and(|n| inside_runtime_assert(semantic, n) || checks_json_stringify_undefined(semantic, n)))
         || (std::ptr::eq(rule, &ASYNC_WITHOUT_AWAIT) && node.is_some_and(|n| async_in_context(semantic, n)))
         || (std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(semantic, n)))
         || (std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(semantic, range).is_some_and(|c| rejects_caught(semantic, c)))
         || (std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(semantic, n)))
         || (std::ptr::eq(rule, &UNSAFE_TYPE_ASSERTION) && node.is_some_and(|n| guarded_unknown_record_cast(semantic, n)))
         || (std::ptr::eq(rule, &CONFUSING_VOID_EXPRESSION) && node.is_some_and(|n| return_void_in_void_fn(semantic, n)))
+}
+
+/// `JSON.stringify` is typed `: string` in TypeScript's `lib.es5.d.ts`, even though it returns
+/// `undefined` at runtime for `undefined`, functions, and symbols; checking `=== undefined` is real.
+fn checks_json_stringify_undefined(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let bin = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
+        AstKind::BinaryExpression(b)
+            if matches!(
+                b.operator,
+                BinaryOperator::StrictEquality | BinaryOperator::StrictInequality | BinaryOperator::Equality | BinaryOperator::Inequality
+            ) =>
+        {
+            Some(b)
+        }
+        _ => None,
+    });
+    let Some(bin) = bin else { return false };
+    let other = match (bin.left.without_parentheses(), bin.right.without_parentheses()) {
+        (Expression::Identifier(id), e) if id.name == "undefined" => e,
+        (e, Expression::Identifier(id)) if id.name == "undefined" => e,
+        _ => return false,
+    };
+    let is_stringify = |expr: &Expression| {
+        matches!(
+            expr.without_parentheses(),
+            Expression::CallExpression(c)
+                if matches!(
+                    c.callee.without_parentheses(),
+                    Expression::StaticMemberExpression(m)
+                        if m.object.is_specific_id("JSON") && m.property.name == "stringify"
+                )
+        )
+    };
+    if is_stringify(other) {
+        return true;
+    }
+    let Expression::Identifier(id) = other else { return false };
+    let Some(sym) = id.reference_id.get().and_then(|r| semantic.scoping().get_reference(r).symbol_id()) else {
+        return false;
+    };
+    let decl = semantic.scoping().symbol_declaration(sym);
+    matches!(nodes.kind(decl), AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(is_stringify))
 }
 
 /// Runtime invariant assertions (`assert(x !== null)`, `assertUsage(...)`, `invariant(...)`)

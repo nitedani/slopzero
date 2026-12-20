@@ -526,10 +526,31 @@ impl<'a, 'p> Response<'a, 'p> {
     }
 }
 
+fn is_browser_only_file(p: &Program, file: usize) -> bool {
+    let path = p.files[file].path.as_str();
+    if path.ends_with(".tsx") || path.ends_with(".jsx") {
+        return true;
+    }
+    let Some(text) = p.snapshot.text(&p.files[file].path) else { return false };
+    if text.contains("from 'node:") || text.contains("from \"node:") || text.contains("require('node:") || text.contains("require(\"node:")
+    {
+        return false;
+    }
+    text.contains("window.")
+        || text.contains("document.")
+        || text.contains("chrome.storage")
+        || text.contains("chrome.runtime")
+        || text.contains("chrome.tabs")
+        || text.contains("navigator.")
+}
+
 fn pipelines(p: &Program) -> Vec<PipelineProof> {
     let mut cache = BTreeMap::new();
     let mut out = vec![];
     for (id, parents) in order_flow::callers(p, "fetch") {
+        if is_browser_only_file(p, p.calls.functions[id].0) {
+            continue;
+        }
         let mut t = Trace::lifecycle(p);
         let run = t.run(id, None, &[]);
         let paths = Paths::new(&t, id);

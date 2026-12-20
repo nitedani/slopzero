@@ -198,6 +198,14 @@ fn comparison(tr: &Trace, a: Value, b: Value) -> Option<Origin> {
     })
 }
 
+fn lockstep_indices(tr: &Trace, a_index: Option<Value>, b_index: Option<Value>) -> bool {
+    let (Some(ai), Some(bi)) = (a_index, b_index) else { return false };
+    if ai == bi {
+        return true;
+    }
+    matches!((&tr.values[ai], &tr.values[bi]), (Kind::Index(_, i1), Kind::Index(_, i2)) if i1 == i2)
+}
+
 fn comparator(tr: &Trace, guard: Origin, left: Value, right: Value, end: u32) -> Option<CollectionComparatorIr> {
     let p = tr.p;
     let f = p.function(tr.root);
@@ -226,8 +234,9 @@ fn comparator(tr: &Trace, guard: Origin, left: Value, right: Value, end: u32) ->
     }
     for (a, a_index) in lefts {
         for &(b, base, index) in &rights {
-            // Lockstep pairwise comparison (`av[i]` vs `bv[i]`) compares each index once, never reusing entries.
-            if a_index.is_some() && a_index == index {
+            // Lockstep pairwise comparison (`av[i]` vs `bv[i]`, or `a[ka[i]]` vs `b[kb[i]]`)
+            // compares each index once, never reusing right-hand entries.
+            if lockstep_indices(tr, a_index, index) {
                 continue;
             }
             let part = |entry, k| (1..tr.values.len()).find(|&v| component(tr, v, entry, k));
