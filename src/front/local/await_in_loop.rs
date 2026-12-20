@@ -91,18 +91,47 @@ fn stable_target(cx: &Cx, target: &Expression, loop_span: Span) -> bool {
     }
 }
 
-/// A write to a binding declared outside the loop, or a `break`/`return` that makes the order matter.
+/// A write to a binding declared outside the loop, a mutation of an outer collection/object, or a
+/// `break`/`return` that makes the order matter.
 fn carries_value(cx: &Cx, loop_id: NodeId, loop_span: Span, body: Span) -> bool {
     let scoping = cx.semantic.scoping();
-    let outside = |name_ref: &oxc_ast::ast::IdentifierReference| {
+    let outside_ref = |name_ref: &oxc_ast::ast::IdentifierReference| {
         name_ref.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|s| {
             let declared = scoping.symbol_span(s);
             !loop_span.contains_inclusive(declared)
         })
     };
+    let mutates_outer_expr = |mut expr: &Expression| {
+        loop {
+            match expr.get_inner_expression() {
+                Expression::Identifier(id) => return outside_ref(id),
+                Expression::ThisExpression(_) => return true,
+                Expression::StaticMemberExpression(m) => expr = &m.object,
+                Expression::ComputedMemberExpression(m) => expr = &m.object,
+                _ => return false,
+            }
+        }
+    };
+    const MUTATING_METHODS: &[&str] =
+        &["set", "delete", "clear", "add", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"];
     cx.in_span(body).any(|n| match n.kind() {
-        AstKind::AssignmentExpression(e) => matches!(&e.left, AssignmentTarget::AssignmentTargetIdentifier(id) if outside(id)),
-        AstKind::UpdateExpression(e) => matches!(&e.argument, SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if outside(id)),
+        AstKind::AssignmentExpression(e) => match &e.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => outside_ref(id),
+            AssignmentTarget::StaticMemberExpression(m) => mutates_outer_expr(&m.object),
+            AssignmentTarget::ComputedMemberExpression(m) => mutates_outer_expr(&m.object),
+            _ => false,
+        },
+        AstKind::UpdateExpression(e) => match &e.argument {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => outside_ref(id),
+            SimpleAssignmentTarget::StaticMemberExpression(m) => mutates_outer_expr(&m.object),
+            SimpleAssignmentTarget::ComputedMemberExpression(m) => mutates_outer_expr(&m.object),
+            _ => false,
+        },
+        AstKind::CallExpression(c) => matches!(
+            c.callee.get_inner_expression(),
+            Expression::StaticMemberExpression(m)
+                if MUTATING_METHODS.contains(&m.property.name.as_str()) && mutates_outer_expr(&m.object)
+        ),
         AstKind::BreakStatement(_) | AstKind::ReturnStatement(_) => {
             !cx.ancestors(n.id()).take_while(|(id, _)| *id != loop_id).any(|(_, k)| super::is_function(&k))
         }

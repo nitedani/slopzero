@@ -1890,10 +1890,23 @@ impl<'p> ValueDomain<'p> {
             && let Some(partial) = text::partial(name, *new, args.len())
             && let Some(value) = arg(0)
         {
+            let well_formed_url = partial.name == "URL"
+                && cx.defs[value as usize].is_some_and(|d| match cx.body.ops[d as usize] {
+                    Op::Load { base, key: Key::Static(k), .. } => {
+                        let host = self.value(cx, state, base).host;
+                        matches!(
+                            (host, cx.atom(k)),
+                            (text::Host::Location | text::Host::Url, "href" | "origin")
+                                | (text::Host::Document, "URL" | "documentURI")
+                                | (text::Host::Response, "url")
+                        )
+                    }
+                    _ => false,
+                });
             let v = self.value(cx, state, value);
             let in_try = cx.body.blocks[self.op_block[at as usize] as usize].unwind.is_some();
             let root = !cx.function.exported_as.is_empty() || cx.function.inline || cx.function.used_as_value;
-            if v.text.kinds != 0 && !in_try && root {
+            if v.text.kinds != 0 && !well_formed_url && !in_try && root {
                 let message = format!(
                     "`{}` on {} that nothing has validated, with no handler between here and the caller: malformed text {}",
                     self.snippet(span),
@@ -2782,6 +2795,17 @@ impl Domain for ValueDomain<'_> {
             }
         }
         self.call_effects(cx, at, target, state);
+        let span = cx.body.spans[at as usize];
+        let never_returns = cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|t| t.is_never)
+            || matches!(named(cx, at), Named::Namespace("process", "exit" | "abort"))
+            || matches!(
+                target,
+                Target::Function { id, .. }
+                    if *id < cx.program.calls.functions.len() && cx.program.function(*id).returns.as_deref() == Some("never")
+            );
+        if never_returns {
+            state.extra.unreachable = true;
+        }
         if let Op::Call { args, .. } = op
             && let Some(arg) = args.first()
             && let Target::Function { id, .. } = target

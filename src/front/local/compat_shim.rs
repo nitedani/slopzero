@@ -131,6 +131,9 @@ fn aliases(cx: &Cx, out: &mut Vec<Finding>) {
             },
             oxc_ast::ast::Statement::ExportNamedDeclaration(d) => {
                 for specifier in &d.specifiers {
+                    if specifier.exported.name() == "default" {
+                        continue;
+                    }
                     let ModuleExportName::IdentifierReference(local) = &specifier.local else { continue };
                     let Some(symbol) = local.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { continue };
                     let count = exported.entry(symbol).or_default();

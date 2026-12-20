@@ -48,11 +48,45 @@ export function data(t: string): string {
 export function paragraph(t: string): string {
   return `<p title=\"x\">${JSON.stringify(t)}</p>`
 }
+
+export function escapedParagraph(t: string): string {
+  return `<p title=\"x\">${JSON.stringify(t).replace(/[&<>\"']/g, (c) => `&#${c.charCodeAt(0)};`)}</p>`
+}
+
+function closedFallback(logText: string): string {
+  return `<script>console.log(${JSON.stringify(logText)})</script>`
+}
+
+export function safeClosedCaller(): string {
+  return closedFallback('fixed literal message')
+}
+
+export function cliPlaceholder(x: string): string {
+  return `Expected <input> got ${JSON.stringify(x)}`
+}
 ";
     let report = report(&[("src/html.ts", text)]);
-    assert_eq!(lines(&report, "unescaped-template-context"), at("src/html.ts", &[2, 10]));
+    assert_eq!(lines(&report, "unescaped-template-context"), at("src/html.ts", &[2, 10, 14]));
     let finding = report["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "unescaped-template-context").unwrap();
     assert_eq!(finding["trace"].as_array().map(Vec::len), Some(2), "the stringify call, then the script slot: {finding}");
+}
+
+#[test]
+fn closed_script_helper_fires_only_on_dynamic_callers() {
+    let text = "function fallback(logText: string): string {
+  return `<script>console.log(${JSON.stringify(logText)})</script>`
+}
+
+export function safe(): string {
+  return fallback('static literal')
+}
+
+export function unsafe(url: string): string {
+  return fallback(url)
+}
+";
+    let report = report(&[("src/html.ts", text)]);
+    assert_eq!(lines(&report, "unescaped-template-context"), at("src/html.ts", &[10]));
 }
 
 #[test]
@@ -253,4 +287,27 @@ export default app
 ";
     let report = report(&[("src/parse.ts", text)]);
     assert_eq!(lines(&report, "partial-function-on-external-text"), at("src/parse.ts", &[6, 20]));
+}
+
+#[test]
+fn closed_html_helper_reports_dynamic_callers_and_skips_constant_callers() {
+    let text = "declare function loadCtx(): { urlOriginal: string }
+
+function renderBaseMissing(urlOriginal: string): string {
+  return `<p>Bad URL <code>${JSON.stringify(urlOriginal)}</code></p>`
+}
+
+function renderConstantFallback(logText: string): string {
+  return `<p>Error</p><script>console.log(${JSON.stringify(logText)})</script>`
+}
+
+export function handleRequest(): string {
+  const ctx = loadCtx()
+  const a = renderBaseMissing(ctx.urlOriginal)
+  const b = renderConstantFallback('static fallback message')
+  return a + b
+}
+";
+    let report = report(&[("src/render.ts", text)]);
+    assert_eq!(lines(&report, "unescaped-template-context"), at("src/render.ts", &[13]));
 }

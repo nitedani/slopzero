@@ -681,7 +681,11 @@ fn candidate(t: &Trace, id: FunctionId, store: usize, owner: Owner, allocation_k
     let aborted_previous = t.calls(0..store).any(|(_, c)| c.name == "abort" && c.receiver == Some(owner.slot));
     let mut submission = Submission { aborted_previous, ..Submission::default() };
     let end = t.events.len();
-    let handoff = t.awaits(0..end).map(|(i, _)| i).next().unwrap_or(end);
+    let handoff = if p.function(id).is_async {
+        t.awaits(0..end).filter(|&(i, _)| t.events[i].depth() == 0).map(|(i, _)| i).next().unwrap_or(end)
+    } else {
+        end
+    };
     for (_, cell, v) in t.writes(0..handoff) {
         if t.nullish(v) || matches!(t.values[t.resolve(v)], Kind::Text("")) {
             submission.resets.insert(cell);

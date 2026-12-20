@@ -6,6 +6,6 @@ export function describe(part: unknown) {
 
 export function typed(part: { type: string; name: string; id: string; size: number; tags: string[] }) {
   const copy = part as { type: string; name: string; id: string; size: number; tags: string[] }
-  // ^ type-assertion unnecessary-type-assertion
+  // ^ unnecessary-type-assertion
   return copy
 }

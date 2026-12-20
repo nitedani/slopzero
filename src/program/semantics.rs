@@ -1105,6 +1105,15 @@ impl Solver<'_> {
     }
 }
 
+fn oracle_non_nullish(ty: &crate::model::OracleType) -> bool {
+    ty.config.strict_null_checks
+        && !ty.is_any
+        && !ty.is_unknown
+        && !ty.is_never
+        && ty.nullability == crate::model::Nullability::NonNull
+        && !matches!(ty.tag, TyTag::Unknown | TyTag::Null | TyTag::Undefined)
+}
+
 impl WaveEval<'_, '_> {
     fn record(&mut self, case: &mut Case, site: Site, access: Access) {
         let rows = self.accesses.entry(site.body).or_insert_with(|| vec![None; site.body.flow(self.program).unwrap().ops.len()]);
@@ -1136,7 +1145,17 @@ impl WaveEval<'_, '_> {
             }
         }
         let mut work = BTreeSet::new();
-        let entry = State { locals: context.args.clone(), heap: Rc::new(context.heap.clone()), phase: context.phase, ..State::default() };
+        let mut entry =
+            State { locals: context.args.clone(), heap: Rc::new(context.heap.clone()), phase: context.phase, ..State::default() };
+        let entry_facts = &self.program.files[context.body.file(self.program)];
+        for param in 0..u32::from(body.params) {
+            if !entry.locals.contains_key(&param)
+                && let Some(local) = body.locals.get(param as usize)
+                && entry_facts.oracle_types.get(&(local.span.start, local.span.end)).is_some_and(oracle_non_nullish)
+            {
+                entry.present.insert(param);
+            }
+        }
         enqueue(&mut inputs, &mut work, &order, 0, entry);
         let exits = query::can_complete(body, 0);
         // Several reads can throw with exactly the same heap. A weak reference
@@ -1647,6 +1666,12 @@ impl WaveEval<'_, '_> {
         if let Some(to) = op.defines() {
             if result.nullish() && why.is_empty() {
                 why.push(site);
+            }
+            if !result_present && result == Value::Unknown && !matches!(op, Op::LoadOuter { .. } | Op::Load { .. }) && {
+                let s = span(self.program, site);
+                self.program.files[file].oracle_types.get(&(s.start, s.end)).is_some_and(oracle_non_nullish)
+            } {
+                result_present = true;
             }
             let promise = match op {
                 Op::Copy { from, .. } | Op::Assert { from, .. } => state.promises.get(from).cloned(),

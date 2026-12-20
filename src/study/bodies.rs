@@ -526,29 +526,65 @@ impl<'a, 'p> Response<'a, 'p> {
     }
 }
 
-fn is_browser_only_file(p: &Program, file: usize) -> bool {
+fn has_node_import(p: &Program, file: usize) -> bool {
+    let Some(text) = p.snapshot.text(&p.files[file].path) else { return false };
+    text.contains("from 'node:") || text.contains("from \"node:") || text.contains("require('node:") || text.contains("require(\"node:")
+}
+
+fn is_direct_browser_file(p: &Program, file: usize) -> bool {
     let path = p.files[file].path.as_str();
+    if has_node_import(p, file) {
+        return false;
+    }
     if path.ends_with(".tsx") || path.ends_with(".jsx") {
         return true;
     }
     let Some(text) = p.snapshot.text(&p.files[file].path) else { return false };
-    if text.contains("from 'node:") || text.contains("from \"node:") || text.contains("require('node:") || text.contains("require(\"node:")
-    {
-        return false;
-    }
     text.contains("window.")
         || text.contains("document.")
         || text.contains("chrome.storage")
         || text.contains("chrome.runtime")
         || text.contains("chrome.tabs")
-        || text.contains("navigator.")
+}
+
+/// Files that only run in a browser: direct DOM/JSX files, plus `.ts`/`.js` helpers without
+/// `node:` imports whose every source importer in the program is browser-only.
+fn browser_only_files(p: &Program) -> Vec<bool> {
+    let n = p.files.len();
+    let mut importers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for from in 0..n {
+        if p.files[from].kind != crate::model::FileKind::Source {
+            continue;
+        }
+        for (_, to, _) in p.imports.of(from) {
+            if to != from {
+                importers[to].push(from);
+            }
+        }
+    }
+    let mut browser: Vec<bool> = (0..n).map(|f| is_direct_browser_file(p, f)).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in 0..n {
+            if browser[f] || has_node_import(p, f) || importers[f].is_empty() {
+                continue;
+            }
+            if importers[f].iter().all(|&imp| browser[imp]) {
+                browser[f] = true;
+                changed = true;
+            }
+        }
+    }
+    browser
 }
 
 fn pipelines(p: &Program) -> Vec<PipelineProof> {
+    let browser_only = browser_only_files(p);
     let mut cache = BTreeMap::new();
     let mut out = vec![];
     for (id, parents) in order_flow::callers(p, "fetch") {
-        if is_browser_only_file(p, p.calls.functions[id].0) {
+        if browser_only[p.calls.functions[id].0] {
             continue;
         }
         let mut t = Trace::lifecycle(p);

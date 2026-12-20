@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 511 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 518 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 180 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 187 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 41 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -35,14 +35,21 @@ What one file's syntax, scopes and control flow show.
 | `defensive-optional-chain-after-assert` | P3 | local | readability | Optional chaining `x?.` on a binding already narrowed non-null by `assert(x)` in the same block |
 | `edge-top-level-node-import` | P1 | local | architecture | A top-level static `node:*` builtin import in an edge/worker-targeted package crashes non-Node runtimes at module load |
 | `fanout-shared-mutable-payload` | P1 | local | correctness | A loop delivering the same mutable binary buffer (`Uint8Array`/`ArrayBuffer`/`Buffer`/`DataView`) to multiple listeners without cloning per recipient |
+| `file-url-pathname-as-fs-path` | P1 | local | correctness | Using `new URL(..., import.meta.url).pathname` as a filesystem path breaks on spaces (`%20`), non-ASCII paths, and Windows drive letters (`/C:/...`) |
 | `hardcoded-posix-path-split` | P2 | local | correctness | Calling `.split('/')`, `.startsWith('/')`, `.endsWith('/')`, or `.lastIndexOf('/')` directly on a raw OS filesystem path without separator normalization |
 | `html-nested-interactive-hydration` | P1 | local | correctness | Invalid HTML5 element nesting in JSX (`<button>`/`<a>` inside `<button>`/`<a>`, `<form>` inside `<form>`, block elements inside `<p>`, or `<tr>` directly inside `<table>` without `<tbody>`/`<thead>`/`<tfoot>`), which browsers repair before React hydrates |
 | `http-header-case-or-media-type` | P2 | local | correctness | Case-sensitive or parameter-blind HTTP header / `Content-Type` handling (spreading unknown headers over a hardcoded header key, exact `=== 'application/json'` check, or uppercase `req.headers['Content-Type']`) |
+| `ignored-short-read` | P1 | local | correctness | `fd.read(buf, ...)` or `readSync(fd, buf, ...)` discards the returned `bytesRead` count, silently skipping unread bytes or decoding zero-padding on short reads |
+| `ipv6-host-colon-split` | P2 | local | correctness | Splitting a host or authority string on `':'` and parsing a port without checking for bracketed IPv6 literals (`[::1]`) corrupts the hostname or throws on valid IPv6 URLs |
 | `node-engine-unsupported-api` | P1 | local | correctness | A runtime API newer than the package's declared `engines.node` minimum version crashes on supported Node releases |
 | `object-assign-proto-hijack` | P1 | local | correctness | `Object.assign(target, src)` or `Object.defineProperties(target, src)` copying directly from `JSON.parse(...)` or an HTTP request body into a normal object without filtering `__proto__`/`constructor`/`prototype` or validating the schema |
+| `overwritten-timer-without-clear` | P2 | local | correctness | Overwriting a shared timer handle with `setTimeout(...)` whose callback clears that same handle without calling `clearTimeout(...)` first lets the previous timer clear the newer timer early |
 | `promise-all-partial-resource-leak` | P1 | local | correctness | `Promise.all(...)` allocating resources (files, connections, locks, temp dirs, browsers, servers) whose handles are only closed after `Promise.all` resolves: if any promise rejects, already-resolved resources leak |
+| `raw-url-hash-dom-lookup` | P2 | local | correctness | `document.getElementById(location.hash.slice(1))` passes a percent-encoded URL fragment directly to `getElementById`, failing for any non-ASCII or space-containing element ID |
 | `regexp-unescaped-dynamic-input` | P1 | local | correctness | `new RegExp(...)` interpolating a dynamic string (URL, path, prefix, host, name, key, word, delimiter) into a template or concatenation without escaping regex metacharacters |
 | `spec-invariant-violation` | P1 | local | correctness | A model-checked TypeScript specification (`*.tla.ts` or `@invariant`/`@always` annotated module) violates an invariant, action property, or throws a runtime error on a reachable counterexample trace |
+| `storage-event-ignores-clear` | P2 | local | correctness | A `storage` event listener only handles `e.key === someKey` and ignores `e.key === null`, which browsers dispatch when another tab calls `localStorage.clear()` or `sessionStorage.clear()` |
+| `unhandled-child-stdin-error` | P1 | local | correctness | Writing to a spawned child process's `stdin` (`child.stdin.write(...)`) without attaching an `'error'` listener to `child.stdin`: if the child exits early, EPIPE emits an unhandled error event and crashes Node |
 | `spec-liveness-violation` | P1 | local | correctness | A model-checked TypeScript specification (`*.tla.ts` or `@eventually`/`@fair`/`@noDeadlock` annotated module) violates a temporal liveness property or reaches a deadlock |
 | `repeated-branch-subexpression` | P4 | local | readability | The same non-trivial call expression repeated verbatim across every branch of an `if`/`else` |
 | `set-cookie-header-overwrite` | P1 | local | correctness | Calling `headers.set('set-cookie', ...)` overwrites all previously set `Set-Cookie` headers instead of appending |

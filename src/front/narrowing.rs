@@ -34,6 +34,16 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
         {
             return true;
         }
+        if narrowed
+            && let AstKind::VariableDeclarator(d) = semantic.nodes().kind(scoping.symbol_declaration(symbol))
+            && let Some(Expression::ComputedMemberExpression(m)) = d.init.as_ref().map(Expression::get_inner_expression)
+            && program.files[file]
+                .oracle_types
+                .get(&(m.object.span().start, m.object.span().end))
+                .is_some_and(|ty| ty.index_element_nullable)
+        {
+            return true;
+        }
         if !mutable {
             return false;
         }
@@ -47,7 +57,7 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
             })
             .max();
         let from = last_test.unwrap_or(declaration.end);
-        if last_test.is_some()
+        if (last_test.is_some() || cx.body.locals[local].captured)
             && scoping.get_resolved_references(symbol).any(|reference| {
                 let at = semantic.nodes().kind(reference.node_id()).span();
                 reference.is_write() && from <= at.start && at.end <= r.span.start

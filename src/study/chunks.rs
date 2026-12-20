@@ -73,6 +73,7 @@ enum Fact<'p> {
     Buffer,
     BufferPrototype,
     BufferToString,
+    EncodedStream,
     Bytes {
         boundary: Span,
         buffer: bool,
@@ -122,6 +123,7 @@ struct Trace<'p> {
     stack: Vec<Body>,
     bindings: BTreeMap<Place, Fact<'p>>,
     fields: BTreeMap<(Body, Local, &'p str), Fact<'p>>,
+    encoded: BTreeSet<(Body, Local, &'p str)>,
     pending: BTreeMap<Instance, Vec<usize>>,
     replaced: BTreeSet<Instance>,
     decodes: Vec<Decode>,
@@ -145,6 +147,7 @@ impl<'p> Trace<'p> {
 
     fn field(&self, base: Fact<'p>, key: &str) -> Fact<'p> {
         match (base, key) {
+            (Fact::Builtin(Api::Namespace, module), "default") => Fact::Builtin(Api::Namespace, module),
             (Fact::Builtin(Api::Namespace, module), _) => builtin(module, key).map_or(Fact::Unknown, |api| Fact::Builtin(api, module)),
             (Fact::Builtin(Api::Buffer, _), "prototype") => Fact::BufferPrototype,
             (Fact::BufferPrototype, "toString") => Fact::BufferToString,
@@ -229,7 +232,10 @@ impl<'p> Trace<'p> {
                         }
                         continue;
                     }
-                    Op::Load { base, key: Key::Static(key), .. } => self.field(value(base), &facts.atoms[key as usize]),
+                    Op::Load { base, key: Key::Static(key), .. } => {
+                        let k = facts.atoms[key as usize].as_str();
+                        if self.encoded.contains(&(owner, base, k)) { Fact::EncodedStream } else { self.field(value(base), k) }
+                    }
                     Op::Copy { from, .. } | Op::Assert { from, .. } | Op::Await { of: from, .. } => value(from),
                     Op::Iterate { of, keys: false, .. } => match value(of) {
                         text @ Fact::Text(_) => text,
@@ -238,9 +244,17 @@ impl<'p> Trace<'p> {
                     Op::Binary { op: BinOp::Add, .. } | Op::Concat { .. } => {
                         let mut text = Fact::Unknown;
                         for input in op.uses().into_iter().map(value) {
-                            if matches!(input, Fact::Text(_)) {
-                                self.observe(input);
-                                text = input;
+                            match input {
+                                Fact::Text(_) => {
+                                    self.observe(input);
+                                    text = input;
+                                }
+                                Fact::Bytes { boundary, buffer: true } => {
+                                    let decoded = self.decode(caller.unwrap_or(site), boundary, DecodeKind::BufferToString, Mode::Flush);
+                                    self.observe(decoded);
+                                    text = decoded;
+                                }
+                                _ => {}
                             }
                         }
                         text
@@ -315,7 +329,18 @@ impl<'p> Trace<'p> {
             };
         }
 
-        if args.iter().any(|a| matches!(locals[a.value as usize], Fact::Bytes { .. } | Fact::Decoder(..) | Fact::Text(_)))
+        if this.is_none()
+            && let Fact::Literal(specifier) = first
+            && name.is_some_and(|n| n.contains("import") || n.contains("require"))
+        {
+            let module = specifier.trim_start_matches("node:");
+            if matches!(module, "stream" | "stream/web" | "util" | "string_decoder" | "buffer") {
+                return Fact::Builtin(Api::Namespace, module);
+            }
+        }
+
+        if (args.is_empty()
+            || args.iter().any(|a| matches!(locals[a.value as usize], Fact::Bytes { .. } | Fact::Decoder(..) | Fact::Text(_))))
             && !args.iter().any(|a| a.spread)
         {
             let target = match cx.map(|cx| resolve(cx, site.op)) {
@@ -333,6 +358,14 @@ impl<'p> Trace<'p> {
 
         let anchor = caller.unwrap_or(site);
         let Some(method) = name.filter(|_| this.is_some()) else {
+            let is_string_ctor = name == Some("String")
+                || matches!(*callee, CalleeRef::Global(k) if facts.atoms[k as usize] == "String")
+                || matches!(*callee, CalleeRef::Value(l) if cx.is_some_and(|c| {
+                    c.defs[l as usize].is_some_and(|d| matches!(body.ops[d as usize], Op::LoadOuter { slot: Slot::Global(k), .. } if facts.atoms[k as usize] == "String"))
+                }));
+            if is_string_ctor && let Fact::Bytes { boundary, buffer: true } = first {
+                return self.decode(anchor, boundary, DecodeKind::BufferToString, Mode::Flush);
+            }
             for a in args {
                 self.observe(locals[a.value as usize]);
             }
@@ -382,6 +415,19 @@ impl<'p> Trace<'p> {
                 return receiver;
             }
             (Fact::Text(_), "trim" | "trimEnd" | "replace" | "pop" | "shift") => return receiver,
+            (_, "setEncoding") => {
+                if let Some(r) = this {
+                    locals[*r as usize] = Fact::EncodedStream;
+                    if let Some(c) = cx
+                        && let Some(d) = c.defs[*r as usize]
+                        && let Op::Load { base, key: Key::Static(k), .. } = body.ops[d as usize]
+                    {
+                        self.encoded.insert((site.body, base, facts.atoms[k as usize].as_str()));
+                    }
+                }
+                return Fact::EncodedStream;
+            }
+            (Fact::EncodedStream, "on" | "once" | "addListener" | "addEventListener") => return Fact::EncodedStream,
             (_, "on" | "once" | "addListener" | "addEventListener") if first == Fact::Literal("data") => {
                 self.callback(arg(1), 0, method != "addEventListener");
             }
@@ -466,6 +512,7 @@ fn extract_program(program: &Program) -> Vec<(ChunkReaderSite, Mode)> {
         stack: Vec::new(),
         bindings: BTreeMap::new(),
         fields: BTreeMap::new(),
+        encoded: BTreeSet::new(),
         pending: BTreeMap::new(),
         replaced: BTreeSet::new(),
         decodes: Vec::new(),

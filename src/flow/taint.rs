@@ -456,6 +456,8 @@ struct Hit {
     auth: bool,
     /// Escapers applied between the parameter and the sink.
     clean: u16,
+    /// `may::JSON` when the callee wrapped the parameter in `JSON.stringify`.
+    may: u32,
     /// From the parameter's first use to the sink.
     steps: Vec<(FunctionId, Span, &'static str)>,
 }
@@ -843,9 +845,24 @@ impl<'p> Walk<'p, '_> {
         self.found.push(Found { kind, function: self.cx.id, span: self.span(at), message, trace });
     }
 
+    /// Whether a markup verdict on an untainted parameter should be deferred to callers of a
+    /// closed helper so constant-only callers do not trigger false positives.
+    fn defer_markup(&self, sink: Sink, v: Val, depth: usize) -> bool {
+        matches!(sink, Sink::Markup(_))
+            && !v.tainted()
+            && v.params != 0
+            && depth < MAX_DEPTH
+            && self.cx.function.top_level
+            && !self.cx.function.used_as_value
+            && self.cx.program.frontier.closed[self.cx.id]
+            && !self.cx.program.demand.callers[self.cx.id].is_empty()
+    }
+
     /// The sink `sink` receives `v` at `at`: report what it proves, and record which parameters reach it.
     fn sink(&mut self, at: u32, sink: Sink, v: Val) {
-        if let Some((kind, message, input)) = verdict(sink, v) {
+        if !self.defer_markup(sink, v, 0)
+            && let Some((kind, message, input)) = verdict(sink, v)
+        {
             self.report(kind, at, v, message, input, sink_note(sink));
         }
         if let Some((message, input)) = self.backtracks(sink, v) {
@@ -853,9 +870,10 @@ impl<'p> Walk<'p, '_> {
         }
         if self.reporting {
             let auth = v.auth_params;
+            let may = v.may & may::JSON;
             let steps = vec![(self.cx.id, self.span(at), sink_note(sink))];
             for param in (0..8u8).filter(|p| v.params & (1 << p) != 0) {
-                let hit = Hit { param, sink, auth: auth & (1 << param) != 0, clean: v.clean, steps: steps.clone() };
+                let hit = Hit { param, sink, auth: auth & (1 << param) != 0, clean: v.clean, may, steps: steps.clone() };
                 self.add_hit(hit);
             }
         }
@@ -881,7 +899,7 @@ impl<'p> Walk<'p, '_> {
     }
 
     fn add_hit(&mut self, hit: Hit) {
-        let duplicate = self.hits.iter().any(|h| h.param == hit.param && h.sink == hit.sink && h.auth == hit.auth);
+        let duplicate = self.hits.iter().any(|h| h.param == hit.param && h.sink == hit.sink && h.auth == hit.auth && h.may == hit.may);
         if !duplicate && self.hits.len() < MAX_HITS {
             self.hits.push(hit);
         }
@@ -1158,7 +1176,7 @@ impl<'p> Walk<'p, '_> {
         {
             let base = b.params.trailing_zeros() as u8;
             let steps = vec![(self.cx.id, self.span(at), "a key is written into the object here")];
-            self.add_hit(Hit { param: base, sink: Sink::Key { base }, auth: false, clean: 0, steps });
+            self.add_hit(Hit { param: base, sink: Sink::Key { base }, auth: false, clean: 0, may: 0, steps });
         }
         // A fresh container takes on what is stored in it.
         let b = &mut state[base as usize];
@@ -1278,14 +1296,23 @@ impl<'p> Walk<'p, '_> {
         if has_placeholder(&text) {
             v.may |= may::PLACEHOLDER;
         }
+        let has_html_data = context::has_html_structure(&parts);
         let contexts = context::html(&parts).or_else(|| {
             if !self.reporting || !holes.iter().any(|h| h.may & may::JSON != 0) {
                 return None;
             }
             context::attributes(&parts).filter(|_| !text_use::only_text(self.cx, to))
         });
+        let mut checked_text_use = None;
         for (hole, html) in holes.iter().zip(contexts.into_iter().flatten()) {
-            if html != Html::Data && html != Html::Tag && html != Html::Raw {
+            if html == Html::Data {
+                if has_html_data
+                    && (hole.may & may::JSON != 0 || hole.tainted())
+                    && !*checked_text_use.get_or_insert_with(|| self.reporting && text_use::only_text(self.cx, to))
+                {
+                    self.sink(at, Sink::Markup(Html::Data), *hole);
+                }
+            } else if html != Html::Tag && html != Html::Raw {
                 self.sink(at, Sink::Markup(html), *hole);
             }
         }
@@ -1345,7 +1372,7 @@ impl<'p> Walk<'p, '_> {
             let base = (b.params != 0 && b.must & must::FRESH == 0).then(|| b.params.trailing_zeros() as u8);
             let steps = vec![(self.cx.id, self.span(at), "the traversed path is written here")];
             for param in (0..8u8).filter(|p| b.deep_params & (1 << p) != 0) {
-                self.add_hit(Hit { param, sink: Sink::PathKey { base }, auth: false, clean: 0, steps: steps.clone() });
+                self.add_hit(Hit { param, sink: Sink::PathKey { base }, auth: false, clean: 0, may: 0, steps: steps.clone() });
             }
         }
     }
@@ -1355,7 +1382,12 @@ impl<'p> Walk<'p, '_> {
         let passed = |i: u8| args.get(i as usize).copied().flatten();
         for hit in summary.hits.clone() {
             let Some(v) = passed(hit.param) else { continue };
-            let mut v = Val { clean: v.clean | hit.clean, ..v };
+            let v_clean = if hit.may & may::JSON != 0 && v.params == 0 && !v.tainted() && !v.constant() && v.clean == clean::ALL {
+                0
+            } else {
+                v.clean
+            };
+            let mut v = Val { clean: v_clean | hit.clean, may: v.may | hit.may, ..v };
             if !hit.auth {
                 v.auth = 0;
                 v.auth_params = 0;
@@ -1379,14 +1411,14 @@ impl<'p> Walk<'p, '_> {
                         let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
                         steps.extend(hit.steps.iter().copied());
                         for param in (0..8u8).filter(|p| v.deep_params & (1 << p) != 0) {
-                            self.add_hit(Hit { param, sink: Sink::PathKey { base }, auth: false, clean: 0, steps: steps.clone() });
+                            self.add_hit(Hit { param, sink: Sink::PathKey { base }, auth: false, clean: 0, may: 0, steps: steps.clone() });
                         }
                     }
                     if self.reporting && v.params != 0 && v.may & may::DEEP == 0 && hit.steps.len() < MAX_DEPTH {
                         let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
                         steps.extend(hit.steps.iter().copied());
                         let base = v.params.trailing_zeros() as u8;
-                        self.add_hit(Hit { param: base, sink: Sink::Key { base }, auth: false, clean: 0, steps });
+                        self.add_hit(Hit { param: base, sink: Sink::Key { base }, auth: false, clean: 0, may: 0, steps });
                     }
                     continue;
                 }
@@ -1416,6 +1448,7 @@ impl<'p> Walk<'p, '_> {
                                 sink: Sink::PathKey { base: next_base },
                                 auth: false,
                                 clean: v.clean & clean::PROTO_SAFE,
+                                may: 0,
                                 steps: steps.clone(),
                             });
                         }
@@ -1426,7 +1459,9 @@ impl<'p> Walk<'p, '_> {
                 Sink::Html => continue,
                 sink => sink,
             };
-            if let Some((kind, message, input)) = verdict(sink, v) {
+            if !self.defer_markup(sink, v, hit.steps.len())
+                && let Some((kind, message, input)) = verdict(sink, v)
+            {
                 self.report_through(kind, at, v, message, input, &hit);
             }
             if let Some((message, input)) = self.backtracks(sink, v) {
@@ -1435,9 +1470,10 @@ impl<'p> Walk<'p, '_> {
             if self.reporting && v.params != 0 && hit.steps.len() < MAX_DEPTH {
                 let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
                 steps.extend(hit.steps.iter().copied());
+                let may = v.may & may::JSON;
                 for param in (0..8u8).filter(|p| v.params & (1 << p) != 0) {
                     let auth = hit.auth && v.auth_params & (1 << param) != 0;
-                    self.add_hit(Hit { param, sink: hit.sink, auth, clean: v.clean, steps: steps.clone() });
+                    self.add_hit(Hit { param, sink: hit.sink, auth, clean: v.clean, may, steps: steps.clone() });
                 }
             }
         }
@@ -2113,7 +2149,6 @@ fn this_is_subtle(cx: &Cx, local: Local) -> bool {
 /// What a `replace(pattern, replacement)` call escapes: the characters its pattern matches that its
 /// replacement does not put back.
 fn escapes(cx: &Cx, pattern: Option<Local>, replacement: Option<Local>) -> u16 {
-    let Some(replacement) = replacement.and_then(|r| const_text(cx, r)) else { return 0 };
     let Some(pattern) = pattern.and_then(|p| regex_of(cx, p).map(str::to_string).or_else(|| const_text(cx, p).map(regex_escape))) else {
         return 0;
     };
@@ -2124,22 +2159,86 @@ fn escapes(cx: &Cx, pattern: Option<Local>, replacement: Option<Local>) -> u16 {
             || pattern.contains(&escaped)
             || pattern.to_ascii_lowercase().contains(&unicode)
     };
-    let mut bits = 0;
-    // `&` escapes to an entity, which starts with `&` itself.
-    let entity = replacement.len() > 2 && replacement.starts_with('&') && replacement.ends_with(';');
-    for (c, bit) in [('<', clean::LT), ('&', clean::AMP), ('"', clean::QUOT), ('\'', clean::APOS)] {
-        if matched(c) && (!replacement.contains(c) || c == '&' && entity) {
-            bits |= bit;
+    if let Some(replacement) = replacement.and_then(|r| const_text(cx, r)) {
+        let mut bits = 0;
+        // `&` escapes to an entity, which starts with `&` itself.
+        let entity = replacement.len() > 2 && replacement.starts_with('&') && replacement.ends_with(';');
+        for (c, bit) in [('<', clean::LT), ('&', clean::AMP), ('"', clean::QUOT), ('\'', clean::APOS)] {
+            if matched(c) && (!replacement.contains(c) || c == '&' && entity) {
+                bits |= bit;
+            }
+        }
+        let metas = ['.', '*', '+', '?', '(', ')', '[', '|'];
+        if metas.iter().filter(|c| matched(**c)).count() >= 5 && replacement.contains('\\') {
+            bits |= clean::REGEX;
+        }
+        if ['*', '?', '['].iter().all(|c| matched(*c)) && replacement.contains('\\') {
+            bits |= clean::GLOB;
+        }
+        return bits;
+    }
+    if let Some(cb) = replacement.and_then(|r| closure_of(cx, r))
+        && callback_escapes_html(cx.program, cb)
+    {
+        let mut bits = 0;
+        for (c, bit) in [('<', clean::LT), ('&', clean::AMP), ('"', clean::QUOT), ('\'', clean::APOS)] {
+            if matched(c) {
+                bits |= bit;
+            }
+        }
+        return bits;
+    }
+    0
+}
+
+/// Whether a `replace(re, cb)` callback produces HTML entities or `\u` escapes (e.g.
+/// `` (c) => `&#${c.charCodeAt(0)};` `` or a lookup table of `&lt;`/`&quot;`/etc.).
+fn callback_escapes_html(program: &Program, id: FunctionId) -> bool {
+    let Some(body) = Body::Function(id).flow(program) else { return false };
+    let file = Body::Function(id).file(program);
+    let atoms = &program.files[file].atoms;
+    let is_entity = |s: &str| s.len() > 2 && s.starts_with('&') && s.ends_with(';');
+    let mut saw_escape = false;
+    for op in &body.ops {
+        match op {
+            Op::Concat { parts, .. } => {
+                let first =
+                    parts.first().and_then(|p| if let Piece::Text(a) = p { atoms.get(*a as usize).map(String::as_str) } else { None });
+                let last =
+                    parts.last().and_then(|p| if let Piece::Text(a) = p { atoms.get(*a as usize).map(String::as_str) } else { None });
+                if (first.is_some_and(|s| s.starts_with("&#") || s.starts_with('&')) && last.is_some_and(|s| s.ends_with(';')))
+                    || first.is_some_and(|s| s.starts_with("\\u") || s.starts_with("\\x"))
+                {
+                    saw_escape = true;
+                }
+            }
+            Op::Const { value: Const::String(a), .. } => {
+                if let Some(s) = atoms.get(*a as usize)
+                    && (is_entity(s) || s.starts_with("\\u") || s.starts_with("\\x"))
+                {
+                    saw_escape = true;
+                }
+            }
+            Op::LoadOuter { slot, .. } => {
+                if let Some((owner, local)) = resolve_outer_binding(program, file, slot)
+                    && let Some(obody) = owner.flow(program)
+                {
+                    let oatoms = &program.files[owner.file(program)].atoms;
+                    for oop in &obody.ops {
+                        if let Op::Store { base, from, .. } = oop
+                            && (*base == local || copies_in(obody, *base, local))
+                            && let Some(s) = const_text_in(obody, oatoms, *from)
+                            && (is_entity(s) || s.starts_with("\\u") || s.starts_with("\\x"))
+                        {
+                            saw_escape = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    let metas = ['.', '*', '+', '?', '(', ')', '[', '|'];
-    if metas.iter().filter(|c| matched(**c)).count() >= 5 && replacement.contains('\\') {
-        bits |= clean::REGEX;
-    }
-    if ['*', '?', '['].iter().all(|c| matched(*c)) && replacement.contains('\\') {
-        bits |= clean::GLOB;
-    }
-    bits
+    saw_escape
 }
 
 /// A string pattern as the regex it matches literally.
@@ -2207,13 +2306,18 @@ fn verdict(sink: Sink, v: Val) -> Option<(FlowKind, String, Option<&'static str>
             ),
             Some(if new_url { "not a url" } else { "%" }),
         ),
-        Sink::Markup(Html::Script) if (v.may & may::JSON != 0 || v.tainted()) && v.clean & clean::LT == 0 => (
+        Sink::Markup(Html::Script) if (v.may & may::JSON != 0 || v.tainted()) && v.clean & clean::LT == 0 && !v.constant() => (
             FlowKind::UnescapedTemplateContext,
             "a value inside `<script>` with `<` left in it: a `</script>` in the value ends the script and the rest runs as HTML".to_string(),
             Some("</script><img src=x onerror=alert(1)>"),
         ),
+        Sink::Markup(Html::Data) if (v.may & may::JSON != 0 || v.tainted()) && v.clean & clean::LT == 0 && !v.constant() => (
+            FlowKind::UnescapedTemplateContext,
+            "a value inside HTML text with `<` left in it: `<img onerror=...>` or `<script>` in the value runs as HTML".to_string(),
+            Some("<img src=x onerror=alert(1)>"),
+        ),
         Sink::Markup(Html::Quoted { quote, .. })
-            if v.may & may::JSON != 0 && v.clean & quote_bit(quote) == 0 || v.tainted() && v.clean & quote_bit(quote) == 0 =>
+            if (v.may & may::JSON != 0 || v.tainted()) && v.clean & quote_bit(quote) == 0 && !v.constant() =>
         {
             (
                 FlowKind::UnescapedTemplateContext,
@@ -2221,7 +2325,7 @@ fn verdict(sink: Sink, v: Val) -> Option<(FlowKind, String, Option<&'static str>
                 Some("\" onmouseover=\"alert(1)"),
             )
         }
-        Sink::Markup(Html::Unquoted { .. }) if v.may & may::JSON != 0 || v.tainted() => (
+        Sink::Markup(Html::Unquoted { .. }) if (v.may & may::JSON != 0 || v.tainted()) && !v.constant() => (
             FlowKind::UnescapedTemplateContext,
             "a value in an attribute with no quotes, where `JSON.stringify` is no escaper: its `\\\"` does not end an attribute, and a space starts a new one".to_string(),
             Some("x onmouseover=alert(1)"),

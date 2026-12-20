@@ -503,7 +503,8 @@ type_rule!(
     Types,
     Local,
     "An `as T` or `!` that does not change the expression's type",
-    "remove the assertion"
+    "remove the assertion",
+    shadows: &["type-assertion"]
 );
 
 type_rule!(
@@ -1261,7 +1262,8 @@ fn filter_file(
             continue;
         }
         if std::ptr::eq(rule, &FLOATING_PROMISE)
-            && outermost_call(&semantic, range).is_some_and(|c| returns_argument(c) || handled_by_callee(program, &path, &lines, c))
+            && outermost_call(&semantic, range)
+                .is_some_and(|c| returns_argument(c) || is_zero_delete_splice(c) || handled_by_callee(program, &path, &lines, c))
         {
             continue;
         }
@@ -1398,9 +1400,32 @@ fn returns_argument(call: &CallExpression) -> bool {
         if m.object.is_specific_id("Object") && RETURNS_ARGUMENT.contains(&m.property.name.as_str()))
 }
 
+/// `arr.splice(i, 0, ...)`: a zero deleteCount always returns an empty array `[]`, never promises.
+fn is_zero_delete_splice(call: &CallExpression) -> bool {
+    matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if m.property.name == "splice")
+        && call
+            .arguments
+            .get(1)
+            .and_then(Argument::as_expression)
+            .is_some_and(|e| matches!(e.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 0.0))
+}
+
 /// A call to a sync function of this program that handles a promise it is passed and hands back what
 /// it was given: `markHandled(promise)`. A promise it makes itself, or an async function's, is its own.
 fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call: &CallExpression) -> bool {
+    let callee_expr = call.callee.get_inner_expression();
+    if matches!(callee_expr, Expression::ArrowFunctionExpression(f) if f.r#async)
+        || matches!(callee_expr, Expression::FunctionExpression(f) if f.r#async)
+    {
+        let callee_span = lines.span(callee_expr.span().start, callee_expr.span().end);
+        if let Some(id) = program.function_at(path, callee_span).filter(|&id| program.function(id).span == callee_span)
+            && crate::flow::interp::Cx::new(program, &program.summaries, id)
+                .is_some_and(|cx| cx.body.blocks.iter().any(|b| b.unwind.is_some()))
+            && matches!(promises::rejection(program, id), Rejection::Contained)
+        {
+            return true;
+        }
+    }
     let span = lines.span(call.span.start, call.span.end);
     let Some(caller) = program.function_at(path, span) else { return false };
     let Some(&(file, _)) = program.calls.functions.get(caller) else { return false };
@@ -1453,9 +1478,9 @@ fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::A
         return false;
     }
     if function.is_async {
-        return !summary.throws.may()
-            && crate::flow::interp::Cx::new(program, &program.summaries, callee)
-                .is_some_and(|cx| cx.body.blocks.iter().any(|b| b.unwind.is_some()));
+        return crate::flow::interp::Cx::new(program, &program.summaries, callee)
+            .is_some_and(|cx| cx.body.blocks.iter().any(|b| b.unwind.is_some()))
+            && (!summary.throws.may() || matches!(promises::rejection(program, callee), Rejection::Contained));
     }
     if summary.effects.has(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG)) {
         return true;
@@ -1846,19 +1871,38 @@ fn partially_typed(program: &Program, missing: &BTreeSet<RepoPath>) -> Vec<bool>
 /// that never returns, such as `assert(false)` or `process.exit()`, which the rule cannot see.
 fn returns_checked_elsewhere(semantic: &Semantic, node: NodeId, message: &str) -> bool {
     let nodes = semantic.nodes();
+    if let AstKind::ReturnStatement(r) = nodes.kind(node)
+        && r.argument
+            .as_ref()
+            .is_some_and(|a| matches!(a.without_parentheses(), Expression::UnaryExpression(u) if u.operator == oxc_syntax::operator::UnaryOperator::Void))
+    {
+        return true;
+    }
     let function = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
-        AstKind::Function(f) => Some((f.return_type.is_some(), f.body.as_ref().map(|b| &b.statements))),
+        AstKind::Function(f) => Some((id, f.return_type.is_some(), f.body.as_ref().map(|b| &b.statements))),
         AstKind::ArrowFunctionExpression(f) => {
             let statements = match &f.body {
                 ArrowFunctionBody::FunctionBody(body) => Some(&body.statements),
                 _ => None,
             };
-            Some((f.return_type.is_some(), statements))
+            Some((id, f.return_type.is_some(), statements))
         }
         _ => None,
     });
-    let Some((declared, statements)) = function else { return false };
-    declared || message == "missingReturn" && statements.and_then(|s| s.last()).is_some_and(ends_in_call)
+    let Some((fn_id, declared, statements)) = function else { return false };
+    let is_effect_cb = match nodes.parent_kind(fn_id) {
+        AstKind::CallExpression(call) => {
+            let callee = match call.callee.get_inner_expression() {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                _ => None,
+            };
+            matches!(callee, Some("useEffect" | "useLayoutEffect" | "useInsertionEffect"))
+                && call.arguments.first().is_some_and(|a| a.span() == nodes.kind(fn_id).span())
+        }
+        _ => false,
+    };
+    declared || is_effect_cb || message == "missingReturn" && statements.and_then(|s| s.last()).is_some_and(ends_in_call)
 }
 
 fn ends_in_call(statement: &Statement) -> bool {

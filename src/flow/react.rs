@@ -794,7 +794,13 @@ fn only_tested(cx: &Cx, local: Local) -> bool {
 fn acquires(cx: &Cx, at: u32) -> bool {
     match interp::resolve(cx, at) {
         Target::Platform(row) => row.effects.has(Effects::ACQUIRES),
-        Target::Function { summary, .. } => summary.effects.has(Effects::ACQUIRES),
+        Target::Function { summary, .. } => {
+            // Custom React hooks (`use*`) legitimately manage timers/subscriptions inside `useEffect`
+            // or lazy `useState` initializers; their aggregated summary should not be treated as a
+            // bare render-phase timer call.
+            let hook_call = crate::flow::protocol::callee_name(cx, at).is_some_and(crate::rules::lexicon::is_hook);
+            !hook_call && summary.effects.has(Effects::ACQUIRES)
+        }
         Target::Unknown => false,
     }
 }

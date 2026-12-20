@@ -52,7 +52,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
             _ => continue,
         };
-        let leaked = symbols.iter().find(|s| !escapes(cx, node.id(), **s) && leaks(cx, node.id(), **s));
+        let leaked = symbols.iter().find(|s| !escapes(cx, node.id(), **s) && leaks(cx, node.id(), **s, method == "getReader"));
         if let Some(symbol) = leaked {
             let name = cx.semantic.scoping().symbol_name(*symbol);
             out.push(cx.finding(&RULE, node.id(), format!("a path returns without releasing `{name}` from `{method}()`")));
@@ -113,17 +113,23 @@ fn in_closure(cx: &Cx, reference: NodeId, owner: Option<NodeId>) -> bool {
     })
 }
 
-fn release_sites(cx: &Cx, symbol: SymbolId) -> BTreeSet<BlockNodeId> {
+fn release_sites(cx: &Cx, symbol: SymbolId, is_reader: bool) -> BTreeSet<BlockNodeId> {
     let nodes = cx.semantic.nodes();
     cx.semantic
         .scoping()
         .get_resolved_references(symbol)
         .filter_map(|r| {
             let (member, AstKind::StaticMemberExpression(m)) = cx.parent(r.node_id()) else { return None };
-            if RELEASES.contains(&m.property.name.as_str()) {
+            let prop = m.property.name.as_str();
+            // Per WHATWG Streams, `reader.cancel()` cancels the stream but leaves it locked until `releaseLock()`.
+            if is_reader {
+                if prop == "releaseLock" {
+                    return Some(nodes.cfg_id(r.node_id()));
+                }
+            } else if RELEASES.contains(&prop) {
                 return Some(nodes.cfg_id(r.node_id()));
             }
-            let exit = (m.property.name == "read").then(|| drained_exit(cx, member)).flatten()?;
+            let exit = (prop == "read").then(|| drained_exit(cx, member)).flatten()?;
             Some(nodes.cfg_id(exit))
         })
         .collect()
@@ -180,9 +186,9 @@ fn finally_guarded(cx: &Cx, symbol: SymbolId) -> Vec<Span> {
         .collect()
 }
 
-fn leaks(cx: &Cx, declarator: NodeId, symbol: SymbolId) -> bool {
+fn leaks(cx: &Cx, declarator: NodeId, symbol: SymbolId, is_reader: bool) -> bool {
     let Some(cfg) = cx.semantic.cfg() else { return false };
-    let released = release_sites(cx, symbol);
+    let released = release_sites(cx, symbol, is_reader);
     let guarded = finally_guarded(cx, symbol);
     let in_guarded_try = |node: Option<NodeId>| {
         node.is_some_and(|id| {

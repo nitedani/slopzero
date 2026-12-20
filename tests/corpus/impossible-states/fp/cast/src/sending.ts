@@ -19,5 +19,5 @@ export async function send(sessions: string[], text: string): Promise<Sending> {
 
 export function restore(saved: object): Sending {
   return saved as Sending
-  // ^ type-assertion unnecessary-type-assertion
+  // ^ unnecessary-type-assertion
 }

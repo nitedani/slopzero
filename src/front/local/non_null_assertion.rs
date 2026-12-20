@@ -150,6 +150,14 @@ fn checked_index(cx: &Cx, assertion: NodeId, index: &ComputedMemberExpression) -
             (c.consequent.span().contains_inclusive(span) && checks_index(cx, &c.test, index, true))
                 || (c.alternate.span().contains_inclusive(span) && checks_index(cx, &c.test, index, false))
         }
+        AstKind::LogicalExpression(l) => {
+            l.right.span().contains_inclusive(span)
+                && match l.operator {
+                    LogicalOperator::And => checks_index(cx, &l.left, index, true),
+                    LogicalOperator::Or => checks_index(cx, &l.left, index, false),
+                    LogicalOperator::Coalesce => false,
+                }
+        }
         AstKind::BlockStatement(b) => checked_before(cx, &b.body, span, index),
         AstKind::FunctionBody(b) => checked_before(cx, &b.statements, span, index),
         _ => false,

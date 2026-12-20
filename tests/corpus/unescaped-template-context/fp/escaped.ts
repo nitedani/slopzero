@@ -15,5 +15,5 @@ export function attribute(name: string, value: string): string {
 }
 
 export function text(body: string): string {
-  return `<p>${JSON.stringify(body)}</p>`
+  return `<p>${escapeAttributeValue(JSON.stringify(body).replace(/</g, '&lt;'))}</p>`
 }

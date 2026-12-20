@@ -57,6 +57,142 @@ pub fn html(parts: &[Part]) -> Option<Vec<Html>> {
     markup.then(|| tokenize(parts, State::Data))
 }
 
+/// Whether the literal pieces look like genuine HTML markup (contain `<!doctype` or a standard
+/// HTML closing tag such as `</p>`, `</code>`, `</div>`), rather than a TypeScript generic or CLI
+/// placeholder like `Expected <input> got ...`.
+pub fn has_html_structure(parts: &[Part]) -> bool {
+    const HTML_CLOSERS: &[&str] = &[
+        "a",
+        "abbr",
+        "address",
+        "article",
+        "aside",
+        "audio",
+        "b",
+        "bdi",
+        "bdo",
+        "blockquote",
+        "body",
+        "button",
+        "canvas",
+        "caption",
+        "cite",
+        "code",
+        "colgroup",
+        "data",
+        "datalist",
+        "dd",
+        "del",
+        "details",
+        "dfn",
+        "dialog",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hgroup",
+        "html",
+        "i",
+        "iframe",
+        "ins",
+        "kbd",
+        "label",
+        "legend",
+        "li",
+        "main",
+        "map",
+        "mark",
+        "menu",
+        "meter",
+        "nav",
+        "noscript",
+        "object",
+        "ol",
+        "optgroup",
+        "option",
+        "output",
+        "p",
+        "picture",
+        "pre",
+        "progress",
+        "q",
+        "rp",
+        "rt",
+        "ruby",
+        "s",
+        "samp",
+        "script",
+        "search",
+        "section",
+        "select",
+        "slot",
+        "small",
+        "span",
+        "strong",
+        "style",
+        "sub",
+        "summary",
+        "sup",
+        "svg",
+        "table",
+        "tbody",
+        "td",
+        "template",
+        "textarea",
+        "tfoot",
+        "th",
+        "thead",
+        "time",
+        "title",
+        "tr",
+        "u",
+        "ul",
+        "var",
+        "video",
+    ];
+    parts.iter().any(|p| {
+        let Part::Text(t) = p else { return false };
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            if bytes[i] == b'<' {
+                if bytes[i..].len() >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"<!doctype") {
+                    return true;
+                }
+                if bytes[i + 1] == b'/' {
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                        end += 1;
+                    }
+                    if end > start
+                        && bytes.get(end).is_some_and(|&c| c == b'>' || c.is_ascii_whitespace())
+                        && let Ok(name) = std::str::from_utf8(&bytes[start..end])
+                        && HTML_CLOSERS.iter().any(|t| t.eq_ignore_ascii_case(name))
+                    {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    })
+}
+
 /// The context of each hole of a fragment that is one attribute of a tag, built apart and placed
 /// inside a tag by its caller: `${name}=${value}`. Only that shape qualifies, a computed name, then
 /// `=`, `="` or `='`, then the value: `--flag=${value}` and `key=${value}` are command lines and

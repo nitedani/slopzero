@@ -108,11 +108,26 @@ fn tests_missing(test: &Expression) -> bool {
     }
 }
 
-/// The nearest named function around `node` builds text.
+/// The nearest named function around `node` builds text or HTML/SVG markup.
 fn formats_text(cx: &Cx, node: NodeId) -> bool {
-    let functions = cx.ancestors(node).filter(|(_, kind)| super::is_function(kind));
-    functions
-        .filter_map(|(id, _)| cx.function_name(id))
-        .take(1)
-        .any(|name| name == "toString" || words(name).first().is_some_and(|first| FORMATTING.contains(&first.as_str())))
+    let Some((fn_id, _)) = cx.ancestors(node).find(|(_, kind)| super::is_function(kind)) else { return false };
+    if let Some(name) = cx.function_name(fn_id) {
+        let w = words(name);
+        if name == "toString"
+            || w.first().is_some_and(|first| FORMATTING.contains(&first.as_str()))
+            || w.last().is_some_and(|last| {
+                matches!(last.as_str(), "html" | "svg" | "markup" | "text" | "class" | "classes" | "css" | "label" | "note" | "title")
+            })
+        {
+            return true;
+        }
+    }
+    let fn_span = cx.semantic.nodes().kind(fn_id).span();
+    cx.in_span(fn_span).any(|n| {
+        cx.enclosing_function(n.id()) == Some(fn_id)
+            && matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.as_ref().is_some_and(|a| {
+                let s = a.span().source_text(cx.text()).trim_start();
+                s.starts_with("`<") || s.starts_with("\"<") || s.starts_with("'<")
+            }))
+    })
 }

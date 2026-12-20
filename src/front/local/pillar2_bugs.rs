@@ -615,6 +615,17 @@ fn is_escaped_regex_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
             super::words(m.property.name.as_str()).iter().any(|w| ESCAPED_HINT_WORDS.contains(&w.as_str()))
                 || is_escaped_regex_expr(cx, &m.object, depth + 1)
         }
+        Expression::TemplateLiteral(t) => {
+            t.expressions.iter().all(|e| is_const_literal_or_regex_binding(cx, e, depth + 1) || is_escaped_regex_expr(cx, e, depth + 1))
+        }
+        Expression::ConditionalExpression(c) => {
+            (is_const_literal_or_regex_binding(cx, &c.consequent, depth + 1) || is_escaped_regex_expr(cx, &c.consequent, depth + 1))
+                && (is_const_literal_or_regex_binding(cx, &c.alternate, depth + 1) || is_escaped_regex_expr(cx, &c.alternate, depth + 1))
+        }
+        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+            (is_const_literal_or_regex_binding(cx, &b.left, depth + 1) || is_escaped_regex_expr(cx, &b.left, depth + 1))
+                && (is_const_literal_or_regex_binding(cx, &b.right, depth + 1) || is_escaped_regex_expr(cx, &b.right, depth + 1))
+        }
         _ => false,
     }
 }
@@ -649,6 +660,9 @@ fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> b
                 return true;
             }
             if has_safe_literal_union_type(cx, decl, 0) {
+                return true;
+            }
+            if is_const_private_fn_param(cx, decl, depth + 1) {
                 return true;
             }
             // `for (const field of ['description', 'keywords'])` iterates over fixed literal constants.
@@ -709,6 +723,65 @@ fn is_safe_literal_ts_type(cx: &Cx, ty: &oxc_ast::ast::TSType, depth: usize) -> 
         }
         _ => false,
     }
+}
+
+/// Returns true if `decl` is a parameter of a private local function/closure whose every call site
+/// in this file passes a constant literal or already-escaped expression at that parameter position.
+fn is_const_private_fn_param(cx: &Cx, decl: NodeId, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let nodes = cx.semantic.nodes();
+    let param_node = match nodes.kind(decl) {
+        AstKind::FormalParameter(_) => decl,
+        _ => {
+            let p = nodes.parent_id(decl);
+            if matches!(nodes.kind(p), AstKind::FormalParameter(_)) { p } else { return false }
+        }
+    };
+    let params_id = nodes.parent_id(param_node);
+    let AstKind::FormalParameters(params) = nodes.kind(params_id) else { return false };
+    let param_span = nodes.kind(param_node).span();
+    let Some(param_idx) = params.items.iter().position(|p| p.span == param_span) else { return false };
+    let fn_id = nodes.parent_id(params_id);
+    let (fn_sym, fn_decl_parent) = match nodes.kind(fn_id) {
+        AstKind::Function(f) => {
+            let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else { return false };
+            (sym, nodes.parent_id(fn_id))
+        }
+        AstKind::ArrowFunctionExpression(_) => {
+            let p = nodes.parent_id(fn_id);
+            let AstKind::VariableDeclarator(vd) = nodes.kind(p) else { return false };
+            let BindingPattern::BindingIdentifier(bi) = &vd.id else { return false };
+            let Some(sym) = bi.symbol_id.get() else { return false };
+            (sym, nodes.parent_id(nodes.parent_id(p)))
+        }
+        _ => return false,
+    };
+    if matches!(nodes.kind(fn_decl_parent), AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_)) {
+        return false;
+    }
+    let mut saw_call = false;
+    for reference in cx.semantic.scoping().get_resolved_references(fn_sym) {
+        if reference.is_write() {
+            return false;
+        }
+        let ref_node = reference.node_id();
+        let parent_id = nodes.parent_id(ref_node);
+        let AstKind::CallExpression(call) = nodes.kind(parent_id) else { return false };
+        if call.callee.get_inner_expression().span() != nodes.kind(ref_node).span() {
+            return false;
+        }
+        if call.arguments.iter().take(param_idx + 1).any(|a| a.is_spread()) {
+            return false;
+        }
+        let Some(arg) = call.arguments.get(param_idx).and_then(Argument::as_expression) else { return false };
+        if !(is_const_literal_or_regex_binding(cx, arg, depth + 1) || is_escaped_regex_expr(cx, arg, depth + 1)) {
+            return false;
+        }
+        saw_call = true;
+    }
+    saw_call
 }
 
 fn has_safe_literal_union_type(cx: &Cx, decl: NodeId, depth: usize) -> bool {
@@ -1220,6 +1293,16 @@ fn check_stmt_writes(
                 let rhs_span = assign.right.span();
                 let rhs_text = rhs_span.source_text(text);
                 let rhs_has_await = span_has_own_await(cx, rhs_span, fn_node);
+                if assign.operator == AssignmentOperator::Assign
+                    && let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left
+                {
+                    let assigned_name = id.name.as_str();
+                    for snap in snapshots.iter_mut() {
+                        if !snap.invalidated && snap.binding == assigned_name && !expr_uses_snapshot(rhs_text, snap) {
+                            snap.invalidated = true;
+                        }
+                    }
+                }
                 for snap in snapshots.iter_mut() {
                     if snap.invalidated || (!snap.seen_await && !rhs_has_await) {
                         continue;

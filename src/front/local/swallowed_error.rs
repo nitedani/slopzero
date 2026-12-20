@@ -46,7 +46,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                     ("catch", [handler]) | ("then", [_, handler]) => handler,
                     _ => continue,
                 };
-                if explained(cx, handler.span()) || commented_above(cx, call.span) || is_cleanup(&callee.object) {
+                if explained(cx, handler.span())
+                    || commented_above(cx, call.span)
+                    || is_cleanup(&callee.object)
+                    || receiver_also_observed(cx, &callee.object, call.span)
+                {
                     continue;
                 }
                 (discarded(cx, node.id()) && is_empty_handler(handler))
@@ -58,6 +62,24 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.finding(&RULE, node.id(), message));
         }
     }
+}
+
+/// `p.catch(() => {}); return p;` attaches an empty handler solely to suppress premature Node
+/// unhandled-rejection warnings while the original promise `p` is still returned or passed to a caller.
+fn receiver_also_observed(cx: &Cx, receiver: &Expression, catch_span: oxc_span::Span) -> bool {
+    let Expression::Identifier(id) = receiver.get_inner_expression() else { return false };
+    let Some(sym) = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id()) else { return false };
+    let owner = cx.enclosing_function(cx.semantic.scoping().symbol_declaration(sym));
+    cx.semantic.scoping().get_resolved_references(sym).any(|r| {
+        let sp = cx.semantic.nodes().kind(r.node_id()).span();
+        if catch_span.contains_inclusive(sp) || cx.enclosing_function(r.node_id()) != owner {
+            return false;
+        }
+        matches!(
+            cx.parent(r.node_id()).1,
+            AstKind::ReturnStatement(_) | AstKind::ObjectProperty(_) | AstKind::AwaitExpression(_) | AstKind::CallExpression(_)
+        )
+    })
 }
 
 /// Words a comment needs to say why, beyond a bare `// ignore`.

@@ -29,13 +29,60 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let Some((expression, ty)) = cast(&node.kind()) else { continue };
         let is_const =
             matches!(ty, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "const"));
-        let widening_unknown = matches!(ty, TSType::TSUnknownKeyword(_));
+        let widening_unknown = is_unknown_widening(ty);
         let double = matches!(ty, TSType::TSAnyKeyword(_) | TSType::TSNeverKeyword(_))
             || inner_cast(expression).is_some_and(|t| matches!(t, TSType::TSUnknownKeyword(_) | TSType::TSAnyKeyword(_)));
-        if !is_const && !widening_unknown && !double && !guarded_unknown_record(cx, node.id(), expression, ty) {
+        if !is_const
+            && !widening_unknown
+            && !double
+            && !guarded_unknown_record(cx, node.id(), expression, ty)
+            && !guarded_array_cast(cx, node.id(), expression, ty)
+        {
             out.push(cx.finding(&RULE, node.id(), "this cast asserts a type the compiler cannot check".to_string()));
         }
     }
+}
+
+fn is_unknown_widening(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSUnknownKeyword(_) => true,
+        TSType::TSArrayType(a) => matches!(a.element_type, TSType::TSUnknownKeyword(_)),
+        TSType::TSTypeOperatorType(o) => {
+            matches!(o.type_annotation, TSType::TSArrayType(ref a) if matches!(a.element_type, TSType::TSUnknownKeyword(_)))
+        }
+        _ => false,
+    }
+}
+
+fn guarded_array_cast(cx: &Cx, node: oxc_semantic::NodeId, expr: &Expression, ty: &TSType) -> bool {
+    let is_array_ty = matches!(ty, TSType::TSArrayType(_))
+        || matches!(ty, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if matches!(n.name.as_str(), "Array" | "ReadonlyArray")));
+    if !is_array_ty {
+        return false;
+    }
+    let expr_text = expr.get_inner_expression().span().source_text(cx.text()).trim();
+    if expr_text.is_empty() {
+        return false;
+    }
+    let at = cx.semantic.nodes().kind(node).span().start;
+    let mentions_is_array = |test: &Expression| {
+        let s = test.span().source_text(cx.text());
+        s.contains("Array.isArray") && s.contains(expr_text)
+    };
+    cx.ancestors(node).any(|(_, kind)| match kind {
+        AstKind::IfStatement(i) => mentions_is_array(&i.test),
+        AstKind::ConditionalExpression(c) => mentions_is_array(&c.test),
+        AstKind::LogicalExpression(l) => mentions_is_array(&l.left),
+        AstKind::BlockStatement(b) => {
+            b.body.iter().take_while(|s| s.span().end <= at).any(|s| matches!(s, Statement::IfStatement(i) if mentions_is_array(&i.test)))
+        }
+        AstKind::FunctionBody(b) => b
+            .statements
+            .iter()
+            .take_while(|s| s.span().end <= at)
+            .any(|s| matches!(s, Statement::IfStatement(i) if mentions_is_array(&i.test))),
+        _ => false,
+    })
 }
 
 fn guarded_unknown_record(cx: &Cx, node: oxc_semantic::NodeId, expr: &Expression, ty: &TSType) -> bool {
