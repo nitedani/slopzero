@@ -82,7 +82,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 }
                 kind if kind.as_member_expression_kind().is_some() => runs_code |= reads_shared_data(cx, inner.id(), body),
                 AstKind::NewExpression(n) => runs_code |= reaches_code(cx, &n.callee, body),
-                AstKind::ImportExpression(_) | AstKind::TaggedTemplateExpression(_) => runs_code = true,
+                AstKind::ImportExpression(_) | AstKind::TaggedTemplateExpression(_) | AstKind::JSXElement(_) | AstKind::JSXFragment(_) => {
+                    runs_code = true
+                }
                 _ => {}
             }
         }

@@ -2,18 +2,23 @@
 //! - `html-nested-interactive-hydration` (P1)
 //! - `ssr-nondeterministic-render` (P2)
 
-use super::{Cx, callee_chain, callee_name, function_statements, is_function};
+use super::{Cx, LineIndex, callee_chain, callee_name, function_statements, is_function};
+use crate::config::{Filters, Policy};
 use crate::finding::Finding;
+use crate::front::FilePolicy;
 use crate::front::react::Hooks;
+use crate::model::{FileKind, JsxRuntime, Program};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
+use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Expression, IdentifierReference, ImportDeclarationSpecifier,
     ImportOrExportKind, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName, JSXOpeningElement,
     NewExpression, Statement, UnaryOperator,
 };
 use oxc_ast::{AstKind, AstType};
-use oxc_semantic::{NodeId, SymbolId};
-use oxc_span::{GetSpan, Span};
+use oxc_parser::Parser;
+use oxc_semantic::{NodeId, SemanticBuilder, SymbolId};
+use oxc_span::{GetSpan, SourceType, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub static HTML_NESTED_INTERACTIVE_HYDRATION: Rule = Rule {
@@ -42,7 +47,7 @@ pub static SSR_NONDETERMINISTIC_RENDER: Rule = Rule {
     shadows: &[],
     suppressible: true,
     max: None,
-    run: Run::Local(check_ssr_nondeterministic_render),
+    run: Run::Program(check_program_ssr_nondeterministic_render),
     rewitness: None,
 };
 
@@ -952,6 +957,77 @@ fn flows_to_jsx(
         }
     }
     false
+}
+
+const SSR_FRAMEWORK_DEPS: &[&str] = &[
+    "next",
+    "vike",
+    "vike-react",
+    "astro",
+    "gatsby",
+    "@remix-run/react",
+    "@remix-run/node",
+    "react-router",
+    "@tanstack/start",
+    "@tanstack/react-start",
+    "solid-start",
+    "nuxt",
+];
+
+fn program_uses_ssr(program: &Program) -> bool {
+    // Standalone test fixtures without a package manifest still exercise the rule.
+    if program.workspace.packages.is_empty() {
+        return true;
+    }
+    if program.workspace.packages.iter().any(|pkg| SSR_FRAMEWORK_DEPS.iter().any(|dep| pkg.dependency(dep).is_some())) {
+        return true;
+    }
+    program.files.iter().any(|f| {
+        f.kind == FileKind::Source
+            && program.snapshot.text(&f.path).is_some_and(|t| {
+                t.contains("react-dom/server")
+                    || t.contains("renderToString")
+                    || t.contains("renderToPipeableStream")
+                    || t.contains("renderToReadableStream")
+                    || t.contains("hydrateRoot")
+            })
+    })
+}
+
+fn check_program_ssr_nondeterministic_render(program: &Program, out: &mut Vec<Finding>) {
+    if !program_uses_ssr(program) {
+        return;
+    }
+    let Ok(default_policy) = Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }) else {
+        return;
+    };
+    for facts in &program.files {
+        if facts.kind != FileKind::Source || !facts.parsed {
+            continue;
+        }
+        let p = facts.path.as_str();
+        if !(p.ends_with(".tsx") || p.ends_with(".jsx")) {
+            continue;
+        }
+        let Some(text) = program.snapshot.text(&facts.path) else { continue };
+        if text.contains("@react-three/") || text.contains("from 'three'") || text.contains("from \"three\"") {
+            continue;
+        }
+        if !(text.contains("Math.random") || text.contains("randomUUID") || text.contains("Date.now") || text.contains("new Date")) {
+            continue;
+        }
+        let source_type = SourceType::from_path(p).unwrap_or_default();
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, text, source_type).parse();
+        if !parsed.diagnostics.is_empty() && parsed.program.body.is_empty() {
+            continue;
+        }
+        let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+        let lines = LineIndex::new(text);
+        let fp = FilePolicy { kind: facts.kind, jsx: JsxRuntime::Automatic, released: false, bin: false, policy: &default_policy };
+        let cx = Cx::new(&semantic, &facts.path, &lines, facts.kind, &fp);
+        check_ssr_nondeterministic_render(&cx, out);
+    }
 }
 
 fn check_ssr_nondeterministic_render(cx: &Cx, out: &mut Vec<Finding>) {

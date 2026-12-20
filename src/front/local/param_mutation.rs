@@ -93,7 +93,7 @@ const MUTATING_VERBS: &[&str] = &[
 const COPY_VERBS: &[&str] = &["clone", "copy", "to", "with"];
 
 /// Last words of a parameter that exists to be written: a hook's context, a visited set, an output.
-const WRITABLE_PARAMETERS: &[&str] = &["acc", "cache", "context", "ctx", "memo", "out", "seen", "target", "visited"];
+const WRITABLE_PARAMETERS: &[&str] = &["acc", "cache", "context", "ctx", "memo", "out", "seen", "target", "visited", "walked"];
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for (id, &(file, index)) in program.calls.functions.iter().enumerate() {
@@ -122,8 +122,11 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 continue;
             }
             let mutation = &fact.mutates;
-            // A React ref's `ref.current = …` is what a ref is for.
-            let Some(span) = mutation.span.filter(|_| mutation.kind != MutationKind::None && mutation.path != ["current"]) else {
+            // A React ref's `ref.current = …` and a RegExp's `re.lastIndex = 0` are standard idioms.
+            let Some(span) = mutation
+                .span
+                .filter(|_| mutation.kind != MutationKind::None && mutation.path != ["current"] && mutation.path != ["lastIndex"])
+            else {
                 continue;
             };
             let declared = function.params.get(i).and_then(|p| p.name.as_deref());

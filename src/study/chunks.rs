@@ -63,6 +63,7 @@ enum Fact<'p> {
     #[default]
     Unknown,
     Undefined,
+    Zero,
     Literal(&'p str),
     Flag(bool),
     Builtin(Api, &'p str),
@@ -203,6 +204,7 @@ impl<'p> Trace<'p> {
                 let value = |local: Local| locals[local as usize];
                 let next = match *op {
                     Op::Const { value: Const::Undefined, .. } => Fact::Undefined,
+                    Op::Const { value: Const::Number(0.0), .. } => Fact::Zero,
                     Op::Const { value: Const::String(key), .. } => Fact::Literal(&facts.atoms[key as usize]),
                     Op::Const { value: Const::Bool(flag), .. } => Fact::Flag(flag),
                     Op::Alloc { to, .. } => Fact::Object(owner, to),
@@ -358,7 +360,14 @@ impl<'p> Trace<'p> {
                 }
             }
             (Fact::Builtin(Api::Buffer, _), "alloc" | "allocUnsafe") => return Fact::Buffer,
-            (Fact::Bytes { .. }, "slice" | "subarray") => return receiver,
+            (Fact::Bytes { buffer, .. }, "slice" | "subarray") => {
+                // Stripping a non-zero binary protocol header (e.g. `frame.subarray(HEADER)`) from a
+                // synchronous `for..of` array element extracts a framed message, not a raw UTF-8 chunk split.
+                if !buffer && !args.is_empty() && first != Fact::Zero {
+                    return Fact::Unknown;
+                }
+                return receiver;
+            }
             (Fact::Builtin(Api::Json, _), "parse") => {
                 if let Fact::Text(index) = first {
                     self.observe(first);

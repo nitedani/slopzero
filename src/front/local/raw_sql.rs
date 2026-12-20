@@ -24,11 +24,30 @@ pub static RULE: Rule = Rule {
 };
 
 /// Calls that run or splice their string argument as SQL, unescaped, whatever it holds.
-const UNESCAPED: &[&str] = &["$queryRawUnsafe", "$executeRawUnsafe", "unsafe", "raw"];
+const UNESCAPED_METHODS: &[&str] = &["$queryRawUnsafe", "$executeRawUnsafe", "unsafe", "raw"];
 /// Calls that run their string argument as a query, when that string is SQL.
 const QUERIES: &[&str] = &["query", "execute", "exec"];
 /// The words a SQL statement starts with.
 const STATEMENTS: &[&str] = &["select", "insert", "update", "delete", "with", "create", "alter", "drop", "truncate", "merge"];
+
+fn is_sql_unescaped_call(callee: &Expression, name: &str, text: &str, sql: bool) -> bool {
+    if !UNESCAPED_METHODS.contains(&name) {
+        return false;
+    }
+    if matches!(name, "$queryRawUnsafe" | "$executeRawUnsafe") {
+        return true;
+    }
+    // `raw(\`<html...>\`)` (e.g. `hono/html`) and `String.raw(...)` are not SQL execution.
+    if text.trim_start().starts_with('<') {
+        return false;
+    }
+    match callee.get_inner_expression() {
+        Expression::StaticMemberExpression(m) => {
+            !m.object.is_specific_id("String") && !m.object.is_specific_id("html") && !m.object.is_specific_id("css")
+        }
+        _ => sql,
+    }
+}
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
@@ -44,7 +63,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let Some(name) = callee_name(&call.callee) else { continue };
         let Some(text) = call.arguments.first().and_then(Argument::as_expression).and_then(spliced) else { continue };
         let sql = text.split_whitespace().next().is_some_and(|w| STATEMENTS.contains(&w.to_ascii_lowercase().as_str()));
-        if !UNESCAPED.contains(&name) && !(QUERIES.contains(&name) && sql) {
+        if !is_sql_unescaped_call(&call.callee, name, &text, sql) && !(QUERIES.contains(&name) && sql) {
             continue;
         }
         // Placeholders bound to the values that follow: what is spliced in is the query's shape, not its values.

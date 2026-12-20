@@ -648,6 +648,9 @@ fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> b
             if is_const && local_initializer(cx, sym).is_some_and(|init| is_const_literal_or_regex_binding(cx, init, depth + 1)) {
                 return true;
             }
+            if has_safe_literal_union_type(cx, decl, 0) {
+                return true;
+            }
             // `for (const field of ['description', 'keywords'])` iterates over fixed literal constants.
             if let AstKind::ForOfStatement(for_of) = cx.semantic.nodes().parent_kind(parent_id)
                 && let Expression::ArrayExpression(arr) = for_of.right.get_inner_expression()
@@ -667,6 +670,53 @@ fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> b
         }
         _ => false,
     }
+}
+
+fn is_safe_literal_ts_type(cx: &Cx, ty: &oxc_ast::ast::TSType, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match ty {
+        oxc_ast::ast::TSType::TSLiteralType(lit) => match &lit.literal {
+            oxc_ast::ast::TSLiteral::StringLiteral(s) => {
+                s.value.as_str().is_some_and(|v| !v.bytes().any(|b| b".*+?^${}()|[]\\".contains(&b)))
+            }
+            oxc_ast::ast::TSLiteral::NumericLiteral(_) | oxc_ast::ast::TSLiteral::BooleanLiteral(_) => true,
+            _ => false,
+        },
+        oxc_ast::ast::TSType::TSUnionType(u) => {
+            !u.types.is_empty() && u.types.iter().all(|member| is_safe_literal_ts_type(cx, member, depth + 1))
+        }
+        oxc_ast::ast::TSType::TSParenthesizedType(p) => is_safe_literal_ts_type(cx, &p.type_annotation, depth + 1),
+        oxc_ast::ast::TSType::TSTypeReference(r) => {
+            let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
+            cx.semantic.nodes().program().body.iter().any(|stmt| {
+                let decl = match stmt {
+                    Statement::TSTypeAliasDeclaration(a) => Some(a.as_ref()),
+                    Statement::ExportDeclaration(e) => match &e.declaration {
+                        oxc_ast::ast::Declaration::TSTypeAliasDeclaration(a) => Some(a.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                decl.is_some_and(|a| a.id.name == id.name && is_safe_literal_ts_type(cx, &a.type_annotation, depth + 1))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn has_safe_literal_union_type(cx: &Cx, decl: NodeId, depth: usize) -> bool {
+    let ann = match cx.semantic.nodes().kind(decl) {
+        AstKind::FormalParameter(p) => p.type_annotation.as_deref(),
+        AstKind::VariableDeclarator(d) => d.type_annotation.as_deref(),
+        _ => match cx.parent(decl).1 {
+            AstKind::FormalParameter(p) => p.type_annotation.as_deref(),
+            AstKind::VariableDeclarator(d) => d.type_annotation.as_deref(),
+            _ => None,
+        },
+    };
+    ann.is_some_and(|a| is_safe_literal_ts_type(cx, &a.type_annotation, depth))
 }
 
 fn is_regex_fragment_name(name: &str) -> bool {
@@ -964,7 +1014,7 @@ fn is_shared_root_expr(cx: &Cx, expr: &Expression, fn_node: NodeId, allow_param:
             }
             let Some(sym) = symbol_of(cx, expr) else { return true };
             if allow_param && super::is_parameter(cx, sym) {
-                return !matches!(id.name.as_str(), "ctx" | "context" | "req" | "res" | "request" | "response");
+                return !matches!(id.name.as_str(), "c" | "ctx" | "context" | "req" | "res" | "request" | "response");
             }
             let decl = cx.semantic.scoping().symbol_declaration(sym);
             cx.enclosing_function(decl) != Some(fn_node)
@@ -1193,6 +1243,14 @@ fn check_stmt_writes(
                 let val_span = v_arg.span();
                 let val_text = val_span.source_text(text);
                 let val_has_await = span_has_own_await(cx, val_span, fn_node);
+                let in_ttl_refresh = cx.ancestors(inner.id()).any(|(_, k)| {
+                    let AstKind::IfStatement(i) = k else { return false };
+                    let cond = compact_text(i.test.span().source_text(text));
+                    (cond.contains("now()-") || cond.contains("Date.now()-")) && (cond.contains(">=") || cond.contains('>'))
+                });
+                if in_ttl_refresh {
+                    continue;
+                }
                 for snap in snapshots.iter_mut() {
                     if snap.invalidated || (!snap.seen_await && !val_has_await) {
                         continue;

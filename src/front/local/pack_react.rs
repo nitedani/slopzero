@@ -372,12 +372,16 @@ fn finally_value(cx: &Cx, call: &CallExpression, out: &mut Vec<Finding>) {
 
 // `accidental-thenable-property`.
 
-/// A `then` that takes no callback, or never reads the one it takes, is no promise's `then`: `await`
-/// calls it and then waits forever.
+/// A `then` that takes no callback, or never reads either `onFulfilled` or `onRejected`, is no
+/// promise's `then`: `await` calls it and then waits forever.
 fn accidental_then(cx: &Cx, params: &FormalParameters) -> bool {
-    let Some(first) = params.items.first() else { return true };
-    let BindingPattern::BindingIdentifier(id) = &first.pattern else { return false };
-    id.symbol_id.get().is_some_and(|s| cx.semantic.scoping().get_resolved_references(s).next().is_none())
+    if params.items.is_empty() {
+        return true;
+    }
+    params.items.iter().take(2).all(|param| {
+        let BindingPattern::BindingIdentifier(id) = &param.pattern else { return false };
+        id.symbol_id.get().is_some_and(|s| cx.semantic.scoping().get_resolved_references(s).next().is_none())
+    })
 }
 
 const THENABLE: &str = "`await` and `resolve` call a `then` method: this one takes no callback, so awaiting the object never finishes";
@@ -973,6 +977,22 @@ const FIXED_VALUE_TYPES: &[&str] = &["button", "checkbox", "image", "hidden", "r
 
 fn controlled(cx: &Cx, tag: &str, opening: &JSXOpeningElement, out: &mut Vec<Finding>) {
     if !matches!(tag, "input" | "textarea" | "select") || spreads(opening) {
+        return;
+    }
+    // Only React keeps `<input value="…" />` read-only without `onChange`; server/HTML JSX runtimes
+    // such as `hono/jsx`, Solid, and Vue render ordinary HTML attributes.
+    let non_react_jsx = cx.text().contains("@jsxImportSource hono")
+        || cx.text().contains("@jsxImportSource solid")
+        || cx.semantic.nodes().program().body.iter().any(|stmt| {
+            matches!(
+                stmt,
+                oxc_ast::ast::Statement::ImportDeclaration(d)
+                    if d.source.value.as_str().is_some_and(|s| {
+                        s.starts_with("hono/jsx") || s.starts_with("solid-js") || s == "vue"
+                    })
+            )
+        });
+    if non_react_jsx {
         return;
     }
     let names: Vec<&str> = attributes(opening).map(|(n, _)| n).collect();

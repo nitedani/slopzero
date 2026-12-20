@@ -616,6 +616,7 @@ fn extract_program(p: &Program) -> Vec<DrainLoopIr> {
                             && c.name == "write"
                             && !c.args.is_empty()
                             && c.target.is_none()
+                            && !is_per_iteration_sink(&t, sink)
                             && stream(&t, sink))
                         .then_some((i, sink))
                     })
@@ -631,6 +632,21 @@ fn extract_program(p: &Program) -> Vec<DrainLoopIr> {
         lp.loop_index = idx;
     }
     loops
+}
+
+/// A sink derived from the loop element (`for (const viewer of viewers) viewer.res.write(...)`)
+/// writes once to each distinct stream in the collection rather than pushing multiple chunks into
+/// one stream without awaiting drain.
+fn is_per_iteration_sink(t: &Trace, mut sink: Value) -> bool {
+    for _ in 0..8 {
+        sink = t.resolve(sink);
+        match t.values[sink] {
+            Kind::Element(_) => return true,
+            Kind::Field(base, _) => sink = base,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn stream(t: &Trace, sink: Value) -> bool {

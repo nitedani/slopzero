@@ -218,14 +218,18 @@ fn comparator(tr: &Trace, guard: Origin, left: Value, right: Value, end: u32) ->
             continue;
         }
         if tr.collection(base) == left {
-            lefts.push(v)
+            lefts.push((v, index))
         }
         if tr.collection(base) == right {
             rights.push((v, base, index))
         }
     }
-    for a in lefts {
+    for (a, a_index) in lefts {
         for &(b, base, index) in &rights {
+            // Lockstep pairwise comparison (`av[i]` vs `bv[i]`) compares each index once, never reusing entries.
+            if a_index.is_some() && a_index == index {
+                continue;
+            }
             let part = |entry, k| (1..tr.values.len()).find(|&v| component(tr, v, entry, k));
             let (kind, matched) = if let (Some(ka), Some(kb)) = (part(a, 0.), part(b, 0.)) {
                 let Some(key) = comparison(tr, ka, kb) else { continue };

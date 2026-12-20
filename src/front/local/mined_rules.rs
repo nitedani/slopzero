@@ -681,6 +681,31 @@ fn is_snapshot_local_name(name: &str) -> bool {
         || lower.starts_with("was")
 }
 
+fn is_readonly_query_callee(callee: &Expression) -> bool {
+    let Some(name) = super::callee_name(callee) else { return false };
+    const READONLY_PREFIXES: &[&str] = &[
+        "get",
+        "read",
+        "load",
+        "fetch",
+        "render",
+        "format",
+        "serialize",
+        "encode",
+        "parse",
+        "compute",
+        "check",
+        "is",
+        "has",
+        "find",
+        "list",
+        "count",
+        "build",
+        "to",
+    ];
+    READONLY_PREFIXES.iter().any(|p| name.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase())))
+}
+
 fn stmt_awaits_call_with_root(cx: &Cx, stmt_span: oxc_span::Span, root: &str) -> bool {
     for node in cx.in_span(stmt_span) {
         let AstKind::AwaitExpression(aw) = node.kind() else { continue };
@@ -689,7 +714,8 @@ fn stmt_awaits_call_with_root(cx: &Cx, stmt_span: oxc_span::Span, root: &str) ->
             Expression::StaticMemberExpression(m) => root_identifier(&m.object) == Some(root),
             _ => false,
         };
-        let arg_matches = call.arguments.iter().any(|a| a.as_expression().and_then(root_identifier) == Some(root));
+        let arg_matches = !is_readonly_query_callee(&call.callee)
+            && call.arguments.iter().any(|a| a.as_expression().and_then(root_identifier) == Some(root));
         if receiver_matches || arg_matches {
             return true;
         }

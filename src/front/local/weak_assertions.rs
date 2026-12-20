@@ -42,6 +42,15 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let mut tests: BTreeMap<usize, (oxc_semantic::NodeId, usize, usize)> = BTreeMap::new();
     for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
+        let is_type_assert = matches!(super::callee_name(&call.callee), Some("expectTypeOf" | "assertType"))
+            || super::callee_chain(&call.callee).first().is_some_and(|first| matches!(*first, "expectTypeOf" | "assertType"));
+        if is_type_assert {
+            if let Some((test, _)) = cx.ancestors(node.id()).find(|(_, k)| matches!(k, AstKind::CallExpression(c) if is_test_call(c))) {
+                let entry = tests.entry(test.index()).or_insert((test, 0, 0));
+                entry.1 += 1;
+            }
+            continue;
+        }
         let Some(a) = assertion(call) else { continue };
         let test = cx.ancestors(node.id()).find(|(_, k)| matches!(k, AstKind::CallExpression(c) if is_test_call(c)));
         let Some((test, _)) = test else { continue };

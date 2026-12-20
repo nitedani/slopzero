@@ -141,16 +141,24 @@ struct Access {
 
 fn extract_program(p: &Program) -> Vec<MemoSiteIr> {
     let mut invalidated = BTreeSet::new();
+    let mut invalidated_fields = BTreeSet::new();
     let mut candidates = vec![];
     for (id, body) in heap_flow::functions(p) {
         let f = p.function(id);
+        let file = p.calls.functions[id].0;
         if f.calls.iter().any(|c| matches!(c.name.as_str(), "delete" | "clear")) {
             let tr = Trace::new(p, id);
             for c in &tr.calls {
-                if matches!(c.name, "delete" | "clear")
-                    && let Kind::Outer(place) = &tr.values[c.receiver]
-                {
-                    invalidated.insert(place.clone());
+                if matches!(c.name, "delete" | "clear") {
+                    match &tr.values[c.receiver] {
+                        Kind::Outer(place) => {
+                            invalidated.insert(place.clone());
+                        }
+                        Kind::Field(_, field) => {
+                            invalidated_fields.insert((file, (*field).to_owned()));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -171,7 +179,7 @@ fn extract_program(p: &Program) -> Vec<MemoSiteIr> {
             let lookup = Access { cache: c.receiver, key: c.args[0], hit: c.result, guard: c.guard, at: c.at, kind: CacheKind::Map };
             if let Some(store) = tr.calls.iter().find(|s| {
                 s.receiver == c.receiver && s.name == "set" && s.args.len() == 2 && s.args[0] == lookup.key && s.result > c.result
-            }) && let Some(site) = memo_site(&tr, lookup, store.args[1], store.at, &invalidated)
+            }) && let Some(site) = memo_site(&tr, lookup, store.args[1], store.at, &invalidated, &invalidated_fields)
             {
                 sites.push(site);
             }
@@ -180,7 +188,7 @@ fn extract_program(p: &Program) -> Vec<MemoSiteIr> {
             let Kind::Index(cache, key) = tr.values[w.cell] else { continue };
             let Some(hit) = (0..w.cell).find(|&v| tr.same_slot(v, w.cell)) else { continue };
             let lookup = Access { cache, key, hit, guard: UNKNOWN, at: tr.origins[hit], kind: CacheKind::Object };
-            if let Some(site) = memo_site(&tr, lookup, w.value, w.at, &invalidated) {
+            if let Some(site) = memo_site(&tr, lookup, w.value, w.at, &invalidated, &invalidated_fields) {
                 sites.push(site);
             }
         }
@@ -188,7 +196,20 @@ fn extract_program(p: &Program) -> Vec<MemoSiteIr> {
     sites
 }
 
-fn cache_declaration(tr: &Trace, cache: Value, kind: CacheKind, invalidated: &BTreeSet<Place>) -> (CacheKind, Option<String>) {
+fn cache_declaration(
+    tr: &Trace,
+    cache: Value,
+    kind: CacheKind,
+    invalidated: &BTreeSet<Place>,
+    invalidated_fields: &BTreeSet<(usize, String)>,
+) -> (CacheKind, Option<String>) {
+    if let Kind::Field(_, field) = &tr.values[cache] {
+        let file = tr.p.calls.functions[tr.root].0;
+        if invalidated_fields.contains(&(file, (*field).to_owned())) {
+            return (kind, Some("shared cache may be cleared or invalidated between calls".into()));
+        }
+        return (kind, None);
+    }
     let Kind::Outer(place) = &tr.values[cache] else { return (kind, None) };
     if invalidated.contains(place) {
         return (kind, Some("shared cache may be cleared or invalidated between calls".into()));
@@ -296,8 +317,21 @@ fn coercion(tr: &Trace, v: Value) -> Option<(LossyCoercionKind, Value)> {
     }
 }
 
-fn memo_site(tr: &Trace, lookup: Access, cold: Value, store: Origin, invalidated: &BTreeSet<Place>) -> Option<MemoSiteIr> {
+fn memo_site(
+    tr: &Trace,
+    lookup: Access,
+    cold: Value,
+    store: Origin,
+    invalidated: &BTreeSet<Place>,
+    invalidated_fields: &BTreeSet<(usize, String)>,
+) -> Option<MemoSiteIr> {
     let p = tr.p;
+    let fn_name = heap_flow::name(p, tr.root);
+    // `getOrInit*`, `getOrCreate*`, and `ensure*` intentionally persist an initial fallback value
+    // under the primary key rather than memoizing a pure function of all parameters.
+    if fn_name.starts_with("getOrInit") || fn_name.starts_with("getOrCreate") || fn_name.starts_with("ensure") {
+        return None;
+    }
     let cache_name = tr.path(lookup.cache)?.join(".");
     if !matches!(tr.values[lookup.cache], Kind::Outer(_) | Kind::Field(..))
         || !tr.returns.iter().any(|&(v, g)| g != UNKNOWN && v == lookup.hit)
@@ -305,7 +339,7 @@ fn memo_site(tr: &Trace, lookup: Access, cold: Value, store: Origin, invalidated
     {
         return None;
     }
-    let (cache_kind, mut unknown_reason) = cache_declaration(tr, lookup.cache, lookup.kind, invalidated);
+    let (cache_kind, mut unknown_reason) = cache_declaration(tr, lookup.cache, lookup.kind, invalidated, invalidated_fields);
     let key = lookup.key;
     let key_deps = tr.dependencies(key);
     // A hit controls whether we compute the value, but contributes nothing to the cold result.

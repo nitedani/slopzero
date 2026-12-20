@@ -8,7 +8,7 @@ use crate::flow::{
     observation,
     platform::{Of, Returns},
 };
-use crate::model::{Const, FileFacts, FunctionId, Op, Program, PromiseFact, Term, Test, Trust, TyTag};
+use crate::model::{Const, FileFacts, FileKind, FunctionId, Op, Program, PromiseFact, Term, Test, Trust, TyTag};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -29,6 +29,9 @@ pub static RULE: Rule = Rule {
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for id in 0..program.calls.functions.len() {
         let Some(cx) = interp::Cx::new(program, &program.summaries, id) else { continue };
+        if cx.facts.kind != FileKind::Source {
+            continue;
+        }
         let path = program.function_path(id);
         let text = program.snapshot.text(path).map_or("", |t| &t[..]);
         // A call a branch tests (`if (!isValid(x))`) is read by the branch, not by an op.
@@ -52,7 +55,10 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             seen.push(span);
             let message = match interp::resolve(&cx, at as u32) {
                 Target::Function { id: target, summary } => {
-                    let changes = summary.trust != Trust::Exact || !summary.effects.is_pure() || summary.throws.may();
+                    let changes = summary.trust != Trust::Exact
+                        || !summary.effects.is_pure()
+                        || summary.throws.may()
+                        || summary.ret.tag == TyTag::Function;
                     // A dropped promise is `floating-promise`'s, whether or not the function is `async`.
                     let promise = summary.ret.promise != PromiseFact::NotAPromise
                         || summary.ret.tag == TyTag::Promise

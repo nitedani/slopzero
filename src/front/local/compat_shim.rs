@@ -49,9 +49,13 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
     }
     for (comment, body) in cx.prose() {
+        if super::has_url(body) {
+            continue;
+        }
         let lower: Vec<String> = body.split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_lowercase).collect();
         let message = if !negated_or_past_compat(&lower)
             && let Some(word) = compat_word(&lower)
+            && !(matches!(word.as_str(), "shim" | "shims") && is_runtime_polyfill_comment(&lower))
         {
             format!("this comment keeps code for compatibility (`{word}`)")
         } else if comment.is_jsdoc() && body.contains("@deprecated") && !cx.released() {
@@ -62,6 +66,12 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         out.push(cx.comment_finding(&RULE, comment, message));
     }
     aliases(cx, out);
+}
+
+fn is_runtime_polyfill_comment(words: &[String]) -> bool {
+    words
+        .iter()
+        .any(|w| matches!(w.as_str(), "node" | "path" | "polyfill" | "browser" | "runtime" | "server" | "client" | "web" | "esm" | "cjs"))
 }
 
 fn negated_or_past_compat(words: &[String]) -> bool {

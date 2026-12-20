@@ -13,8 +13,8 @@ const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mj
 const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 const TEST_PREFIXES: &[&str] = &["test-", "testing.", "fixtures.", "fake.", "vitest.setup.", "jest.setup.", "setupTests."];
 const TEST_INFIXES: &[&str] = &[".test.", ".spec.", ".bench.", ".testRun."];
-/// Directories of test code; any directory whose name starts with `e2e` too.
-const TEST_DIRS: &[&str] = &["__tests__", "__mocks__", "test", "tests"];
+/// Directories of test or benchmark code; any directory whose name starts with `e2e` too.
+const TEST_DIRS: &[&str] = &["__tests__", "__mocks__", "test", "tests", "bench", "benchmarks", "perf-measures"];
 const STORY_INFIXES: &[&str] = &[".stories.", ".story."];
 const GENERATED_SUFFIXES: &[&str] = &[".gen.ts", ".generated.ts", ".generated.tsx"];
 const GENERATED_MARKERS: &[&str] =

@@ -33,6 +33,16 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if called.into_iter().any(|t| program.summaries[*t].trust != Trust::Exact) {
             continue;
         }
+        let path = program.function_path(id);
+        if let Some(body_text) = program.snapshot.text(path).and_then(|t| t.get(function.span.start as usize..function.span.end as usize))
+            && (body_text.contains("@ts-expect-error")
+                || body_text.contains("expectTypeOf")
+                || body_text.contains("assertType")
+                || body_text.contains("Expect<")
+                || body_text.contains("assertEqual"))
+        {
+            continue;
+        }
         let message = format!("the test {title} runs {} statements and asserts nothing", function.statements);
         out.push(at_function(&RULE, program, id, message));
     }

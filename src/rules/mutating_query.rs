@@ -47,14 +47,14 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     }
 }
 
-/// Local cache / memoization containers and DFS recursion guards (`visited`, `seen`, `stack`)
+/// Local cache / memoization containers and DFS recursion guards (`visited`, `seen`, `walked`, `stack`)
 /// are intentional implementation mechanisms inside read-only queries, not state-mutating bugs.
 fn is_benign_query_write_target(text: &str) -> bool {
     let base = text.split(['.', '[']).next().unwrap_or(text).trim();
     let lower = base.to_ascii_lowercase();
     lower.ends_with("cache")
         || lower.ends_with("memo")
-        || matches!(lower.as_str(), "cache" | "memo" | "visited" | "seen" | "visiting" | "stack")
+        || matches!(lower.as_str(), "cache" | "memo" | "visited" | "seen" | "visiting" | "walked" | "stack")
 }
 
 /// The first change the function makes to state it does not own, outside a lazy cache filling

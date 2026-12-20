@@ -2017,6 +2017,7 @@ struct Walk {
     symbols: Option<Site>,
     copy: Option<(Site, &'static str)>,
     fresh: bool,
+    in_place: bool,
     descriptors: bool,
     recursive: bool,
     policy: bool,
@@ -2036,6 +2037,7 @@ impl Walk {
         self.symbols = self.symbols.or(other.symbols);
         self.copy = self.copy.or(other.copy);
         self.fresh |= other.fresh;
+        self.in_place |= other.in_place;
         self.descriptors |= other.descriptors;
         self.recursive |= other.recursive;
         self.policy |= other.policy;
@@ -2132,12 +2134,22 @@ impl Logs {
             }
             Op::Spread { shallow: true, .. } => w.copy = Some((site, "{ ...obj }")),
             Op::Delete { key: Key::Dynamic(k), .. } => match locals[k as usize] {
-                Value::Key(_, true) => w.strip = true,
-                Value::Key(_, false) => w.omit = true,
+                Value::Key(_, true) => {
+                    w.strip = true;
+                    w.in_place = true;
+                }
+                Value::Key(_, false) => {
+                    w.omit = true;
+                    w.in_place = true;
+                }
                 _ => {}
             },
             Op::Store { base, key: Key::Dynamic(k), from } if matches!(locals[k as usize], Value::Key(..)) => {
-                w.fresh |= matches!(locals[base as usize], Value::Object(_));
+                if matches!(locals[base as usize], Value::Object(_)) {
+                    w.fresh = true;
+                } else {
+                    w.in_place = true;
+                }
                 w.masked |= matches!(locals[from as usize], Value::Literal(_) | Value::Input(..) | Value::Null);
             }
             Op::Copy { from, .. } if matches!(locals[from as usize], Value::Literal(_) | Value::Null) && w.policy => w.masked = true,
@@ -2194,6 +2206,7 @@ impl Logs {
             && walk.policy
             && (walk.masked || walk.omit)
             && walk.recursive
+            && (walk.copy.is_some() || walk.fresh || walk.in_place)
         {
             let mut model = walk;
             for ancestor in self.walks.iter().rev() {

@@ -606,7 +606,15 @@ impl<'p> BodyInfo<'p> {
     }
 
     fn queue_id(&self, local: Local) -> Option<QueueId> {
+        let mut seen = BTreeSet::new();
+        self.queue_id_inner(local, &mut seen)
+    }
+
+    fn queue_id_inner(&self, local: Local, seen: &mut BTreeSet<Local>) -> Option<QueueId> {
         let a = self.alias(local);
+        if !seen.insert(a) {
+            return None;
+        }
         if let Some(slot) = self.outer_slot.get(&a)
             && let Some(place) = Place::binding(self.program, self.file, slot, None)
         {
@@ -650,16 +658,16 @@ impl<'p> BodyInfo<'p> {
                         _ => None,
                     };
                     if matches!(m, Some("values" | "slice" | "concat")) {
-                        return self.queue_id(*recv);
+                        return self.queue_id_inner(*recv, seen);
                     }
                 }
                 Op::Call { args, .. } if matches!(self.resolve_callee(def), CalleeTarget::Builtin(BuiltinCall::ArrayFrom)) => {
                     if let Some(arg0) = args.first() {
-                        return self.queue_id(arg0.value);
+                        return self.queue_id_inner(arg0.value, seen);
                     }
                 }
                 Op::Spread { from, shallow: false, .. } => {
-                    return self.queue_id(*from);
+                    return self.queue_id_inner(*from, seen);
                 }
                 _ => {}
             }
