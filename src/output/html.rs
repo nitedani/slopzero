@@ -208,11 +208,10 @@ pub(super) fn render(report: &Report) -> String {
     }
     out.push_str(r#"</noscript></section><section id="diffs"></section><section id="targets"><noscript>"#);
     if let Some(t) = report.targets.list.first() {
-        let p = t.priority.as_str();
+        let p = t.priority.as_str().to_ascii_lowercase();
         let _ = write!(
             out,
-            r#"<details class="target"><summary><span class="badge {}">{p}</span> <code>{}</code> {}</summary>"#,
-            p.to_ascii_lowercase(),
+            r#"<details class="target"><summary><span class="badge lens-shape sev-{p}">Shape</span> <code>{}</code> {}</summary>"#,
             esc(t.path.as_str()),
             esc(&t.subject)
         );

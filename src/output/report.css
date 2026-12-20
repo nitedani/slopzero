@@ -2,7 +2,7 @@
   color-scheme:light dark;
   --bg:light-dark(#fff,#141516);
   --ink:light-dark(#1d1e20,#f2f2f3);
-  --muted:light-dark(#62666c,#a4a8ae);
+  --muted:light-dark(#575b61,#a4a8ae);
   --line:light-dark(#dedfe2,#343639);
   --paper:light-dark(#f7f8f9,#1d1f21);
   --hover:light-dark(#edeff1,#292c2f);
@@ -91,11 +91,6 @@ header { padding:10px 0; gap:12px; border-bottom:1px solid var(--line) }
 header bdi { color:var(--muted); font-size:14px; flex:1; min-width:0; display:flex; align-items:center; gap:12px; line-height:20px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 header bdi::before { content:""; height:16px; width:1px; flex:none; background:var(--line); transform:rotate(18deg) }
 #utilities { flex:none; margin-right:-12px; gap:6px }
-.checked-status {
-  display:inline-flex; align-items:center; padding:3px 9px; border-radius:999px;
-  border:1px solid var(--line); background:var(--paper); color:var(--muted);
-  font:500 12px/18px var(--mono); white-space:nowrap; font-variant-numeric:tabular-nums;
-}
 .summary-actions { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); display:grid; gap:8px }
 .summary-theme { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:2px 4px }
 .summary-label { font:500 13px/18px var(--sans); color:var(--muted) }
@@ -169,10 +164,15 @@ body:not(.focused) .finding:first-child:has(+ .finding) > h2 { font-size:18px; l
 .finding > .meta .finding-loc .path button { min-height:28px }
 .finding > .meta .rule-id { flex:1 1 auto; color:var(--muted) }
 .meta code,.function { font-size:12px; font-weight:450; letter-spacing:0 }
-.badge { display:inline-block; font:600 12px/20px var(--sans); color:var(--muted); background:var(--hover); padding:0 6px; border-radius:4px }
-.P1 { color:var(--p1); background:var(--minus) }
-.P2 { color:var(--p2); background:var(--soft) }
-.P3 { color:var(--p3) }
+.badge {
+  display:inline-flex; align-items:center; font:550 11px/18px var(--sans); letter-spacing:.01em;
+  color:var(--muted); background:var(--paper); border:1px solid var(--line);
+  padding:1px 8px; border-radius:999px; white-space:nowrap;
+}
+.badge.sev-p1 { color:var(--p1); background:var(--minus); border-color:color-mix(in srgb,var(--p1) 24%,transparent) }
+.badge.sev-p2 { color:var(--p2); background:var(--soft); border-color:color-mix(in srgb,var(--p2) 24%,transparent) }
+.badge.sev-p3 { color:var(--p3); background:color-mix(in srgb,var(--p3) 10%,transparent); border-color:color-mix(in srgb,var(--p3) 22%,transparent) }
+.badge.sev-p4 { color:var(--muted); background:var(--paper); border-color:var(--line) }
 .path { color:var(--ink); direction:ltr; unicode-bidi:isolate }
 .path button { min-width:0; vertical-align:baseline; color:inherit; font:inherit; padding:0; background:none!important; border:none; user-select:text; text-align:left }
 .path button:hover { text-decoration:underline; text-underline-offset:3px }
@@ -298,7 +298,6 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 @media (max-width:740px) {
   header { gap:8px; padding:6px 0 }
   header bdi { gap:8px; font-size:12px }
-  header:has(.checked-status) { flex-wrap:wrap; row-gap:4px }
   #utilities { margin-left:auto }
   aside { padding:4px 0 6px; gap:4px }
   nav { flex-basis:100%; position:relative; gap:16px; row-gap:0 }
@@ -415,14 +414,14 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 .embedded .finding h2,.embedded .focused .finding h2 { font:560 18px/25px var(--sans); letter-spacing:-.025em; margin:6px 0 16px }
 .embedded .help { padding-top:12px; font-size:14px; line-height:21px }
 .embedded .source,.embedded figure { border:none }
-.embedded .badge { background:none; padding:0; font:550 12px/20px var(--sans); font-variant-numeric:tabular-nums }
+.embedded .badge { background:none; border-color:transparent; padding:0; font:550 12px/20px var(--sans); font-variant-numeric:tabular-nums }
 .overview { display:grid; gap:14px }
 .issue-heading,.issue,.reader-bar,.browse,.pager,.issue-location { display:flex; align-items:center }
-.issue-heading { gap:12px; min-height:22px; padding:0 6px; font:560 14px/20px var(--sans); letter-spacing:-.016em }
-.issue-heading .badge { flex:none; width:20px }
+.issue-heading { gap:10px; min-height:22px; padding:0 6px; font:560 14px/20px var(--sans); letter-spacing:-.016em }
+.issue-heading .badge { flex:none }
 .issue-heading .issue-path { margin-left:auto; font:420 12px/18px var(--mono); color:var(--muted) }
 .issue-title code { font-size:13px }
-.issue { justify-content:flex-start; border-radius:8px; padding:4px 6px 4px 38px; gap:14px; color:var(--muted) }
+.issue { justify-content:flex-start; border-radius:8px; padding:4px 6px 4px 16px; gap:14px; color:var(--muted) }
 .issue .sample { color:var(--ink); font:430 13px/20px var(--mono); letter-spacing:-.02em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 }
 .issue-location { font:410 12px/18px var(--mono); white-space:nowrap; font-variant-numeric:tabular-nums }
 .issue-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
@@ -451,7 +450,7 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 @media (max-width:520px) {
   .issue:not(.numbered) { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:1px 6px; padding-block:8px }
   .issue .icon { grid-column:2; grid-row:1/3 }
-  .issue.direct .issue-location { padding-left:38px }
+  .issue.direct .issue-location { padding-left:12px }
   .issue .sample { font-size:12px }
   .issue-location { font-size:11px }
   .issue-heading { padding-inline:0; gap:8px }
@@ -468,7 +467,7 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 .embedded main > section>article:not(.finding) { padding-block:6px; border-bottom:0 }
 .embedded .issue:focus-visible { outline-offset:0 }
 .embedded .reader-bar .back { gap:6px; white-space:nowrap }
-.file-index { display:grid; gap:2px; padding:8px; margin-bottom:16px; border:1px solid var(--line); border-radius:10px; background:var(--paper); max-height:240px; overflow:auto }
+.file-index { display:grid; gap:2px; padding:8px; margin-bottom:16px; border:1px solid var(--line); border-radius:10px; background:var(--paper); max-height:304px; overflow:auto; scrollbar-width:thin }
 .file-index-item { width:100%; min-height:32px; padding:4px 8px; justify-content:flex-start; gap:8px; border-radius:6px; font-size:13px; text-align:left }
 .file-index-path { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 13px/18px var(--mono); color:var(--ink) }
 .file-status { flex:none; width:18px; height:18px; display:inline-flex; align-items:center; justify-content:center; border-radius:4px; font:600 11px/1 var(--mono) }
@@ -485,11 +484,13 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 }
 .embedded .filter-strip .pill { min-height:28px; padding:3px 9px }
 .filter-strip .pill[aria-pressed=true] { background:var(--soft); border-color:var(--accent); color:var(--accent) }
-.filter-strip .pill.P1[aria-pressed=true] { background:var(--minus); border-color:var(--p1); color:var(--p1) }
-.filter-strip .pill.P2[aria-pressed=true] { background:var(--soft); border-color:var(--p2); color:var(--p2) }
-.filter-strip .pill.P3[aria-pressed=true] { background:var(--paper); border-color:var(--p3); color:var(--p3) }
+.filter-strip .pill.lens-correctness[aria-pressed=true] { background:var(--minus); border-color:var(--p1); color:var(--p1) }
+.filter-strip .pill.lens-shape[aria-pressed=true] { background:var(--soft); border-color:var(--p2); color:var(--p2) }
+.filter-strip .pill.lens-types[aria-pressed=true] { background:color-mix(in srgb,var(--p3) 10%,transparent); border-color:var(--p3); color:var(--p3) }
+.filter-strip .pill.lens-tests[aria-pressed=true] { background:var(--plus); border-color:var(--success); color:var(--success) }
+.filter-strip .pill.lens-docs[aria-pressed=true] { background:var(--paper); border-color:var(--ink); color:var(--ink) }
 .filter-strip .pill.pill-empty { opacity:.55 }
-.pill-count { font:500 11px/16px var(--mono); font-variant-numeric:tabular-nums; opacity:.85 }
+.pill-count { font:500 11px/16px var(--mono); font-variant-numeric:tabular-nums }
 
 /* Unified Patch view header, collapsible Edit selection, and Alternatives. */
 .patch-bar {
@@ -512,10 +513,10 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 }
 .patch-bar-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-left:auto }
 .patch-primary {
-  min-height:36px; padding:6px 12px; border-radius:8px; background:var(--accent); color:#fff;
-  font:550 13px/18px var(--sans); gap:6px; white-space:nowrap;
+  min-height:36px; padding:6px 12px; border-radius:8px; background:var(--accent); color:light-dark(#fff,#141516);
+  font:600 13px/18px var(--sans); gap:6px; white-space:nowrap;
 }
-.patch-primary:enabled:hover { background:var(--brand); color:#fff }
+.patch-primary:enabled:hover { background:var(--brand); color:light-dark(#fff,#141516) }
 .patch-primary .icon { width:15px; height:15px }
 .patch-bar-actions .copy { min-height:36px; padding:6px 10px; font-size:13px }
 .patch-bar-actions .switch button { min-height:36px; padding:6px 8px }
@@ -553,15 +554,18 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
   background:var(--surface-card); font:450 12px/18px var(--sans); color:var(--muted);
 }
 .diff-fix-pill {
-  display:inline-flex; align-items:center; gap:5px; max-width:100%;
-  padding:2px 8px; border-radius:999px; border:1px solid var(--line);
+  display:inline-flex; align-items:center; gap:6px; max-width:100%;
+  padding:2px 9px; border-radius:999px; border:1px solid var(--line);
   background:var(--paper); color:var(--ink); font-size:12px; line-height:17px;
 }
+.diff-fix-pill .badge { border:none; background:none; padding:0; font-size:11px; line-height:17px }
 .diff-fix-pill .diff-fix-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:52ch }
+.diff-fix-pill .diff-fix-text code { font-size:11.5px; line-height:inherit }
 .diff-fix-pill .diff-fix-rule { font:500 11px/16px var(--mono); color:var(--muted) }
+.diff-fix-pill .diff-fix-count { font:600 11px/16px var(--mono); color:var(--muted); font-variant-numeric:tabular-nums }
 .diff-fix-more { font:500 11px/16px var(--mono); color:var(--muted); padding:2px 4px }
 .review .export-actions { display:inline-flex; flex-wrap:wrap; align-items:center; gap:8px }
-.embedded .checked-status,.embedded .summary-actions { display:none!important }
+.embedded .summary-actions { display:none!important }
 
 /* 1-glance horizontal causal trace breadcrumb strip. */
 .trace-strip {

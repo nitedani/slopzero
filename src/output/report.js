@@ -75,16 +75,6 @@ const compactOps = {
     });
     panel.append(el('div', 'summary-theme', el('span', 'summary-label', 'Theme'), row));
   },
-  mountCheckedStatus() {
-    if (embedded) return;
-    const budget = plan.budget;
-    const found = budget?.fixes?.found ?? 0;
-    if (!budget || budget.complete || found <= 0) return;
-    const checked = (budget.fixes.checked ?? 0) + (budget.fixes.rejected ?? 0);
-    const pill = el('span', 'checked-status', checked.toLocaleString() + ' / ' + found.toLocaleString() + ' checked');
-    named(pill, 'Fix candidates checked');
-    byId('utilities').prepend(pill);
-  },
   pushUnique(map, k, id) {
     const list = map.get(k);
     if (list) { if (!list.includes(id)) list.push(id); }
@@ -97,7 +87,6 @@ const compactOps = {
     for (const key of new Set([...(m.aims ?? []), ...(m.clears ?? [])])) compactOps.pushUnique(byKey, key, move);
   },
   mountButton() {
-    compactOps.mountCheckedStatus();
     if (embedded) return;
     const panel = byId('summary').querySelector('.panel');
     if (!panel) return;
@@ -379,6 +368,8 @@ function clipped(text, limit = 110) {
 
 // Keep long type signatures, path inventories and rule explanations available verbatim.
 const clauseEnd = /: |; |, so | — /;
+const lowerLead = /^[a-z]/;
+const singleTrailingDot = /(?<!\.)\.$/;
 function headline(f) {
   const title = f.message;
   if (f.rule === 'module-cycle') return clipped(title.split(': ')[0]);
@@ -391,6 +382,14 @@ function headline(f) {
   if (sentence.length >= 20 && sentence.length <= 130) return sentence;
   const clause = title.split(clauseEnd)[0];
   return clause.length >= 20 && clause.length <= 120 ? clause : clipped(title, 110);
+}
+
+function capitalizeLead(text) {
+  return lowerLead.test(text) ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+}
+
+function displayHeadline(f) {
+  return capitalizeLead(headline(f).replace(singleTrailingDot, ''));
 }
 
 function excerpt(item) {
@@ -546,8 +545,47 @@ function trace(item) {
   return box;
 }
 
-function badge(priority) {
-  return el('span', 'badge ' + priority, priority);
+const LENSES = [
+  ['correctness', 'Correctness'],
+  ['shape', 'Shape'],
+  ['types', 'Types'],
+  ['tests', 'Tests'],
+  ['docs', 'Docs'],
+];
+const LENS_BY_CATEGORY = {
+  correctness: 'correctness',
+  errors: 'correctness',
+  async: 'correctness',
+  lifecycle: 'correctness',
+  integrity: 'correctness',
+  architecture: 'shape',
+  duplication: 'shape',
+  contracts: 'shape',
+  readability: 'shape',
+  types: 'types',
+  tests: 'tests',
+  comments: 'docs',
+};
+const LENS_LABELS = Object.fromEntries(LENSES);
+
+function lensOf(item) {
+  if (!item) return 'correctness';
+  if (typeof item === 'string') return Object.hasOwn(LENS_LABELS, item) ? item : 'correctness';
+  if (item.category && Object.hasOwn(LENS_BY_CATEGORY, item.category)) return LENS_BY_CATEGORY[item.category];
+  if (item.lens && Object.hasOwn(LENS_LABELS, item.lens)) return item.lens;
+  if (item.members?.length) return lensOf(item.members[0]);
+  return item.lane === 'shape' ? 'shape' : 'correctness';
+}
+
+function lensLabel(lens) {
+  return LENS_LABELS[lens] ?? 'Correctness';
+}
+
+function badge(item) {
+  const lens = lensOf(item);
+  const sev = typeof item === 'string' ? '' : (item?.priority ?? '').toLowerCase();
+  const cls = 'badge lens-' + lens + (sev ? ' sev-' + sev : '');
+  return el('span', cls, lensLabel(lens));
 }
 
 function appendTraceEvidence(box, f) {
@@ -563,7 +601,7 @@ function appendTraceEvidence(box, f) {
 function evidence(f) {
   const box = el('div','evidence');
   for (const other of f.also ?? []) {
-    box.append(el('p','witness',badge(other.priority),' ',el('code','',other.rule),' ',pathLabel(other.path), ':' + other.span.line + ':' + other.span.column));
+    box.append(el('p','witness',badge(other),' ',el('code','',other.rule),' ',pathLabel(other.path), ':' + other.span.line + ':' + other.span.column));
     if (other.help && other.help !== f.help) box.append(el('p','',prose(other.help)));
     for (const w of other.witness) box.append(el('p','witness',pathLabel(w.path), ':' + w.span.line + '  ', prose(w.note)));
   }
@@ -609,13 +647,13 @@ function updateReviewToggle({ review, id, label, line, mount }) {
     review.querySelector('.move')?.remove();
     if (line) review.before(line);
   }
-  review.firstElementChild.firstChild.textContent = review.open ? 'Close change' : label;
+  review.firstElementChild.firstChild.textContent = review.open ? 'Hide fix' : label;
 }
 
 function reviewAction(f,id,inline) {
   const group = groups.find(g => g.some(e => e.move === id));
   const entry = group.find(e => e.move === id);
-  const label = included.has(id) ? 'Review change' : 'Review alternative';
+  const label = included.has(id) ? 'View fix' : 'Alternative fix';
   const review = expand(el('span','',label),() => moveBody(entry,group,f,inline),false);
   review.className = 'action';
   review.dataset.move = id;
@@ -650,7 +688,7 @@ function detail(f) {
   const proof = [archMapOps.buildFindingCycle(f), dialOps.build(f), reproOps.build(f)].filter(Boolean);
   if (proof.length) box.append(el('div', 'detail-proof', ...proof));
   if (edits.length && !inline) actions.append(reviewAction(f,id,false));
-  else if (!edits.length && f.help && f.help !== f.message) actions.append(el('p','help',prose(f.help)));
+  else if (!edits.length && f.help && f.help !== f.message) actions.append(el('p','help',prose(capitalizeLead(f.help))));
   if (hasEvidence(f)) actions.append(expand('Evidence', () => evidence(f), false));
   if (actions.childElementCount) box.append(actions);
   return box;
@@ -683,10 +721,10 @@ function findingText(f) {
 
 function finding(f, first) {
   const loc = el('span', 'finding-loc', pathLabel(f.path), ':' + f.span.line);
-  const meta = el('div', 'meta', badge(f.priority), loc, el('code', 'rule-id', f.rule));
+  const meta = el('div', 'meta', badge(f), loc, el('code', 'rule-id', f.rule));
   if (!embedded) meta.append(named(link('f-' + f.index, icon('link')), 'Link to finding'));
   meta.append(copyButton('Copy finding for agent', () => findingText(f), 'clipboard'));
-  const heading = el('h2', '', prose(headline(f)));
+  const heading = el('h2', '', prose(displayHeadline(f)));
   const box = el('article', 'finding', meta);
   if (first) box.append(heading, detail(f));
   else {
@@ -699,13 +737,13 @@ function finding(f, first) {
 function relatedFindings(items) {
   const list = el('div','related');
   for (const f of items) {
-    list.append(link('f-'+f.index,el('span','',badge(f.priority), ' ',headline(f))));
+    list.append(link('f-'+f.index,el('span','',badge(f), ' ',displayHeadline(f))));
   }
   return list;
 }
 
 function target(t) {
-  const heading = el('span','',badge(t.priority), ' ', t.subject === '<module>' ? shortPath(t.path) : clipped(t.subject));
+  const heading = el('span','',badge(t), ' ', t.subject === '<module>' ? shortPath(t.path) : clipped(t.subject));
   const body = () => {
     const content = el('div');
     if (t.subject.length > 110) content.append(el('code','',t.subject));
@@ -715,7 +753,7 @@ function target(t) {
     content.append(meta);
     if (Number.isInteger(t.move) && routes.has('m-'+t.move)) content.append(link('m-'+t.move,'Review edit'));
     if (t.move?.blocked_by) content.append(el('p','',prose(t.move.blocked_by.reason)));
-    for (const hint of t.help) content.append(el('p','help',prose(hint)));
+    for (const hint of t.help) content.append(el('p','help',prose(capitalizeLead(hint))));
     if (t.members.length) content.append(expand(count(t.members.length,'finding'),() => relatedFindings(t.members),false));
     return content;
   };
@@ -1680,9 +1718,8 @@ const extra = el('div','panel');
 const related = el('details','secondary menu',named(el('summary','',icon('menu')),'More views'),extra);
 const q = byId('q');
 const rule = byId('rule');
-const lane = byId('lane');
 const fix = byId('fix');
-const fields = [q,rule,lane,fix];
+const fields = [q,rule,fix];
 const onlyMove = groups[0]?.[0]?.move;
 const solo = problems.length === 1 && groups.length === 1 && groups[0].length === 1 &&
   movesForFinding(problems[0]).includes(onlyMove) && moves[onlyMove].patchId === plan.endstate.patchId;
@@ -1729,7 +1766,6 @@ if (embedded) {
 nav.hidden = nav.childElementCount === 1 && (!embedded || problems.length <= 1);
 const rules = Array.from(new Set(visible.map(f => f.rule))).sort((a,b) => a.localeCompare(b));
 for (const id of rules) rule.append(el('option','',id));
-lane.hidden = new Set(visible.map(f => f.lane)).size < 2;
 rule.hidden = rules.length < 2;
 const aside = document.querySelector('aside');
 const filters = byId('filters');
@@ -1807,10 +1843,10 @@ function issueText(f) {
   return [title];
 }
 
-function groupTitle(label,priority) {
+function groupTitle(label, item) {
   const title = el('span','issue-title');
   for (const [i,part] of label.split('`').entries()) title.append(i%2 ? el('code','',part) : part);
-  return el('div','issue-heading',badge(priority),title);
+  return el('div','issue-heading',badge(item),title);
 }
 
 function overviewRow(entry, sharedFile) {
@@ -1825,7 +1861,7 @@ function overviewRow(entry, sharedFile) {
   item.append(sharedFile ? snippet : where,icon('right'));
   const position = f.path+':'+line+':'+f.span.column;
   item.title = f.message+'\n'+position;
-  item.setAttribute(ariaLabel,[f.priority,entry.label,code,position].join(' '));
+  item.setAttribute(ariaLabel,[lensLabel(lensOf(f)),entry.label,code,position].join(' '));
   if (row.id === reader.returnTo) item.setAttribute('aria-current','true');
   return item;
 }
@@ -1838,7 +1874,7 @@ function overviewGroups(rows) {
   for (const row of rows) {
     const f = selectedReading(row);
     const [label,code] = issueText(f);
-    const key = JSON.stringify([f.priority,f.rule,label]);
+    const key = JSON.stringify([lensOf(f),f.priority,f.rule,label]);
     if (previous !== key) {
       current = [];
       groups.push(current);
@@ -1851,7 +1887,7 @@ function overviewGroups(rows) {
 
 function overviewGroup(group) {
   const [{f,label,code}] = group;
-  const title = groupTitle(label,f.priority);
+  const title = groupTitle(label,f);
   const shared = group.length > 1 && group.every(e => e.f.path === f.path);
   if (shared) title.append(el('bdi','issue-path',shortPath(f.path)));
   const block = el('div','issue-group',title);
@@ -1914,7 +1950,7 @@ function readFinding(index) {
   reader.listStart = Math.floor(index/pageSize)*pageSize;
   reader.returnTo = row.id;
   reader.current = row.id;
-  const back = button(el('span','',fields.some(field => field.value) || reader.priority ? 'Results' : 'All findings'),showIndex);
+  const back = button(el('span','',fields.some(field => field.value) || reader.lens ? 'Results' : 'All findings'),showIndex);
   back.prepend(icon('list'));
   back.className = 'back';
   const bar = el('div','reader-bar',back);
@@ -1967,8 +2003,8 @@ document.addEventListener('keydown', event => {
   target.click();
 });
 
-reader.priority = '';
-const presentPriorities = new Set(reader.rows.flatMap(row => row.findings.map(f => f.priority)));
+reader.lens = '';
+const presentLenses = new Set(reader.rows.flatMap(row => row.findings.map(lensOf)));
 function isInPatch(f) {
   return inPatchIdx.has(f.index) || inPatchFallback.has(f.key);
 }
@@ -1985,52 +2021,49 @@ if (inPatchOpt) {
 }
 if (proposedOpt) proposedOpt.textContent = 'Has proposed change (' + proposedRowCount + ')';
 fix.hidden = proposedRowCount === 0;
-byId('options').hidden = lane.hidden && rule.hidden && fix.hidden;
+byId('options').hidden = rule.hidden && fix.hidden;
 
 function matching(row, term) {
   if (term && !row.text.includes(term)) return false;
-  if (!reader.priority && !rule.value && !lane.value && !fix.value) return true;
+  if (!reader.lens && !rule.value && !fix.value) return true;
   return row.findings.some(inScope);
 }
 
 function inScope(f) {
-  return (!reader.priority || reader.priority === f.priority) &&
+  return (!reader.lens || reader.lens === lensOf(f)) &&
     (!rule.value || rule.value === f.rule) &&
-    (!lane.value || lane.value === f.lane) &&
     (!fix.value || (fix.value === 'in-patch' ? isInPatch(f) : hasProposedChange(f)));
 }
 
 function filterStrip() {
   const strip = el('div', 'filter-strip');
   strip.setAttribute('role', 'group');
-  strip.setAttribute(ariaLabel, 'Filter findings by priority');
+  strip.setAttribute(ariaLabel, 'Filter findings by category');
   const term = q.value.trim().toLowerCase();
   const baseRows = reader.rows.filter(row => {
     if (term && !row.text.includes(term)) return false;
     return row.findings.some(f => (!rule.value || rule.value === f.rule) &&
-      (!lane.value || lane.value === f.lane) &&
       (!fix.value || (fix.value === 'in-patch' ? isInPatch(f) : hasProposedChange(f))));
   });
   function addPill(label, value, n, extraClass = '') {
     const pill = button(el('span', '', label), () => {
-      reader.priority = value && reader.priority === value ? '' : value;
+      reader.lens = value && reader.lens === value ? '' : value;
       filter();
     });
     pill.type = 'button';
     pill.className = 'pill' + (extraClass ? ' ' + extraClass : '') + (n === 0 ? ' pill-empty' : '');
-    pill.dataset.priority = value.length ? value : 'all';
+    pill.dataset.lens = value.length ? value : 'all';
     if (n != null) pill.append(el('span', 'pill-count', n));
-    pressed(pill, reader.priority === value);
+    pressed(pill, reader.lens === value);
     strip.append(pill);
   }
   addPill('All', '', null);
-  for (const p of ['P1', 'P2', 'P3', 'P4']) {
-    if (!presentPriorities.has(p)) continue;
-    const n = baseRows.filter(row => row.findings.some(f => f.priority === p &&
+  for (const [id, label] of LENSES) {
+    if (!presentLenses.has(id)) continue;
+    const n = baseRows.filter(row => row.findings.some(f => lensOf(f) === id &&
       (!rule.value || rule.value === f.rule) &&
-      (!lane.value || lane.value === f.lane) &&
       (!fix.value || (fix.value === 'in-patch' ? isInPatch(f) : hasProposedChange(f))))).length;
-    addPill(p, p, n, p);
+    addPill(label, id, n, 'lens-' + id);
   }
   return strip;
 }
@@ -2294,6 +2327,7 @@ const diffFixOps = {
     const f = diffFixOps.findingOf(m);
     const ranges = file.hunks.map(diffFixOps.hunkRange).filter(Boolean);
     return {
+      lens: f ? lensOf(f) : '',
       priority: f?.priority ?? '',
       rule: f?.rule ?? m.kind ?? '',
       title: moveTitle(m),
@@ -2316,7 +2350,7 @@ const diffFixOps = {
     return byFile;
   },
   formatLine(entry) {
-    const tag = entry.priority ? entry.priority.toUpperCase() + ' ' : '';
+    const tag = entry.lens ? lensLabel(entry.lens) + ' ' : '';
     const rule = entry.rule ? '[' + entry.rule + '] ' : '';
     return tag + rule + entry.title;
   },
@@ -2345,22 +2379,37 @@ const diffFixOps = {
     }
     return fig;
   },
-  renderPill(entry) {
+  renderPill(entry, repeats = 1) {
     const pill = el('span', 'diff-fix-pill');
-    if (entry.priority) pill.append(el('span', 'badge ' + entry.priority, entry.priority.toUpperCase()));
+    if (entry.lens) pill.append(badge(entry));
     if (entry.rule) pill.append(el('span', 'diff-fix-rule', entry.rule));
-    pill.append(el('span', 'diff-fix-text', clipped(entry.title, 72)));
-    pill.title = diffFixOps.formatLine(entry);
+    pill.append(el('span', 'diff-fix-text', prose(clipped(entry.title, 72))));
+    if (repeats > 1) pill.append(el('span', 'diff-fix-count', '×' + repeats));
+    pill.title = diffFixOps.formatLine(entry) + (repeats > 1 ? ' (×' + repeats + ')' : '');
     return pill;
   },
   renderStrip(entries) {
     if (!entries.length) return null;
+    const grouped = [];
+    const bySig = new Map();
+    for (const entry of entries) {
+      const sig = entry.lens + '\0' + entry.rule + '\0' + entry.title;
+      const existing = bySig.get(sig);
+      if (existing) existing.count += 1;
+      else {
+        const item = {entry, count: 1};
+        bySig.set(sig, item);
+        grouped.push(item);
+      }
+    }
     const strip = el('div', 'diff-fixes');
-    const visible = entries.slice(0, 3);
-    for (const entry of visible) strip.append(diffFixOps.renderPill(entry));
-    if (entries.length > visible.length) {
-      const more = el('span', 'diff-fix-more', '+' + (entries.length - visible.length) + ' more');
-      more.title = diffFixOps.tooltipText(entries.slice(visible.length));
+    const visible = grouped.slice(0, 3);
+    for (const {entry, count} of visible) strip.append(diffFixOps.renderPill(entry, count));
+    if (grouped.length > visible.length) {
+      const rest = grouped.slice(visible.length);
+      const hiddenCount = rest.reduce((sum, g) => sum + g.count, 0);
+      const more = el('span', 'diff-fix-more', '+' + hiddenCount + ' more');
+      more.title = diffFixOps.tooltipText(rest.map(g => g.entry));
       strip.append(more);
     }
     return strip;
@@ -2414,7 +2463,7 @@ function renderDiffSlots(shown, opts) {
 
 function combinedReview(rows) {
   const box = el('div', 'combined');
-  const filtering = Boolean(reader.priority) || fields.some(field => field.value.trim());
+  const filtering = Boolean(reader.lens) || fields.some(field => field.value.trim());
   const allowedNames = filtering ? new Set(rows.map(r => fileName(r.item))) : null;
   let single = true;
   let allCollapsed = false;
@@ -2644,7 +2693,7 @@ function draw(id,saved) {
   const term = q.value.trim().toLowerCase();
   const active = viewFor(id);
   document.body.dataset.view = active.section;
-  const filtering = Boolean(reader.priority) || fields.some(field => field.value.trim());
+  const filtering = Boolean(reader.lens) || fields.some(field => field.value.trim());
   byId('reset').hidden = !filtering;
   searchToggle.classList.toggle('applied',filtering);
   byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value));
@@ -2683,7 +2732,7 @@ function reveal(id) {
 
 function state() {
   const {first,last} = viewFor(destination());
-  return {values:fields.map(field => field.value),priority:reader.priority,range:last == null ? null : [first,last],
+  return {values:fields.map(field => field.value),lens:reader.lens,range:last == null ? null : [first,last],
     scroll:window.scrollY,focus:document.activeElement?.closest('main [id], input, select')?.id,
     open:[...document.querySelectorAll('main details')].filter(n => n.open).map(n => n.id || n.closest('article')?.id).filter(Boolean)};
 }
@@ -2698,7 +2747,7 @@ function navigate(id) {
   const route = routes.get(id);
   if (route?.row && !route.view.filtered.includes(route.row)) {
     for (const field of fields) field.value = '';
-    reader.priority = '';
+    reader.lens = '';
     reader.listStart = 0;
   }
   draw(id);
@@ -2719,7 +2768,7 @@ function filter() {
 
 function reset() {
   for (const field of fields) field.value = '';
-  reader.priority = '';
+  reader.lens = '';
   filter();
   if (!filters.hidden) q.focus();
 }
@@ -2728,7 +2777,7 @@ function restore() {
   const saved = embedded ? null : history.state;
   const id = destination();
   fields.forEach((field,i) => { field.value = saved?.values?.[i] ?? ''; });
-  reader.priority = typeof saved?.priority === 'string' ? saved.priority : '';
+  reader.lens = typeof saved?.lens === 'string' ? saved.lens : '';
   draw(id,saved);
   const row = reveal(id);
   if (saved) {

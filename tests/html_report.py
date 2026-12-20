@@ -147,7 +147,7 @@ def shared_evidence(page, binary, root):
     page.locator("#rule").select_option("dropped-callback-promise")
     page.wait_for_function("document.querySelector('.finding .meta code').textContent === 'dropped-callback-promise'")
     assert cards.count() == 2
-    assert cards.first.locator(".badge").first.inner_text() == "P2"
+    assert cards.first.locator(".badge").first.inner_text() == "Correctness"
 
 
 def fit_frame(page, frame):
@@ -371,28 +371,28 @@ def diff_studio(page, binary, root):
     page.emulate_media(color_scheme="light")
     page.goto(url)
 
-    # 2. Priority filter strip (no redundant total on All) & In patch / Has proposed change filters.
+    # 2. Domain lens filter strip (no redundant total on All) & In patch / Has proposed change filters.
     strip = page.locator("#problems .filter-strip")
     strip.wait_for()
     all_cards = page.locator("#problems article.finding").count()
     assert all_cards >= 4, all_cards
-    assert strip.locator('.pill[data-priority="all"] .pill-count').count() == 0
-    priorities_present = page.evaluate("""() =>
-        [...document.querySelectorAll('#problems .filter-strip .pill[data-priority]')].map(b => b.dataset.priority)
+    assert strip.locator('.pill[data-lens="all"] .pill-count').count() == 0
+    lenses_present = page.evaluate("""() =>
+        [...document.querySelectorAll('#problems .filter-strip .pill[data-lens]')].map(b => b.dataset.lens)
     """)
-    assert "all" in priorities_present and "P1" in priorities_present and "P2" in priorities_present, priorities_present
+    assert "all" in lenses_present and "correctness" in lenses_present and "shape" in lenses_present, lenses_present
 
-    strip.locator('.pill[data-priority="P1"]').click()
-    assert strip.locator('.pill[data-priority="P1"]').get_attribute("aria-pressed") == "true"
-    p1_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
-    assert p1_badges and all(b == "P1" for b in p1_badges), p1_badges
+    strip.locator('.pill[data-lens="correctness"]').click()
+    assert strip.locator('.pill[data-lens="correctness"]').get_attribute("aria-pressed") == "true"
+    corr_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
+    assert corr_badges and all(b == "Correctness" for b in corr_badges), corr_badges
 
-    strip.locator('.pill[data-priority="P2"]').click()
-    assert strip.locator('.pill[data-priority="P2"]').get_attribute("aria-pressed") == "true"
-    p2_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
-    assert p2_badges and all(b == "P2" for b in p2_badges), p2_badges
+    strip.locator('.pill[data-lens="shape"]').click()
+    assert strip.locator('.pill[data-lens="shape"]').get_attribute("aria-pressed") == "true"
+    shape_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
+    assert shape_badges and all(b == "Shape" for b in shape_badges), shape_badges
 
-    strip.locator('.pill[data-priority="all"]').click()
+    strip.locator('.pill[data-lens="all"]').click()
     assert page.locator("#problems article.finding").count() == all_cards
 
     page.locator("#options > summary").click()
@@ -575,12 +575,12 @@ def flagship_ux_and_compact(page, browser, binary, root):
     page.set_viewport_size({"width": 1440, "height": 900})
     page.emulate_media(color_scheme="light")
 
-    # Clickable P1 pill in filter-strip filters Findings.
-    p1_pill = page.locator('#problems .filter-strip .pill[data-priority="P1"]')
-    p1_pill.click()
-    assert p1_pill.get_attribute("aria-pressed") == "true"
-    p1_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
-    assert p1_badges and all(b == "P1" for b in p1_badges), p1_badges
+    # Clickable Correctness lens pill in filter-strip filters Findings.
+    corr_pill = page.locator('#problems .filter-strip .pill[data-lens="correctness"]')
+    corr_pill.click()
+    assert corr_pill.get_attribute("aria-pressed") == "true"
+    corr_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
+    assert corr_badges and all(b == "Correctness" for b in corr_badges), corr_badges
 
     # 2. 1-Glance Horizontal Causal Trace Breadcrumb on cross-file P1 null-deref finding.
     strip = page.locator("#problems .trace-strip").first
@@ -614,7 +614,7 @@ def flagship_ux_and_compact(page, browser, binary, root):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
     page.set_viewport_size({"width": 1440, "height": 900})
-    page.locator('#problems .filter-strip .pill[data-priority="all"]').click()
+    page.locator('#problems .filter-strip .pill[data-lens="all"]').click()
 
     # Unified Patch tab & sticky file headers.
     page.locator('nav a[href="#diffs"]').click()
@@ -1086,7 +1086,7 @@ def proof_rules_html_report(page, binary, root):
     page.goto(out_path.as_uri())
     card = page.locator("#problems article.finding").filter(has_text="utf8-chunk-boundary-corruption").first
     card.wait_for()
-    assert "P1" in card.locator(".meta .badge").first.inner_text()
+    assert "Correctness" in card.locator(".meta .badge").first.inner_text()
     assert "240" in card.inner_text()
 
     for scheme in ("light", "dark"):
@@ -1285,12 +1285,13 @@ def twin_key_counting_and_alternatives(page, binary, root):
     page.emulate_media(color_scheme="light")
     page.goto(twin_path.as_uri())
 
-    # 1. Partial budget badge shows crisp "112 / 1,021 checked" with accessible label, never "partial budget".
-    checked_pill = page.locator("header .checked-status")
-    checked_pill.wait_for()
-    assert "112" in checked_pill.inner_text() and "checked" in checked_pill.inner_text(), checked_pill.inner_text()
-    assert checked_pill.get_attribute("aria-label") == "Fix candidates checked"
+    # 1. Clean header has no budget clutter pill; Run details carries checked progress cleanly.
+    assert page.locator("header .checked-status").count() == 0
     assert "partial budget" not in page.locator("body").inner_text().lower()
+    page.locator("#summary > details > summary").click()
+    panel_text = page.locator("#summary .panel").inner_text()
+    assert "Files analyzed" in panel_text, panel_text
+    page.keyboard.press("Escape")
 
     # Check first-screen layout budget on non-trace report at desktop & mobile.
     assert_first_screen_budget(page, "twins-desktop-1440", 320, 400)
