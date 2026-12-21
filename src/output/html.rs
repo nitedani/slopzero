@@ -39,17 +39,41 @@ fn view_data(report: &Report, data: &Value) -> Value {
     let mut paths = BTreeSet::new();
     let mut lines = BTreeMap::new();
     let mut sources = BTreeMap::new();
+    let mut pool_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pool: Vec<String> = Vec::new();
     let mut rows = Vec::new();
+    let mut ctx = Vec::new();
     for (_, r) in report.listed() {
         let f = &r.finding;
         paths.insert(f.path.as_str());
         paths.extend(f.witness.iter().map(|w| w.path.as_str()));
-        let mut source = |path: &RepoPath, span: Span| {
+        let mut intern_pool = |line: &str| -> usize {
+            if let Some(&idx) = pool_index.get(line) {
+                return idx;
+            }
+            let idx = pool.len();
+            pool.push(line.to_owned());
+            pool_index.insert(line.to_owned(), idx);
+            idx
+        };
+        let mut extract = |path: &RepoPath, span: Span, intern_row: bool| -> (Value, [usize; 2], Value) {
             let text = report.head.text(path).map_or("", |t| t.as_ref());
             let starts = lines
                 .entry(path.clone())
                 .or_insert_with(|| std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect::<Vec<_>>());
             let i = span.line.saturating_sub(1) as usize;
+            let win_lo = i.saturating_sub(2);
+            let win_hi = (i + 2).min(starts.len().saturating_sub(1));
+            let mut snippet = Vec::with_capacity(win_hi.saturating_sub(win_lo) + 1);
+            for k in win_lo..=win_hi {
+                let s = starts[k];
+                let e = starts.get(k + 1).copied().unwrap_or(text.len());
+                snippet.push(intern_pool(text[s..e].trim_end_matches(['\n', '\r'])));
+            }
+            let win = json!([win_lo + 1, snippet]);
+            if !intern_row {
+                return (Value::Null, [0, 0], win);
+            }
             let start = starts.get(i).copied().unwrap_or(text.len());
             let line = text[start..starts.get(i + 1).copied().unwrap_or(text.len())].trim_end_matches(['\n', '\r']);
             let id = sources.len();
@@ -64,18 +88,27 @@ fn view_data(report: &Report, data: &Value) -> Value {
                 let offset = (byte as usize).saturating_sub(start).min(line.len());
                 line.get(..offset).map_or(0, |s| s.encode_utf16().count())
             };
-            (value, [column(span.start), column(span.end)])
+            (value, [column(span.start), column(span.end)], win)
         };
+        // Keep `sources` interning order identical to `report.js` unpacking: trace lines first, then main line.
         let mut trace_lines = Vec::new();
         let mut trace_marks = Vec::new();
+        let mut trace_ctx = Vec::new();
         for t in f.trace.iter().chain(f.evidence.safe.iter().flat_map(|s| &s.steps)) {
             paths.insert(t.path.as_str());
-            let (line, mark) = source(&t.path, t.span);
-            trace_lines.push(line);
-            trace_marks.push(mark);
+            let (tline, tmark, twin) = extract(&t.path, t.span, true);
+            trace_lines.push(tline);
+            trace_marks.push(tmark);
+            trace_ctx.push(twin);
         }
-        let (line, mark) = source(&f.path, f.span);
+        let mut witness_ctx = Vec::new();
+        for w in &f.witness {
+            let (_, _, wwin) = extract(&w.path, w.span, false);
+            witness_ctx.push(wwin);
+        }
+        let (line, mark, main_win) = extract(&f.path, f.span, true);
         rows.push(json!([line, mark, trace_lines, trace_marks]));
+        ctx.push(json!([main_win, trace_ctx, witness_ctx]));
     }
     paths.extend(report.targets.list.iter().map(|t| t.path.as_str()));
     for step in report.plan.moves.iter().flat_map(|m| &m.mv.steps).chain(report.plan.advice.iter().flat_map(|a| &a.steps)) {
@@ -95,8 +128,14 @@ fn view_data(report: &Report, data: &Value) -> Value {
         all.extend([file["path"].as_str(), file["oldPath"].as_str()].into_iter().flatten());
     }
     json!({
+        "repo": report.repo,
+        "branch": report.branch,
+        "head": report.commit.as_deref().map(|s| &s[..s.len().min(7)]),
+        "identity": identity(report),
         "paths": suffixes(all),
         "rows": rows,
+        "pool": pool,
+        "ctx": ctx,
     })
 }
 

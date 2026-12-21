@@ -1,551 +1,12 @@
 'use strict';
 
-function byId(id) {
-  const node = document.getElementById(id);
-  if (!node) throw new Error('Missing report element ' + id);
-  return node;
-}
-const compactOps = {
-  base64ToBytes(b64) {
-    const bin = atob(b64.trim());
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  },
-  async gunzipBase64(b64) {
-    if (typeof DecompressionStream !== 'function') {
-      throw new Error('DecompressionStream("gzip") is unavailable in this browser');
-    }
-    const bytes = compactOps.base64ToBytes(b64);
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return new Response(stream).text();
-  },
-  showBootError(message) {
-    const main = document.getElementById('results') ?? document.body;
-    const banner = document.createElement('div');
-    banner.className = 'boot-error';
-    banner.setAttribute('role', 'alert');
-    const heading = document.createElement('h2');
-    heading.textContent = 'Could not decode report';
-    const detail = document.createElement('p');
-    detail.textContent = message + ' Open this report in a modern browser with DecompressionStream support.';
-    banner.append(heading, detail);
-    main.prepend(banner);
-  },
-  async readScriptJson(id) {
-    const plain = document.getElementById(id);
-    if (plain) return JSON.parse(plain.textContent);
-    const gz = document.getElementById(id + '-gz');
-    if (gz) return JSON.parse(await compactOps.gunzipBase64(gz.textContent));
-    throw new Error('Missing report element ' + id);
-  },
-  async loadPayloads() {
-    try {
-      const [loadedData, loadedView] = await Promise.all([
-        compactOps.readScriptJson('slopzero-data'),
-        compactOps.readScriptJson('slopzero-view'),
-      ]);
-      return {data: loadedData, view: loadedView};
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      compactOps.showBootError(msg);
-      throw error;
-    }
-  },
-  mountTheme(panel) {
-    const modes = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
-    const row = el('div', 'theme-row');
-    row.setAttribute('role', 'group');
-    row.setAttribute(ariaLabel, 'Appearance');
-    let current = 'system';
-    const btns = modes.map(([mode, text]) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'theme-opt';
-      btn.textContent = text;
-      btn.dataset.themeMode = mode;
-      btn.onclick = () => {
-        current = mode;
-        document.documentElement.style.colorScheme = mode === 'system' ? '' : mode;
-        for (const [m, b] of btns) pressed(b, m === current);
-      };
-      pressed(btn, mode === current);
-      row.append(btn);
-      return [mode, btn];
-    });
-    panel.append(el('div', 'summary-theme', el('span', 'summary-label', 'Theme'), row));
-  },
-  pushUnique(map, k, id) {
-    const list = map.get(k);
-    if (list) { if (!list.includes(id)) list.push(id); }
-    else map.set(k, [id]);
-  },
-  indexMoveLinks(move, byKey, byIdx) {
-    const m = moves[move];
-    if (!m) return;
-    for (const idx of m.clearsIndices ?? []) compactOps.pushUnique(byIdx, idx, move);
-    for (const key of new Set([...(m.aims ?? []), ...(m.clears ?? [])])) compactOps.pushUnique(byKey, key, move);
-  },
-  mountButton() {
-    if (embedded) return;
-    const panel = byId('summary').querySelector('.panel');
-    if (!panel) return;
-    const actions = el('div', 'summary-actions');
-    compactOps.mountTheme(actions);
-    panel.append(actions);
-  },
-};
-const feedback = byId('feedback');
-const {data, view} = await compactOps.loadPayloads();
-const findings = data.findings ?? [];
-const moves = data.moves ?? [];
-const plan = data.plan ?? {
-  patches: [],
-  dag: {nodes: []},
-  constraints: [],
-  endstate: {included: [], patchId: null},
-  groups: [],
-  advice: [],
-};
-const paths = view?.paths ?? {};
-function planIndex(plan) {
-  const patches = new Map(plan.patches.map(p => [p.id,p.files]));
-  const nodes = new Map(plan.dag.nodes.map(n => [n.move,n.id]));
-  const constraints = new Map(plan.constraints.map(n => [n.node,n]));
-  const moveOf = id => plan.dag.nodes[id].move;
-  const included = new Set(plan.endstate.included.map(moveOf));
-  return {patches,nodes,constraints,moveOf,included};
-}
-const {patches,nodes,constraints,moveOf,included} = planIndex(plan);
-// Sandboxed frames and agent canvases own navigation and size themselves to the report.
-const hostStyle = getComputedStyle(document.documentElement);
-const embedded = window.self !== window.top || Boolean(hostStyle.getPropertyValue('--foreground') && hostStyle.getPropertyValue('--background'));
-document.documentElement.classList.toggle('embedded',embedded);
-const pageSize = embedded ? 5 : 10;
-const mainSection = 'problems';
-const ariaLabel = 'aria-label';
-const expanded = 'aria-expanded';
-
-function el(tag, className, ...children) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  node.append(...children);
-  return node;
-}
-
-function button(label, run) {
-  const node = el('button', '', label);
-  node.onclick = run;
-  return node;
-}
-
-function iconButton(glyph,label,action) {
-  return named(button(icon(glyph),action),label);
-}
-
-function expand(label, content, open) {
-  const box = el('details', '', el('summary', '', label));
-  function mount() {
-    if (box.open && box.childElementCount === 1) box.append(content());
-  }
-  box.ontoggle = mount;
-  box.open = open;
-  mount();
-  return box;
-}
-
-function pressed(node, value) {
-  node.setAttribute('aria-pressed', String(value));
-}
-
-// Local line icons use the wordmark's SVG namespace. No fonts or external sprites.
-const strokes = {
-  search: 'M16.5 16.5 21 21M18 10.5a7.5 7.5 0 1 1-15 0a7.5 7.5 0 1 1 15 0',
-  problems: 'M12 7V13M12 16V16.2M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0',
-  plan: 'M5 18V6M19 18V15Q19 11 15 11H9Q5 11 5 7M15 5H21M18 2V8M2 21H8V16H2ZM16 21H22V16H16Z',
-  diffs: 'M3 4H21V20H3ZM12 4V20M5.5 12H9.5M14.5 12H18.5M16.5 10V14',
-  targets: 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M16 12a4 4 0 1 1-8 0a4 4 0 1 1 8 0',
-  local: 'M8 6 2 12 8 18M16 6 22 12 16 18',
-  clusters: 'M9 3H15V8H9ZM3 16H9V21H3ZM15 16H21V21H15ZM12 8V12M6 16V12H18V16',
-  advice: 'M9 21H15M9 17V16C9 14 5 13 5 9A7 7 0 0 1 19 9C19 13 15 14 15 16V17Z',
-  audit: 'M3 4H21V20H3ZM8 12L11 15L17 9',
-  copy: 'M8 8H20V21H8ZM4 15V3H15',
-  clipboard: 'M9 5H5V21H19V5H15M9 3H15V7H9ZM9 12H15M9 16H13',
-  link: 'M9 15 15 9M10 7 13 4A5 5 0 0 1 20 11L17 14M14 17 11 20A5 5 0 0 1 4 13L7 10',
-  check: 'M4 13 9 18 20 6',
-  arrow: 'M4 12H20M14 6L20 12L14 18',
-  list: 'M8 6h13M8 12h13M8 18h13M3 6h.25M3 12h.25M3 18h.25',
-  left: 'M15 6 9 12 15 18',
-  right: 'M9 6 15 12 9 18',
-  menu: 'M4 12h1m6.5 0h1m6.5 0h1',
-  info: 'M12 11v5m0-9v.25M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0',
-  filter: 'M3 7h3m4 0h11M3 17h11m4 0h3M10 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
-  unified: 'M4 3h16v18H4zM8 9h8m-8 6h8m-4-3v6',
-  context: 'M4 12h16M8 7l4-4 4 4M8 17l4 4 4-4',
-  file: 'M14 2H5v20h14V7l-5-5v5h5M9 12h6m-6 4h6',
-  download: 'M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
-};
-function icon(name) {
-  const svg = byId('symbol').cloneNode(false);
-  svg.removeAttribute('id');
-  svg.setAttribute('viewBox','0 0 24 24');
-  svg.setAttribute('class','icon');
-  const path = document.createElementNS(svg.namespaceURI,'path');
-  path.setAttribute('d',strokes[name]);
-  svg.append(path);
-  return svg;
-}
-
-function named(node, name) {
-  node.title = name;
-  node.setAttribute(ariaLabel, name);
-  return node;
-}
-
-const svgNS = byId('symbol').namespaceURI;
-byId('search').prepend(icon('search'));
-byId('options').firstElementChild.append(icon('filter'));
-const summarySection = byId('summary');
-const summaryTrigger = summarySection.querySelector('summary');
-summaryTrigger.append(icon('menu'));
-if (!embedded) named(summaryTrigger, 'More options and run details');
-byId('utilities').prepend(summarySection);
-compactOps.mountButton();
-
-function closeMenu(menu) {
-  menu.open = false;
-  menu.firstElementChild.focus({preventScroll:true});
-}
-document.addEventListener('click', event => {
-  for (const menu of document.querySelectorAll('.menu[open]')) {
-    if (!menu.contains(event.target) || (event.target instanceof Element && event.target.closest('a'))) menu.open = false;
-  }
-});
-document.addEventListener('focusin',event => {
-  for (const menu of document.querySelectorAll('.menu[open]')) {
-    if (!menu.contains(event.target)) menu.open = false;
-  }
-});
-const keyOps = {
-  escape(event, menu) {
-    if (menu) {
-      event.preventDefault();
-      closeMenu(menu);
-      return;
-    }
-    if (compactFilters && !aside.hidden && !filters.hidden) {
-      event.preventDefault();
-      toggleSearch(false);
-      searchToggle.focus({preventScroll:true});
-    }
-  },
-};
-
-document.addEventListener('keydown', event => {
-  if (event.defaultPrevented || !(event.target instanceof Element) || event.target.closest('dialog')) return;
-  const menu = document.querySelector('.menu[open]');
-  if (event.key === 'Escape') {
-    keyOps.escape(event, menu);
-    return;
-  }
-  if (event.key !== '/' || event.target.closest('input,textarea,select,dialog') || menu) return;
-  if (!compactFilters && filters.hidden) return;
-  if (reader.reading >= 0) showIndex();
-  event.preventDefault();
-  if (compactFilters) toggleSearch(true);
-  else q.focus();
-});
-const identity = byId('identity');
-identity.classList.toggle('long', identity.textContent.length > 10);
-
-function shortPath(path) {
-  const label = Object.hasOwn(paths,path) ? paths[path] : path;
-  return label.length <= 60 ? label : label.slice(0,16)+'…'+label.slice(-36);
-}
-
-function pathLabel(path) {
-  const short = shortPath(path);
-  const label = document.createElement('bdi');
-  label.className = 'path';
-  label.textContent = short;
-  if (short !== path) {
-    const toggle = button(short, () => {
-      const show = toggle.textContent === short;
-      toggle.textContent = show ? path : short;
-      toggle.setAttribute(expanded, String(show));
-    });
-    named(toggle, 'Full path ' + path);
-    toggle.setAttribute(expanded, 'false');
-    label.replaceChildren(toggle);
-  }
-  return label;
-}
-
-// A generated regular expression over every path can exceed the browser's pattern limit.
-const lengths = Array.from(new Set(Object.keys(paths).map(p => p.length))).sort((a,b) => b - a);
-function matchPathAt(word, i) {
-  for (const n of lengths) {
-    if (i + n > word.length) continue;
-    const path = word.slice(i, i + n);
-    if (Object.hasOwn(paths, path)) return path;
-  }
-  return null;
-}
-
-function appendPaths(host, word) {
-  let start = 0;
-  if (word.includes('/')) {
-    for (const match of word.matchAll(/(?:^|[\s(\`'",])(?=\S)/g)) {
-      const i = match.index + match[0].length;
-      if (i < start) continue;
-      const path = matchPathAt(word, i);
-      if (!path) continue;
-      host.append(word.slice(start, i), pathLabel(path));
-      start = i + path.length;
-    }
-  }
-  host.append(word.slice(start));
-}
-
-function prose(text) {
-  const label = el('span');
-  for (const [i, word] of text.split('`').entries()) {
-    const part = el(i % 2 ? 'code' : 'span');
-    appendPaths(part,word);
-    label.append(part);
-  }
-  return label;
-}
-
-function unpack() {
-  const strings = [];
-  function source(value) {
-    if (typeof value === 'number') return strings[value];
-    strings.push(value);
-    return value;
-  }
-  for (const [i, [line, mark, traceLines, traceMarks]] of (view?.rows ?? []).entries()) {
-    const item = findings[i];
-    const steps = (item.trace ?? []).concat(item.evidence?.safe?.trace ?? []);
-    for (const [j, step] of steps.entries()) {
-      step.source = source(traceLines[j]);
-      step.mark = traceMarks[j];
-    }
-    item.source = source(line);
-    item.mark = mark;
-  }
-}
-unpack();
-
-function count(n, noun) {
-  return n + ' ' + noun + (n === 1 ? '' : 's');
-}
-
-function link(id, ...children) {
-  const anchor = el('a', '', ...children);
-  anchor.href = '#' + id;
-  return anchor;
-}
-
-const trailingPunct = /[,:;—-]+$/;
-const danglingWords = new Set([
-  'the', 'a', 'an', 'to', 'of', 'in', 'for', 'with', 'and', 'or', 'but', 'if', 'so', 'that', 'at', 'by', 'on', 'as', 'from',
-]);
-function clipped(text, limit = 110) {
-  if (text.length <= limit) return text;
-  const head = text.slice(0, limit);
-  const boundary = head.lastIndexOf(' ');
-  const cut = boundary > limit * .6 ? head.slice(0, boundary) : head;
-  const words = cut.replace(trailingPunct, '').trimEnd().split(' ');
-  while (words.length > 2) {
-    const tail = words.at(-1);
-    if (!tail || !danglingWords.has(tail.toLowerCase())) break;
-    words.pop();
-  }
-  const clean = words.join(' ').replace(trailingPunct, '').trimEnd();
-  return (clean.length >= limit * .4 ? clean : cut) + '…';
-}
-
-// Keep long type signatures, path inventories and rule explanations available verbatim.
-const clauseEnd = /: |; |, so | — /;
-const lowerLead = /^[a-z]/;
-const singleTrailingDot = /(?<!\.)\.$/;
-function headline(f) {
-  const title = f.message;
-  if (f.rule === 'module-cycle') return clipped(title.split(': ')[0]);
-  if (f.trace?.length && title.includes(': ')) {
-    const prefix = title.split(': ')[0];
-    if (prefix.length > 24) return clipped(prefix);
-  }
-  if (title.length <= 120) return title;
-  const sentence = title.split('. ')[0];
-  if (sentence.length >= 20 && sentence.length <= 130) return sentence;
-  const clause = title.split(clauseEnd)[0];
-  return clause.length >= 20 && clause.length <= 120 ? clause : clipped(title, 110);
-}
-
-function capitalizeLead(text) {
-  return lowerLead.test(text) ? text.charAt(0).toUpperCase() + text.slice(1) : text;
-}
-
-function displayHeadline(f) {
-  return capitalizeLead(headline(f).replace(singleTrailingDot, ''));
-}
-
-function excerpt(item) {
-  const indent = Math.min(item.mark[0],item.source.length-item.source.trimStart().length);
-  const [start,end] = item.mark.map(i => i-indent);
-  const text = item.source.slice(indent);
-  if (!text) return el('span');
-  const snippet = (a,b) => el('pre','excerpt',el('span','number',item.span.line),
-    el('code','',a ? '…' : '',text.slice(a,start), el('mark','',text.slice(start,Math.min(end,b))),
-      text.slice(end,b), b < text.length ? '…' : ''));
-  if (text.length <= 220) return snippet(0,text.length);
-  const a = Math.max(0,start-48);
-  return el('div','excerpt-window',snippet(a,a+160),expand('Full line',() => snippet(0,text.length),false));
-}
-
-function locationLine(item) {
-  const pos = ':' + item.span.line + ':' + item.span.column;
-  const row = el('div', 'location', icon('file'),el('span', '', pathLabel(item.path), pos));
-  if (item.function && item.function !== 'an anonymous function') row.append(el('code', 'function', item.function));
-  row.append(copyButton('Copy location',item.path + pos));
-  return row;
-}
-
-function sourceBlock(item) {
-  return el('div','source',locationLine(item),excerpt(item));
-}
-
-function observation(step, name, input, shared) {
-  const box = el('div', 'observation');
-  if (name) box.append(el('strong', '', name));
-  if (input != null) box.append(el('code', 'input', clipped(input)));
-  if (!step) {
-    box.append(el('p','','No corresponding step'));
-    return box;
-  }
-  if (!shared) box.append(sourceBlock(step));
-  // The shared source and two labeled calls already show which input fails.
-  // Keep the exact observation and variable values together in Evidence.
-  if (step.note !== 'read through here' && !(shared && input && step.changes?.receiver != null)) {
-    box.append(el('p', '', prose(clipped(step.note))));
-  }
-  return box;
-}
-
-const traceOps = {
-  cleanLabel(text, limit) {
-    return clipped(text.replaceAll('`', ''), limit);
-  },
-  stepSummary(step, index, length, item) {
-    const token = step.source ? step.source.slice(...step.mark).trim() : '';
-    if (index === 0 && item.traceInput) return traceOps.cleanLabel(item.traceInput, 36);
-    if (step.note && step.note !== 'read through here') return traceOps.cleanLabel(step.note, 44);
-    if (index === length - 1 && token && step.changes?.receiver != null) {
-      return traceOps.cleanLabel(token + ' (' + step.changes.receiver + ')', 44);
-    }
-    if (token) return traceOps.cleanLabel(token, 40);
-    if (step.note) return traceOps.cleanLabel(step.note, 40);
-    return 'step ' + (index + 1);
-  },
-  buildStrip(length, getStep, item, onSelect) {
-    const strip = el('div', 'trace-strip');
-    strip.setAttribute('role', 'group');
-    strip.setAttribute(ariaLabel, 'Causal trace steps');
-    const crumbs = [];
-    for (let i = 0; i < length; i++) {
-      const t = getStep(i);
-      if (!t) continue;
-      if (crumbs.length) {
-        const arrow = el('span', 'trace-arrow', '→');
-        arrow.setAttribute('aria-hidden', 'true');
-        strip.append(arrow);
-      }
-      const loc = el('span', 'trace-crumb-loc', el('bdi', '', shortPath(t.path)), ':' + t.span.line);
-      const summaryText = traceOps.stepSummary(t, i, length, item);
-      const crumb = button(loc, () => onSelect(i));
-      crumb.type = 'button';
-      crumb.className = 'trace-crumb';
-      crumb.dataset.step = String(i);
-      crumb.append(el('code', 'trace-crumb-detail', summaryText));
-      crumb.title = t.path + ':' + t.span.line + ' — ' + t.note;
-      strip.append(crumb);
-      crumbs.push({index: i, node: crumb});
-    }
-    return {strip, crumbs};
-  },
-  syncStrip(crumbs, activeIndex) {
-    for (const c of crumbs) {
-      if (c.index === activeIndex) c.node.setAttribute('aria-current', 'step');
-      else c.node.removeAttribute('aria-current');
-    }
-  },
-};
-
-function trace(item) {
-  const safe = item.evidence?.safe;
-  const length = Math.max(item.trace.length, safe?.trace.length ?? 0);
-  let index = length - 1;
-  let crumbs = [];
-  const step = el('div','paired');
-  step.setAttribute('aria-live', 'polite');
-  const ordinal = el('span');
-  const {prev,next} = directions('step',() => show(index - 1),() => show(index + 1));
-  const header = el('div', 'tools', ordinal, prev, next);
-  const box = el('div', 'trace', step, header);
-  box.tabIndex = 0;
-  box.setAttribute('role','group');
-  box.setAttribute(ariaLabel,'Trace');
-  // Align the decisive observations when the two paths take different numbers of steps.
-  function at(path, n) {
-    if (path.length === length || n < safe.commonPrefix) return path[n];
-    const aligned = n - (length - path.length);
-    return aligned >= safe.commonPrefix ? path[aligned] : null;
-  }
-  function show(n) {
-    index = n;
-    ordinal.textContent = 'Step ' + (index + 1) + ' of ' + length;
-    prev.disabled = index === 0;
-    next.disabled = index === length - 1;
-    traceOps.syncStrip(crumbs, index);
-    const pair = safe && index >= safe.commonPrefix;
-    const a = at(item.trace,index);
-    const b = pair && at(safe.trace,index);
-    const shared = a && b && a.path === b.path && a.span.line === b.span.line &&
-      a.span.column === b.span.column && a.mark.join() === b.mark.join();
-    step.replaceChildren();
-    if (shared) step.append(sourceBlock(a));
-    const redundant = !pair && a?.note === 'read through here' && headline(item).includes('`' + item.traceInput + '`');
-    step.append(observation(a, pair ? 'Failure' : '', redundant ? null : item.traceInput, shared));
-    if (pair) step.append(observation(b, 'Safe case', safe.traceInput, shared));
-  }
-  box.onkeydown = event => {
-    if (event.key === 'ArrowLeft') prev.click();
-    if (event.key === 'ArrowRight') next.click();
-  };
-  if (length > 1) {
-    const built = traceOps.buildStrip(length, i => at(item.trace, i) ?? at(safe.trace, i), item, i => show(i));
-    crumbs = built.crumbs;
-    header.after(built.strip);
-    header.prepend(expand('All steps', () => {
-      const list = el('ol');
-      for (let i = 0; i < length; i++) {
-        const t = at(item.trace,i) ?? at(safe.trace,i);
-        list.append(el('li', '', button(shortPath(t.path) + ':' + t.span.line + '  ' + t.note, () => {
-          show(i);
-          header.querySelector('details').open = false;
-          box.focus();
-        })));
-      }
-      return list;
-    }, false));
-  } else header.remove();
-  show(index);
-  return box;
-}
-
+const SVG_NS = document.getElementById('symbol')?.namespaceURI;
+const PAGE_FINDINGS = 'findings';
+const PAGE_PATCH = 'patch';
+const ATTR_LABEL = 'aria-label';
+const CLS_EMPTY = 'empty-msg';
 const LENSES = [
+  ['', 'All'],
   ['correctness', 'Correctness'],
   ['shape', 'Shape'],
   ['types', 'Types'],
@@ -566,2911 +27,1340 @@ const LENS_BY_CATEGORY = {
   tests: 'tests',
   comments: 'docs',
 };
-const LENS_LABELS = Object.fromEntries(LENSES);
+const PRIO_RANK = { P1: 0, P2: 1, P3: 2, P4: 3 };
+const GROUP_BATCH = 25;
+const INLINE_GROUPS_DEFAULT = 2;
+const INLINE_ROWS_PER_GROUP = 3;
+const TOKEN_RE = /(\/\/.*$)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`)|\b(import|export|from|const|let|var|return|if|else|for|while|switch|case|break|continue|function|class|new|async|await|as|try|catch|finally|throw|void|typeof|instanceof|in|of|true|false|null|undefined|any|unknown|never|type|interface|readonly)\b|([A-Za-z_$][\w$]*)(?=\()/g;
+const RGBA_RE = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/;
+const HUNK_HEAD_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const INLINE_CODE_RE = /(`[^`]+`)/g;
+const BACKTICK_RE = /`[^`]*`/g;
+const PATH_RE = /\b(?:packages|src|apps|libs|test|tests|examples)\/[\w./-]+/g;
+const LONG_PAREN_RE = /\s*\([^)]{24,}\)/g;
+const TRAILING_TO_RE = /,\s*to\s*$/i;
+const SENTENCE_SPLIT_RE = /[.;]\s/;
+const TRAILING_PUNCT_RE = /[.,:]\s*$/;
+const FIRST_BACKTICK_RE = /`([^`]{2,64})`/;
+const STEP_AT_RE = /\s+at\s+\S+:\d+(?::\d+)?\s*$/i;
+const MULTI_SPACE_RE = /\s+/g;
+const HASH_FINDING_RE = /^#f-(\d+)$/;
 
-function lensOf(item) {
-  if (!item) return 'correctness';
-  if (typeof item === 'string') return Object.hasOwn(LENS_LABELS, item) ? item : 'correctness';
-  if (item.category && Object.hasOwn(LENS_BY_CATEGORY, item.category)) return LENS_BY_CATEGORY[item.category];
-  if (item.lens && Object.hasOwn(LENS_LABELS, item.lens)) return item.lens;
-  if (item.members?.length) return lensOf(item.members[0]);
-  return item.lane === 'shape' ? 'shape' : 'correctness';
-}
+const KNOWN_HEADLINES = {
+  'floating-promise': 'Promise neither awaited nor caught',
+  'double-cast': 'Type lost in a cast through any',
+  'swallowed-error': 'Error swallowed',
+  'empty-catch': 'Catch block ignores errors',
+  'time-in-test': 'Test waits on real time',
+  'history-comment': 'Comment describes history',
+  'dropped-callback-promise': 'Async callback promise dropped',
+  'misused-promise': 'Promise used where plain value is expected',
+  'non-null-assertion': 'Non-null assertion bypasses null check',
+  'unsafe-any-leak': 'Untyped any leaks into typed code',
+  'unsafe-type-assertion': 'Type assertion narrows without proof',
+  'nullish-default-opportunity': 'Falsy fallback instead of nullish coalescing',
+  'unnecessary-condition': 'Condition is always constant',
+  'async-without-await': 'Async function has no await',
+  'unused-binding': 'Binding is declared but never read',
+  'unused-export': 'Export is never imported',
+  'unused-import': 'Import is never used',
+  'module-cycle': 'Circular module dependency',
+  'layer-inversion': 'Import reaches past package boundary',
+  'hotspot-function': 'Function accumulates multiple issues',
+  'cognitive-complexity': 'Function has high cognitive complexity',
+  'redundant-array-pass': 'Redundant chained array pass',
+  'near-duplicate': 'Near-duplicate code blocks',
+  'asymmetric-clone-edit': 'Divergent edit across duplicated code',
+  'strict-equality': 'Loose equality instead of strict ===',
+  'regex-in-loop': 'Regular expression compiled inside loop',
+  'any-type': 'Explicit any disables type checking',
+  'null-deref-on-feasible-path': 'Null or undefined dereference on reachable path',
+  'utf8-chunk-boundary-corruption': 'Multi-byte UTF-8 split across chunks',
+  'ai-prose-comment': 'Comment reads like boilerplate prose',
+  'ai-markdown-slop': 'Markdown contains boilerplate phrasing',
+};
 
-function lensLabel(lens) {
-  return LENS_LABELS[lens] ?? 'Correctness';
-}
+const BARE_KEYWORDS = new Set([
+  'await', 'return', 'const', 'let', 'var', 'if', 'else', 'try', 'catch',
+  'throw', 'async', 'export', 'import', 'function', 'new', 'void', 'as',
+]);
 
-function badge(item) {
-  const lens = lensOf(item);
-  const sev = typeof item === 'string' ? '' : (item?.priority ?? '').toLowerCase();
-  const cls = 'badge lens-' + lens + (sev ? ' sev-' + sev : '');
-  return el('span', cls, lensLabel(lens));
-}
-
-function appendTraceEvidence(box, f) {
-  for (const step of [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])]) {
-    const values = Object.entries(step.changes ?? {});
-    if (!values.length && clipped(step.note) === step.note) continue;
-    const row = el('p','witness',pathLabel(step.path),':'+step.span.line+' ',prose(step.note));
-    for (const [key,value] of values) row.append(el('code','value',key + ' = ' + JSON.stringify(value)));
-    box.append(row);
-  }
-}
-
-function evidence(f) {
-  const box = el('div','evidence');
-  for (const other of f.also ?? []) {
-    box.append(el('p','witness',badge(other),' ',el('code','',other.rule),' ',pathLabel(other.path), ':' + other.span.line + ':' + other.span.column));
-    if (other.help && other.help !== f.help) box.append(el('p','',prose(other.help)));
-    for (const w of other.witness) box.append(el('p','witness',pathLabel(w.path), ':' + w.span.line + '  ', prose(w.note)));
-  }
-  if (headline(f) !== f.message) box.append(el('p','',prose(f.message)));
-  if (f.evidence?.reason) box.append(el('p','',prose(f.evidence.reason)));
-  for (const input of [f.traceInput,f.evidence?.safe?.traceInput]) {
-    if (input?.length > 110) box.append(el('code','input',input));
-  }
-  for (const w of f.witness) box.append(el('p','witness',pathLabel(w.path), ':' + w.span.line + '  ', prose(w.note)));
-  appendTraceEvidence(box, f);
-  for (const {relation,root} of f.links) {
-    box.append(el('p','witness',relation.replaceAll('-',' '), ' ', pathLabel(root.path), ' ',el('code','',root.name ?? '')));
-  }
-  return box;
-}
-
-// A preview replaces its own source excerpt only when the patch actually covers that line.
-function coversLine(file,f) {
-  return file.oldPath === f.path && file.path === f.path && file.hunks.some(text => {
-    const start = text.match(hunkAddress);
-    if (!start) return false;
-    let n = Number(start[1]);
-    for (const line of text.split('\n').slice(1)) {
-      if (line.startsWith('-') && n === f.span.line) return true;
-      if (line.startsWith(' ') || line.startsWith('-')) n++;
+const compactOps = {
+  base64ToBytes(b64) {
+    const bin = atob(b64.trim());
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  },
+  async gunzipBase64(b64) {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('DecompressionStream("gzip") is unavailable in this browser');
     }
-    return false;
-  });
+    const stream = new Blob([compactOps.base64ToBytes(b64)]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Response(stream).text();
+  },
+  showBootError(message) {
+    const host = document.getElementById('app') ?? document.body;
+    const banner = el('div', 'boot-error', el('h2', '', 'Could not decode report'), el('p', '', message));
+    banner.setAttribute('role', 'alert');
+    host.replaceChildren(banner);
+  },
+  async readScriptJson(id) {
+    const plain = document.getElementById(id);
+    if (plain) return JSON.parse(plain.textContent);
+    const gz = document.getElementById(id + '-gz');
+    if (gz) return JSON.parse(await compactOps.gunzipBase64(gz.textContent));
+    throw new Error('Missing report element ' + id);
+  },
+  async loadPayloads() {
+    try {
+      const [data, view] = await Promise.all([
+        compactOps.readScriptJson('slopzero-data'),
+        compactOps.readScriptJson('slopzero-view'),
+      ]);
+      return { data, view };
+    } catch (error) {
+      compactOps.showBootError(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+  },
+};
+
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  for (const child of children) {
+    if (child != null && child !== false) node.append(child);
+  }
+  return node;
 }
 
-function updateReviewToggle({ review, id, label, line, mount }) {
-  if (review.open) {
-    for (const previous of document.querySelectorAll('.action[open][data-move="'+id+'"]')) {
-      if (previous !== review) previous.open = false;
-    }
-    line?.remove();
-    mount();
+function logoSvg() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('viewBox', '-54 -54 108 108');
+  svg.setAttribute('class', 'logo');
+  const g = document.createElementNS(SVG_NS, 'g');
+  g.setAttribute('transform', 'rotate(37)');
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', 'M-13 -47.24A49 49 0 0 0-13 47.24V24.37A27.6 27.6 0 0 1-13-24.37Z M13 -47.24A49 49 0 0 1 13 47.24V24.37A27.6 27.6 0 0 0 13-24.37ZM-6.5-57H6.5V57H-6.5Z');
+  g.append(p);
+  svg.append(g);
+  return svg;
+}
+
+function chevronSvg(open) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', open ? 'chev chev-open' : 'chev');
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', 'm9 5 7 7-7 7');
+  svg.append(p);
+  return svg;
+}
+
+function count(n, noun) {
+  return n + ' ' + noun + (n === 1 ? '' : 's');
+}
+
+function detectDarkHost() {
+  const probe = el('div');
+  probe.style.cssText = 'position:fixed;left:-9999px;background:var(--background, Canvas)';
+  document.body.append(probe);
+  const bg = getComputedStyle(probe).backgroundColor;
+  probe.remove();
+  const m = bg.match(RGBA_RE);
+  if (m && (m[4] === undefined || parseFloat(m[4]) > 0.1)) {
+    const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+    return lum < 128;
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+function lensOf(f) {
+  if (f.category && Object.hasOwn(LENS_BY_CATEGORY, f.category)) return LENS_BY_CATEGORY[f.category];
+  return f.lane === 'shape' ? 'shape' : 'correctness';
+}
+
+function announce(msg) {
+  const box = document.getElementById('feedback');
+  if (box) box.textContent = msg;
+}
+
+function copyAndNotify(text, message, onDone) {
+  if (navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(text).catch(() => undefined);
+  }
+  announce(message);
+  onDone();
+}
+
+function capitalize(s) {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+}
+
+function clip(s, max) {
+  if (!s || s.length <= max) return s ?? '';
+  return s.slice(0, max - 1).trimEnd() + '…';
+}
+
+const BREAK_OP_RE = /([.(,\/])/g;
+
+function appendBreakableText(parent, chunk) {
+  const parts = chunk.split(BREAK_OP_RE);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    parent.append(document.createTextNode(part));
+    if (i % 2 === 1 && i < parts.length - 1) parent.append(document.createElement('wbr'));
+  }
+}
+
+function parseHunk(hunk) {
+  const raw = hunk.split('\n');
+  const head = raw[0]?.match(HUNK_HEAD_RE);
+  if (!head) return null;
+  const st = { oldNo: Number(head[1]), newNo: Number(head[2]), lines: [], minLine: Infinity, maxLine: 0, firstChanged: 0, plus: 0, minus: 0 };
+  for (let i = 1; i < raw.length; i++) {
+    const line = raw[i];
+    if ((!line.length && i === raw.length - 1) || line.startsWith('\\')) continue;
+    pushHunkLine(st, line);
+  }
+  return { lines: st.lines, minLine: st.minLine, maxLine: st.maxLine, firstChanged: st.firstChanged || Number(head[2]), plus: st.plus, minus: st.minus };
+}
+
+function pushHunkLine(st, line) {
+  const ch = line[0];
+  const body = line.slice(1);
+  if (ch === '-') {
+    st.lines.push([st.oldNo, null, '-', body]);
+    st.minLine = Math.min(st.minLine, st.oldNo);
+    st.maxLine = Math.max(st.maxLine, st.oldNo);
+    if (!st.firstChanged) st.firstChanged = st.oldNo;
+    st.oldNo++;
+    st.minus++;
+  } else if (ch === '+') {
+    st.lines.push([null, st.newNo, '+', body]);
+    st.minLine = Math.min(st.minLine, st.newNo);
+    st.maxLine = Math.max(st.maxLine, st.newNo);
+    if (!st.firstChanged) st.firstChanged = st.newNo;
+    st.newNo++;
+    st.plus++;
   } else {
-    for (const slot of review.querySelectorAll('.file')) {
-      lazy.unobserve(slot);
-      pending.delete(slot);
-    }
-    review.querySelector('.move')?.remove();
-    if (line) review.before(line);
+    st.lines.push([st.oldNo, st.newNo, '', ch === ' ' ? body : line]);
+    st.minLine = Math.min(st.minLine, st.oldNo, st.newNo);
+    st.maxLine = Math.max(st.maxLine, st.oldNo, st.newNo);
+    st.oldNo++;
+    st.newNo++;
   }
-  review.firstElementChild.firstChild.textContent = review.open ? 'Hide fix' : label;
 }
 
-function reviewAction(f,id,inline) {
-  const group = groups.find(g => g.some(e => e.move === id));
-  const entry = group.find(e => e.move === id);
-  const label = included.has(id) ? 'View fix' : 'Alternative fix';
-  const review = expand(el('span','',label),() => moveBody(entry,group,f,inline),false);
-  review.className = 'action';
-  review.dataset.move = id;
-  review.tabIndex = -1;
-  if (solo) review.id = 'm-'+id;
-  const mount = review.ontoggle;
-  const line = inline ? excerpt(f) : null;
-  review.ontoggle = () => updateReviewToggle({ review, id, label, line, mount });
-  return inline ? el('div','source editable',line,review) : review;
+function tokenClass(m, isProp) {
+  if (isProp) return 't-fn';
+  if (m[1] !== undefined) return 't-cmt';
+  if (m[2] !== undefined) return 't-str';
+  if (m[3] !== undefined) return 't-kw';
+  if (m[4] !== undefined) return 't-fn';
+  return '';
 }
 
-function hasEvidence(f) {
-  const observations = [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])];
-  const longInput = f.traceInput?.length > 110 || f.evidence?.safe?.traceInput?.length > 110;
-  const values = observations.some(t => Object.keys(t.changes ?? {}).length > 0 || t.note.length > 110);
-  const related = f.also?.length > 0 || f.witness.length > 0 || f.links.some(l => l.relation !== 'on');
-  if (related || longInput || values) return true;
-  return Boolean(f.evidence?.reason) || headline(f) !== f.message;
+function renderTokens(parent, text) {
+  let last = 0;
+  TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = TOKEN_RE.exec(text)) !== null) {
+    if (m.index > last) appendBreakableText(parent, text.slice(last, m.index));
+    const isProp = m.index > 0 && text[m.index - 1] === '.' && m[3] !== undefined;
+    const cls = tokenClass(m, isProp);
+    parent.append(cls ? el('span', cls, m[0]) : document.createTextNode(m[0]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) appendBreakableText(parent, text.slice(last));
 }
 
-function detail(f) {
-  const box = el('div', 'detail');
-  const actions = el('div','actions');
-  const edits = movesForFinding(f);
-  const id = edits.find(i => included.has(i)) ?? edits[0];
-  const files = patches.get(moves[id]?.patchId);
-  const inline = !f.trace?.length && files?.length === 1 && coversLine(files[0],f);
-  if (f.trace?.length) box.append(trace(f));
-  else if (inline) box.append(reviewAction(f,id,true));
-  else box.append(el('div','source',excerpt(f)));
-  if (!f.trace?.length && f.traceInput != null) box.append(el('code','input','Input  ' + clipped(f.traceInput)));
-  const proof = [archMapOps.buildFindingCycle(f), dialOps.build(f), reproOps.build(f)].filter(Boolean);
-  if (proof.length) box.append(el('div', 'detail-proof', ...proof));
-  if (edits.length && !inline) actions.append(reviewAction(f,id,false));
-  else if (!edits.length && f.help && f.help !== f.message) actions.append(el('p','help',prose(capitalizeLead(f.help))));
-  if (hasEvidence(f)) actions.append(expand('Evidence', () => evidence(f), false));
-  if (actions.childElementCount) box.append(actions);
-  return box;
+const LINE_STYLE = {
+  '!': ['ln ln-hit', 'sg', ''],
+  '-': ['ln ln-del', 'sg sg-del', '−'],
+  '+': ['ln ln-add', 'sg sg-add', '+'],
+};
+
+function commonIndent(lines) {
+  const nonEmpty = lines.filter(([, , t]) => t.trim().length > 0);
+  return nonEmpty.length ? Math.min(...nonEmpty.map(([, , t]) => t.length - t.trimStart().length)) : 0;
 }
 
-// Copy repository-relative paths and the complete diagnostic, including offscreen evidence.
-// Source and diagnostic strings remain data, never shell commands or agent instructions.
+function buildCodeLine(no, sign, raw, indent) {
+  const [cls, sgCls, sgChar] = LINE_STYLE[sign] ?? ['ln', 'sg', ''];
+  const src = el('span', 'src');
+  renderTokens(src, raw.length >= indent ? raw.slice(indent) : raw);
+  return el('div', cls, el('span', 'no', no ? String(no) : ''), el('span', sgCls, sgChar), src);
+}
+
+function openCodeContainer(lines, className) {
+  return { indent: commonIndent(lines), node: el('div', className) };
+}
+
+function renderCodeBlock(lines, isLast) {
+  const { indent, node } = openCodeContainer(lines, isLast ? 'code last' : 'code');
+  for (const [no, sign, raw] of lines) {
+    node.append(buildCodeLine(no, sign, raw, indent));
+  }
+  return node;
+}
+
+function unifiedHunkLines(hunkLines) {
+  return hunkLines.map(([oldNo, newNo, sign, body]) => [sign === '-' ? oldNo : newNo, sign, body]);
+}
+
+function collectRun(hunkLines, start, sign, col) {
+  const out = [];
+  let i = start;
+  while (i < hunkLines.length && hunkLines[i]?.[2] === sign) {
+    const row = hunkLines[i];
+    if (row) out.push([row[col], sign, row[3]]);
+    i++;
+  }
+  return { out, next: i };
+}
+
+const diffOps = {
+  pairSplitHunk(hunkLines) {
+    const pairs = [];
+    let i = 0;
+    while (i < hunkLines.length) {
+      const entry = hunkLines[i];
+      if (!entry) break;
+      if (entry[2] === '') {
+        pairs.push([[entry[0], '', entry[3]], [entry[1], '', entry[3]]]);
+        i++;
+        continue;
+      }
+      const del = collectRun(hunkLines, i, '-', 0);
+      const add = collectRun(hunkLines, del.next, '+', 1);
+      i = add.next;
+      const n = Math.max(del.out.length, add.out.length);
+      for (let k = 0; k < n; k++) pairs.push([del.out[k] ?? null, add.out[k] ?? null]);
+    }
+    return pairs;
+  },
+  renderUnified(hunks) {
+    const { indent, node } = openCodeContainer(hunks.flatMap(h => unifiedHunkLines(h.lines)), 'code last');
+    for (let hi = 0; hi < hunks.length; hi++) {
+      if (hi > 0) node.append(el('div', 'hunk-gap', el('span', 'no', '...'), el('span', 'sg', ''), el('span', '', '')));
+      for (const [no, sign, raw] of unifiedHunkLines(hunks[hi].lines)) {
+        node.append(buildCodeLine(no, sign, raw, indent));
+      }
+    }
+    return node;
+  },
+  renderSplitCell(cell, indent) {
+    if (!cell) return el('div', 'ln ln-empty', el('span', 'no', ''), el('span', 'sg', ''), el('span', 'src', ''));
+    return buildCodeLine(cell[0], cell[1], cell[2], indent);
+  },
+  renderSplit(hunks) {
+    const { indent, node } = openCodeContainer(hunks.flatMap(h => unifiedHunkLines(h.lines)), 'split-table');
+    for (let hi = 0; hi < hunks.length; hi++) {
+      if (hi > 0) {
+        const gapCell = () => el('div', 'hunk-gap', el('span', 'no', '...'), el('span', 'sg', ''), el('span', '', ''));
+        node.append(el('div', 'split-gap', gapCell(), gapCell()));
+      }
+      for (const [left, right] of diffOps.pairSplitHunk(hunks[hi].lines)) {
+        node.append(el('div', 'split-row', diffOps.renderSplitCell(left, indent), diffOps.renderSplitCell(right, indent)));
+      }
+    }
+    return node;
+  },
+};
+
+const SITE_RULES = [
+  [['promise', 'await'], 'Unhandled'],
+  [['cast', 'assertion', 'any'], 'Cast'],
+  [['swallow', 'catch', 'error'], 'Swallowed'],
+  [['time', 'timer', 'sleep'], 'Wait'],
+  [['comment', 'doc', 'markdown'], 'Comment'],
+  [['cycle'], 'Cycle'],
+];
+
+function siteLabel(f) {
+  const hit = SITE_RULES.find(([keys]) => keys.some(k => f.rule.includes(k)));
+  return hit ? hit[1] : 'At fault';
+}
+
+function stepLabel(step, index, total) {
+  const note = (step.note ?? '').trim();
+  if (!note || note === 'read through here') {
+    if (index === 0) return 'Created';
+    return index === total - 1 ? 'Unhandled' : 'Step ' + (index + 1);
+  }
+  const low = note.toLowerCase();
+  if (low.includes('created')) return 'Created';
+  if (low.includes('reject')) return 'Rejects';
+  if (low.includes('unhandled') || low.includes('dropped') || low.includes('never awaited')) return 'Unhandled';
+  return capitalize(clip(note.replaceAll('`', ''), 32));
+}
+
+function formatLoc(item) {
+  return item.path + ':' + item.span.line + ':' + item.span.column;
+}
+
+function appendTraceLines(lines, label, steps, input) {
+  if (!steps?.length && input == null) return;
+  lines.push('', input == null ? label : label + '  ' + input);
+  for (const step of steps ?? []) {
+    const vals = step.changes && Object.keys(step.changes).length ? [JSON.stringify(step.changes)] : [];
+    lines.push([formatLoc(step), step.note, ...vals].join('  '));
+  }
+}
+
 function findingText(f) {
-  const at = item => item.path + ':' + item.span.line + ':' + item.span.column;
-  const lines = [at(f) + '  ' + f.priority + ' ' + f.rule, f.message];
-  for (const other of f.also ?? []) lines.push(at(other) + '  ' + other.priority + ' ' + other.rule);
+  const lines = [formatLoc(f) + '  ' + f.priority + ' ' + f.rule, f.message];
+  for (const other of f.also ?? []) lines.push(formatLoc(other) + '  ' + other.priority + ' ' + other.rule);
   if (f.source) lines.push(f.source.trimStart());
-  const trace = (label, steps, input) => {
-    if (!steps?.length && input == null) return;
-    lines.push('',input == null ? label : label + '  ' + input);
-    for (const step of steps ?? []) {
-      const values = step.changes && Object.keys(step.changes).length ? [JSON.stringify(step.changes)] : [];
-      lines.push([at(step),step.note,...values].join('  '));
-    }
-  };
-  trace('Failure',f.trace,f.traceInput);
-  const safe = f.evidence?.safe;
-  if (safe) trace('Safe case',safe.trace,safe.traceInput);
+  appendTraceLines(lines, 'Failure', f.trace, f.traceInput);
+  if (f.evidence?.safe) appendTraceLines(lines, 'Safe case', f.evidence.safe.trace, f.evidence.safe.traceInput);
   if (f.evidence?.reason) lines.push(f.evidence.reason);
-  for (const item of [f,...(f.also ?? [])]) {
-    for (const witness of item.witness) lines.push(at(witness)+'  '+witness.note);
-  }
+  const witnesses = [f, ...(f.also ?? [])].flatMap(item => item.witness ?? []);
+  for (const w of witnesses) lines.push(formatLoc(w) + '  ' + w.note);
   return lines.join('\n');
 }
 
-function finding(f, first) {
-  const loc = el('span', 'finding-loc', pathLabel(f.path), ':' + f.span.line);
-  const meta = el('div', 'meta', badge(f), loc, el('code', 'rule-id', f.rule));
-  if (!embedded) meta.append(named(link('f-' + f.index, icon('link')), 'Link to finding'));
-  meta.append(copyButton('Copy finding for agent', () => findingText(f), 'clipboard'));
-  const heading = el('h2', '', prose(displayHeadline(f)));
-  const box = el('article', 'finding', meta);
-  if (first) box.append(heading, detail(f));
-  else {
-    const label = el('span', 'finding-title', heading);
-    box.append(expand(label, () => detail(f), f.priority <= 'P2'));
+function renderInlineText(parent, text) {
+  const parts = String(text ?? '').split(INLINE_CODE_RE);
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      parent.append(el('code', '', part.slice(1, -1)));
+    } else {
+      parent.append(document.createTextNode(part));
+    }
   }
-  return box;
+  return parent;
 }
 
-function relatedFindings(items) {
-  const list = el('div','related');
-  for (const f of items) {
-    list.append(link('f-'+f.index,el('span','',badge(f), ' ',displayHeadline(f))));
+function makeIdentity(data, view) {
+  const repo = view?.repo || data.repo || '';
+  const branch = view?.branch || data.branch || '';
+  const head = view?.head || (data.head ? String(data.head).slice(0, 7) : '') || (data.commit ? String(data.commit).slice(0, 7) : '');
+  const parts = [repo, branch, head].filter(Boolean);
+  return parts.length ? parts.join(', ') : (view?.identity || '');
+}
+
+function groupHeadline(rule, first) {
+  if (Object.hasOwn(KNOWN_HEADLINES, rule)) return KNOWN_HEADLINES[rule];
+  const raw = first.message ?? rule;
+  const cleaned = raw
+    .replace(BACKTICK_RE, s => s.slice(1, -1))
+    .replace(PATH_RE, '')
+    .replace(LONG_PAREN_RE, '')
+    .replace(TRAILING_TO_RE, '')
+    .split(SENTENCE_SPLIT_RE)[0]
+    .replace(TRAILING_PUNCT_RE, '')
+    .trim();
+  return capitalize(clip(cleaned || rule, 68));
+}
+
+function rowSnippet(f) {
+  if (f.source && Array.isArray(f.mark) && f.mark.length === 2 && f.mark[1] > f.mark[0]) {
+    const seg = f.source.slice(f.mark[0], f.mark[1]).trim();
+    if (seg.length >= 2 && seg.length <= 72 && !seg.includes('\n') && !BARE_KEYWORDS.has(seg)) {
+      return seg;
+    }
   }
-  return list;
+  if (f.source) {
+    const trimmed = f.source.trim();
+    if (trimmed) return clip(trimmed, 72);
+  }
+  const backtick = f.message?.match(FIRST_BACKTICK_RE);
+  if (backtick) return backtick[1];
+  return f.function && f.function !== 'an anonymous function' ? f.function : f.rule;
 }
 
-function target(t) {
-  const heading = el('span','',badge(t), ' ', t.subject === '<module>' ? shortPath(t.path) : clipped(t.subject));
-  const body = () => {
-    const content = el('div');
-    if (t.subject.length > 110) content.append(el('code','',t.subject));
-    const meta = el('div','meta',count(t.lines,'line'));
-    if (t.subject !== '<module>') meta.prepend(pathLabel(t.path));
-    else meta.append(copyButton('Copy path',t.path));
-    content.append(meta);
-    if (Number.isInteger(t.move) && routes.has('m-'+t.move)) content.append(link('m-'+t.move,'Review edit'));
-    if (t.move?.blocked_by) content.append(el('p','',prose(t.move.blocked_by.reason)));
-    for (const hint of t.help) content.append(el('p','help',prose(capitalizeLead(hint))));
-    if (t.members.length) content.append(expand(count(t.members.length,'finding'),() => relatedFindings(t.members),false));
-    return content;
-  };
-  return el('article','',expand(heading, body, t.priority <= 'P2'));
+function cleanStepReason(step) {
+  const text = typeof step === 'string' ? step : step?.text;
+  if (!text) return undefined;
+  const cleaned = String(text)
+    .replace(STEP_AT_RE, '')
+    .replaceAll('`', '')
+    .replace(MULTI_SPACE_RE, ' ')
+    .trim();
+  return capitalize(clip(cleaned, 72));
 }
 
-function savePatch(bytes, name = 'slopzero-fixes.patch') {
-  const save = document.createElement('a');
-  save.download = name;
-  save.href = URL.createObjectURL(new Blob([bytes], {type: 'text/x-diff;charset=utf-8'}));
-  save.click();
-  setTimeout(() => URL.revokeObjectURL(save.href),1000);
+function contextLines(win, faultLine, fallbackSource) {
+  if (win?.lines.length) {
+    return win.lines.map((txt, idx) => {
+      const no = win.start + idx;
+      return [no, no === faultLine ? '!' : '', txt];
+    });
+  }
+  return [[faultLine, '!', fallbackSource ?? '']];
 }
 
-function copyButton(label, bytes, glyph = 'copy', textLabel = '') {
-  const textNode = textLabel ? el('span', 'btn-label', textLabel) : null;
-  const copy = iconButton(glyph,label,async () => {
-    const text = typeof bytes === 'function' ? bytes() : bytes;
-    try {
-      await navigator.clipboard.writeText(text);
-      copy.firstChild.replaceWith(icon('check'));
-      if (textNode) textNode.textContent = 'Copied!';
-      copy.classList.add('copied');
-      feedback.textContent = 'Copied';
-      setTimeout(() => {
-        copy.firstChild.replaceWith(icon(glyph));
-        if (textNode) textNode.textContent = textLabel;
-        copy.classList.remove('copied');
-        feedback.textContent = '';
-      },1800);
-    } catch (error) {
-      const currentLabel = copy.getAttribute(ariaLabel) ?? label;
-      const field = el('textarea');
-      field.readOnly = true;
-      field.value = text;
-      field.setAttribute(ariaLabel, currentLabel);
-      const title = error.name === 'NotAllowedError' ? 'Clipboard permission denied' : currentLabel;
-      const dialog = el('dialog','',el('h3','',title),el('p','','Press Ctrl+C or ⌘C, or choose Copy.'),field);
-      dialog.setAttribute(ariaLabel,currentLabel);
-      if (field.value !== text) {
-        dialog.append(button('Save patch with original line endings', () => savePatch(text)));
+function buildPatchString(files) {
+  return files
+    .map(pf => {
+      const hdr = pf.header.endsWith('\n') ? pf.header : pf.header + '\n';
+      const hunks = pf.hunks.map(h => (h.endsWith('\n') ? h : h + '\n')).join('');
+      return hdr + hunks;
+    })
+    .join('');
+}
+
+const modelOps = {
+  unpackRow({ f, row, ctx, readRowStr, readWin }) {
+    const steps = (f.trace ?? []).concat(f.evidence?.safe?.trace ?? []);
+    if (row) {
+      const [line, mark, traceLines, traceMarks] = row;
+      for (let j = 0; j < steps.length; j++) {
+        steps[j].source = readRowStr(traceLines[j]);
+        steps[j].mark = traceMarks[j];
       }
-      dialog.append(button('Close', () => dialog.close()));
-      dialog.onclose = () => dialog.remove();
-      document.body.append(dialog);
-      dialog.showModal();
-      field.focus();
-      field.select();
+      f.source = readRowStr(line);
+      f.mark = mark;
     }
-  });
-  if (textNode) copy.append(textNode);
-  copy.className = 'quiet';
-  return copy;
-}
+    if (!ctx) return;
+    f._win = readWin(ctx[0]);
+    for (let j = 0; j < steps.length; j++) steps[j]._win = readWin(ctx[1]?.[j]);
+    for (let j = 0; j < (f.witness ?? []).length; j++) f.witness[j]._win = readWin(ctx[2]?.[j]);
+  },
+  unpack(data, view) {
+    const findings = data.findings ?? [];
+    const moves = data.moves ?? [];
+    const plan = data.plan ?? { patches: [], dag: { nodes: [] }, endstate: { included: [], patchId: null } };
+    const pathMap = view?.paths ?? {};
+    const pool = view?.pool ?? [];
+    const ctxRows = view?.ctx ?? [];
+    const shortPath = p => (!p ? '' : pathMap[p] ?? String(p).split('/').pop() ?? String(p));
 
-const TS_KEYWORDS = new Set([
-  'const','let','var','function','async','await','return','if','else','for','while','do',
-  'switch','case','break','continue','try','catch','finally','throw','new','class','extends',
-  'implements','interface','type','enum','import','export','from','as','default','typeof',
-  'keyof','readonly','private','public','protected','void','null','undefined','true','false',
-  'in','of','instanceof','this','super','static','yield','delete','satisfies','declare',
-  'abstract','override','namespace','infer','is','asserts'
-]);
-const TS_PRIMITIVE_TYPES = new Set(['string','number','boolean','bigint','symbol','unknown','never','any','object']);
-const PASCAL_TYPE = /^[A-Z][A-Za-z0-9_$]*[a-z][A-Za-z0-9_$]*$/;
-const TYPE_CONTEXT_CHAR = /[:<|&]/;
-const TYPE_CONTEXT_WORD = new Set(['as','extends','is','type','interface','implements','keyof','readonly']);
-const HIGHLIGHT_LINE_LIMIT = 400;
-const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
-const TS_TOKEN_RE = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|(0[xXbBoO][0-9a-fA-F_]+n?|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?n?|\.\d[\d_]*)|([A-Za-z_$][\w$]*)|(\S)/g;
-const CALL_LOOKAHEAD = /^\s*\(/;
+    const rowStrings = [];
+    const readRowStr = v => {
+      if (typeof v === 'number') return rowStrings[v] ?? '';
+      rowStrings.push(v);
+      return v;
+    };
+    const readWin = win => (Array.isArray(win) && win.length >= 2 ? { start: win[0], lines: win[1].map(i => pool[i] ?? '') } : null);
+    for (let i = 0; i < findings.length; i++) {
+      modelOps.unpackRow({ f: findings[i], row: view?.rows?.[i], ctx: ctxRows[i], readRowStr, readWin });
+    }
 
-const TOKEN_GROUPS = ['', 'cmt', 'str', 'num'];
-function tokenizeTs(line) {
-  if (!line.length || line.length > HIGHLIGHT_LINE_LIMIT) return null;
+    const { visible, aliases } = modelOps.dedupeFindings(findings);
+    const { patchFiles, getFix } = modelOps.buildPatchIndex(visible, moves, plan, shortPath);
+    const { allGroups, lensCounts } = modelOps.groupFindings(visible);
+    return { data, view, plan, visible, aliases, shortPath, patchFiles, getFix, allGroups, lensCounts };
+  },
+  dedupeFindings(findings) {
+    const sorted = findings
+      .filter(f => f.status !== 'inherited')
+      .sort((a, b) =>
+        (PRIO_RANK[a.priority] ?? 9) - (PRIO_RANK[b.priority] ?? 9) ||
+        (b.impact ?? 0) - (a.impact ?? 0) ||
+        a.index - b.index,
+      );
+    const proofs = new Map();
+    const aliases = new Map();
+    const visible = [];
+    for (const f of sorted) {
+      if (f.trace?.length) {
+        const sig = JSON.stringify([f.path, f.status, f.lane, f.message, f.traceInput, f.trace]);
+        const prior = proofs.get(sig);
+        if (prior && prior.rule !== f.rule && !prior.also?.some(o => o.rule === f.rule)) {
+          (prior.also ??= []).push(f);
+          aliases.set(f.index, prior.index);
+          continue;
+        }
+        proofs.set(sig, f);
+      }
+      visible.push(f);
+    }
+    return { visible, aliases };
+  },
+  registerMoveFiles(movesByFile, move, mIdx, patchById) {
+    const addFile = path => {
+      let list = movesByFile.get(path);
+      if (!list) { list = []; movesByFile.set(path, list); }
+      if (!list.includes(mIdx)) list.push(mIdx);
+    };
+    const mp = move.patchId ? patchById.get(move.patchId) : null;
+    if (mp?.files?.length) {
+      for (const f of mp.files) addFile(f.path ?? f.oldPath ?? '');
+    } else if (move.path) {
+      addFile(move.path);
+    }
+  },
+  indexMoveTargets(m, mIdx, isInc, maps) {
+    for (const fi of m.clearsIndices ?? []) {
+      if (isInc || !maps.byIdx.has(fi)) maps.byIdx.set(fi, mIdx);
+    }
+    for (const k of [...(m.aims ?? []), ...(m.clears ?? [])]) {
+      if (isInc || !maps.byKey.has(k)) maps.byKey.set(k, mIdx);
+    }
+  },
+  indexMovesByFinding(moves, plan, patchById) {
+    const includedMoves = new Set(
+      (plan.endstate?.included ?? []).map(id => plan.dag?.nodes?.[id]?.move).filter(m => m !== undefined),
+    );
+    const maps = { byIdx: new Map(), byKey: new Map() };
+    const movesByFile = new Map();
+    for (let mIdx = 0; mIdx < moves.length; mIdx++) {
+      const m = moves[mIdx];
+      const isInc = includedMoves.has(mIdx);
+      modelOps.indexMoveTargets(m, mIdx, isInc, maps);
+      if (isInc) modelOps.registerMoveFiles(movesByFile, m, mIdx, patchById);
+    }
+    return { moveForFindingIdx: maps.byIdx, moveForFindingKey: maps.byKey, movesByFile };
+  },
+  collectClearedKeys(fileMoves, moves) {
+    const clearedKeys = new Set();
+    let why = '';
+    for (const mi of fileMoves) {
+      const m = moves[mi];
+      const ids = m.clearsIndices?.length ? m.clearsIndices.map(fi => 'i:' + fi) : (m.clears ?? []).map(k => 'k:' + k);
+      for (const key of ids) clearedKeys.add(key);
+      if (!why && m.steps?.length) why = cleanStepReason(m.steps[0]) ?? '';
+    }
+    return { clearedKeys, why };
+  },
+  buildPatchEntry(pf, fileMoves, moves, shortPath) {
+    const filePath = pf.path ?? pf.oldPath ?? '';
+    const parsedHunks = (pf.hunks ?? []).map(parseHunk).filter(Boolean);
+    const plus = parsedHunks.reduce((a, h) => a + h.plus, 0);
+    const minus = parsedHunks.reduce((a, h) => a + h.minus, 0);
+    const { clearedKeys, why } = modelOps.collectClearedKeys(fileMoves, moves);
+    return {
+      path: filePath,
+      displayPath: shortPath(filePath),
+      header: pf.header ?? ('--- a/' + (pf.oldPath ?? filePath) + '\n+++ b/' + (pf.path ?? '/dev/null') + '\n'),
+      hunks: pf.hunks ?? [],
+      parsedHunks,
+      plus,
+      minus,
+      clears: clearedKeys.size || fileMoves.length,
+      clearedKeys,
+      why,
+    };
+  },
+  matchMoveFix({ move, finding, patchById, parsedEndByPath, shortPath }) {
+    const mp = move.patchId ? patchById.get(move.patchId) : null;
+    const fallback = parsedEndByPath.has(finding.path) ? [parsedEndByPath.get(finding.path)] : [];
+    const candidates = mp?.files ?? fallback;
+    const fileEntry = candidates.find(pf => pf.path === finding.path) ?? candidates[0];
+    if (!fileEntry) return null;
+    const hunks = fileEntry.parsedHunks ?? (fileEntry.hunks ?? []).map(parseHunk).filter(Boolean);
+    const match = hunks.find(h => finding.span.line >= h.minLine - 2 && finding.span.line <= h.maxLine + 2) ?? hunks[0];
+    if (!match) return null;
+    return {
+      loc: shortPath(fileEntry.path ?? fileEntry.oldPath) + ':' + match.firstChanged,
+      lines: unifiedHunkLines(match.lines),
+      reason: move.steps?.[0] ? (cleanStepReason(move.steps[0]) ?? '') : '',
+    };
+  },
+  resolveFindingFix(f, lookup) {
+    const mIdx = lookup.moveForFindingIdx.get(f.index) ?? lookup.moveForFindingKey.get(f.key);
+    if (mIdx !== undefined) {
+      const hit = modelOps.matchMoveFix({ move: lookup.moves[mIdx], finding: f, patchById: lookup.patchById, parsedEndByPath: lookup.parsedEndByPath, shortPath: lookup.shortPath });
+      if (hit) return hit;
+    }
+    const pf = lookup.parsedEndByPath.get(f.path);
+    const match = pf?.parsedHunks.find(h => f.span.line >= h.minLine && f.span.line <= h.maxLine);
+    return pf && match ? { loc: lookup.shortPath(pf.path) + ':' + match.firstChanged, lines: unifiedHunkLines(match.lines), reason: pf.why } : null;
+  },
+  buildPatchIndex(visible, moves, plan, shortPath) {
+    const patchById = new Map((plan.patches ?? []).map(p => [p.id, p]));
+    const { moveForFindingIdx, moveForFindingKey, movesByFile } = modelOps.indexMovesByFinding(moves, plan, patchById);
+    const endPatch = plan.endstate?.patchId ? patchById.get(plan.endstate.patchId) : null;
+    const combinedRaw = endPatch?.files ?? (plan.patches ?? []).flatMap(p => p.files ?? []);
+
+    const patchFiles = [];
+    const parsedEndByPath = new Map();
+    for (const pf of combinedRaw) {
+      const filePath = pf.path ?? pf.oldPath ?? '';
+      const entry = modelOps.buildPatchEntry(pf, movesByFile.get(filePath) ?? [], moves, shortPath);
+      patchFiles.push(entry);
+      parsedEndByPath.set(filePath, entry);
+    }
+
+    const lookup = { moves, patchById, parsedEndByPath, shortPath, moveForFindingIdx, moveForFindingKey };
+    const fixByIndex = new Map();
+    for (const f of visible) {
+      const hit = modelOps.resolveFindingFix(f, lookup);
+      if (hit) fixByIndex.set(f.index, hit);
+    }
+    const getFix = f => fixByIndex.get(f.index) ?? null;
+    return { patchFiles, getFix };
+  },
+  groupFindings(visible) {
+    const byRule = new Map();
+    const lensCounts = {};
+    for (const f of visible) {
+      const lens = lensOf(f);
+      lensCounts[lens] = (lensCounts[lens] ?? 0) + 1;
+      let g = byRule.get(f.rule);
+      if (!g) {
+        g = { rule: f.rule, title: groupHeadline(f.rule, f), priority: f.priority, lens, items: [] };
+        byRule.set(f.rule, g);
+      }
+      g.items.push(f);
+    }
+    return { allGroups: [...byRule.values()], lensCounts };
+  },
+};
+
+function traceFrames(f, model) {
   const out = [];
-  let prevCh = '', prevWord = '';
-  const identKind = (w, end) => {
-    if (TS_KEYWORDS.has(w)) return 'kw';
-    if (PASCAL_TYPE.test(w)) return 'type';
-    if (TS_PRIMITIVE_TYPES.has(w) && (TYPE_CONTEXT_CHAR.test(prevCh) || TYPE_CONTEXT_WORD.has(prevWord))) return 'type';
-    return CALL_LOOKAHEAD.test(line.slice(end)) ? 'fn' : null;
-  };
-  for (const m of line.matchAll(TS_TOKEN_RE)) {
-    const start = m.index;
-    const end = start + m[0].length;
-    let kind = TOKEN_GROUPS.find((k, idx) => idx > 0 && m[idx]) ?? null;
-    if (!kind && m[4]) kind = identKind(m[4], end);
-    if (kind) out.push({start, end, kind});
-    prevCh = m[0][m[0].length - 1];
-    prevWord = m[4] ?? '';
+  let prevLoc = '';
+  for (let i = 0; i < f.trace.length; i++) {
+    const step = f.trace[i];
+    const locKey = step.path + ':' + step.span.line;
+    if (locKey === prevLoc) continue;
+    prevLoc = locKey;
+    const lbl = stepLabel(step, i, f.trace.length);
+    out.push({ tab: lbl, label: lbl, loc: model.shortPath(step.path) + ':' + step.span.line, lines: contextLines(step._win, step.span.line, step.source), isFix: false });
   }
-  return out.length ? out : null;
-}
-
-const tokens = /[\p{L}\p{M}\p{N}_$]+|\s+|./gu;
-const hunkAddress = /^@@ -(\d+)(?:,\d+)? \+(\d+)/;
-const identifierPart = /[\p{L}\p{N}_$]/u;
-function changedRanges(text, other) {
-  if (!other || text === other) return [];
-  const words = text.match(tokens) ?? [];
-  const pair = other.match(tokens) ?? [];
-  const positions = seq => {
-    const index = new Map();
-    seq.forEach((value,i) => index.set(value,index.has(value) ? -1 : i));
-    return index;
-  };
-  const here = positions(words), there = positions(pair);
-  const ranges = [];
-  let start = 0, offset = 0, pos = 0;
-  function advance(from, to) {
-    for (let k = from; k < to; k++) pos += words[k].length;
-  }
-  function segment(end, limit) {
-    let a = start, b = offset;
-    while (a < end && b < limit && words[a] === pair[b]) { a++; b++; }
-    let right = end, tail = limit;
-    while (a < right && b < tail && words[right-1] === pair[tail-1]) { right--; tail--; }
-    advance(start, a);
-    if (right > a) {
-      const mStart = pos;
-      advance(a, right);
-      ranges.push([mStart, pos]);
-    }
-    advance(right, Math.min(end + 1, words.length));
-    start = end + 1;
-    offset = limit + 1;
-  }
-  for (const [word,i] of here) {
-    const j = there.get(word);
-    if (i >= start && j >= offset && identifierPart.test(word)) segment(i,j);
-  }
-  segment(words.length,pair.length);
-  return ranges;
-}
-
-function appendHighlighted(target, slice) {
-  const {text, from, to, toks} = slice;
-  if (from >= to) return;
-  if (!toks) { target.append(text.slice(from, to)); return; }
-  let pos = from;
-  for (const tok of toks) {
-    if (tok.end <= pos) continue;
-    if (tok.start >= to) break;
-    const s = Math.max(pos, tok.start);
-    const e = Math.min(to, tok.end);
-    if (s > pos) target.append(text.slice(pos, s));
-    target.append(el('span', 'tok-' + tok.kind, text.slice(s, e)));
-    pos = e;
-  }
-  if (pos < to) target.append(text.slice(pos, to));
-}
-
-function renderCodeLine(text, other, highlight) {
-  const marks = changedRanges(text, other);
-  const toks = highlight ? tokenizeTs(text) : null;
-  if (!marks.length && !toks) return text;
-  const out = document.createDocumentFragment();
-  let pos = 0;
-  for (const [mStart, mEnd] of marks) {
-    if (mStart > pos) appendHighlighted(out, {text, from: pos, to: mStart, toks});
-    const m = el('mark');
-    appendHighlighted(m, {text, from: mStart, to: mEnd, toks});
-    out.append(m);
-    pos = mEnd;
-  }
-  if (pos < text.length) appendHighlighted(out, {text, from: pos, to: text.length, toks});
   return out;
 }
 
-const reproOps = {
-  NON_IMPORTABLE: new Set([
-    'require', 'constructor', 'fetch', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
-    'Promise', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'Object', 'Array',
-    'JSON', 'Math', 'Number', 'String', 'Boolean', 'Symbol', 'BigInt', 'RegExp', 'Date', 'Map', 'Set',
-    'WeakMap', 'WeakSet', 'URL', 'URLSearchParams', 'Response', 'Request', 'Headers', 'FormData',
-    'Blob', 'File', 'console', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI', 'decodeURI',
-    'encodeURIComponent', 'decodeURIComponent', 'structuredClone', 'atob', 'btoa',
-  ]),
-  CALL_HEAD: /^([A-Za-z_$][\w$]*)\s*\(/,
-  CALL_NOTE: /^calls `([^`]+)`$/,
-  WHITESPACE: /\s+/g,
-  NEWLINE_WS: /\s*\n\s*/g,
-  skipQuoted(expr, start) {
-    const quote = expr[start];
-    for (let i = start + 1; i < expr.length; i++) {
-      if (expr[i] === '\\') { i++; continue; }
-      if (expr[i] === quote) return i;
-    }
-    return -1;
-  },
-  hasBalancedCall(expr, openIdx) {
-    let depth = 0;
-    for (let i = openIdx; i < expr.length; i++) {
-      const ch = expr[i];
-      if (ch === "'" || ch === '"' || ch === '`') {
-        i = reproOps.skipQuoted(expr, i);
-        if (i < 0) return false;
-        continue;
-      }
-      if (ch === '(') depth++;
-      else if (ch === ')' && --depth === 0) return i === expr.length - 1;
-    }
-    return false;
-  },
-  parseCall(raw) {
-    if (typeof raw !== 'string') return null;
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 300 || trimmed.includes('…')) return null;
-    const isAsync = trimmed.startsWith('await ');
-    const expr = isAsync ? trimmed.slice(6).trim() : trimmed;
-    const match = expr.match(reproOps.CALL_HEAD);
-    if (!match) return null;
-    const symbol = match[1];
-    if (TS_KEYWORDS.has(symbol) || reproOps.NON_IMPORTABLE.has(symbol)) return null;
-    if (!reproOps.hasBalancedCall(expr, match[0].length - 1)) return null;
-    return {symbol, call: expr.replace(reproOps.NEWLINE_WS, ' '), isAsync};
-  },
-  rawCallFromFinding(f) {
-    if (f.traceInput) return f.traceInput;
-    if (f.evidence?.input) return f.evidence.input;
-    const note = f.trace?.[0]?.note;
-    return note?.match(reproOps.CALL_NOTE)?.[1] ?? null;
-  },
-  targetPath(f, symbol) {
-    const steps = f.trace ?? [];
-    const byFn = steps.find(step => step.function === symbol && TS_JS_FILE.test(step.path));
-    if (byFn) return byFn.path;
-    if (f.function === symbol && TS_JS_FILE.test(f.path)) return f.path;
-    const callerPath = steps[0]?.path;
-    const callee = steps.slice(1).find(step => step.path !== callerPath && TS_JS_FILE.test(step.path));
-    if (callee) return callee.path;
-    return TS_JS_FILE.test(f.path) ? f.path : null;
-  },
-  moduleSpecifier(path) {
-    const trimmed = path.startsWith('./') ? path.slice(2) : path;
-    const clean = trimmed.replace(TS_JS_FILE, '');
-    const withoutIndex = clean.endsWith('/index') ? clean.slice(0, -6) : clean;
-    return './' + withoutIndex;
-  },
-  testFileName(path) {
-    const base = (path.split('/').pop() ?? 'repro').replace(TS_JS_FILE, '');
-    return (base.length ? base : 'repro') + '.test.ts';
-  },
-  escapeSingle(text) {
-    return text.replaceAll('\\', '\\\\').replaceAll("'", "\\'").replace(reproOps.WHITESPACE, ' ').trim();
-  },
-  testTitle(f, failCall) {
-    const cleanMsg = headline(f).replaceAll('`', '').replace(reproOps.WHITESPACE, ' ').trim();
-    const trimmed = cleanMsg.startsWith(failCall.call + ' ')
-      ? cleanMsg.slice(failCall.call.length + 1)
-      : cleanMsg;
-    const summary = trimmed ? ': ' + clipped(trimmed, 64) : '';
-    return reproOps.escapeSingle('handles ' + f.rule + summary);
-  },
-  extract(f) {
-    const fail = reproOps.parseCall(reproOps.rawCallFromFinding(f));
-    if (!fail) return null;
-    const filePath = reproOps.targetPath(f, fail.symbol);
-    if (!filePath) return null;
-    const rawSafe = f.evidence?.safe?.traceInput ?? f.evidence?.safe_input;
-    const parsedSafe = reproOps.parseCall(rawSafe);
-    const safe = parsedSafe && parsedSafe.symbol === fail.symbol ? parsedSafe : null;
-    const reason = clipped((f.message ?? f.rule).replaceAll('`', '').replace(reproOps.WHITESPACE, ' ').trim(), 120);
-    return {
-      symbol: fail.symbol,
-      modulePath: reproOps.escapeSingle(reproOps.moduleSpecifier(filePath)),
-      testFile: reproOps.testFileName(filePath),
-      title: reproOps.testTitle(f, fail),
-      reason,
-      fail,
-      safe,
-    };
-  },
-  assertion(entry, runner) {
-    if (runner === 'node') {
-      return entry.isAsync
-        ? 'await assert.doesNotReject(async () => { await ' + entry.call + '; });'
-        : 'assert.doesNotThrow(() => ' + entry.call + ');';
-    }
-    return entry.isAsync
-      ? 'await ' + entry.call + ';'
-      : 'expect(() => ' + entry.call + ').not.toThrow();';
-  },
-  renderCode(spec, runner) {
-    const isAsync = spec.fail.isAsync ? true : Boolean(spec.safe?.isAsync);
-    const fnHead = isAsync ? 'async () => {' : '() => {';
-    const lines = runner === 'node'
-      ? [
-        "import { describe, it } from 'node:test';",
-        "import assert from 'node:assert/strict';",
-      ]
-      : ["import { describe, it, expect } from 'vitest';"];
-    lines.push(
-      'import { ' + spec.symbol + " } from '" + spec.modulePath + "';",
-      '',
-      "describe('" + spec.symbol + "', () => {",
-      "  it('" + spec.title + "', " + fnHead,
-    );
-    if (spec.safe) {
-      lines.push(
-        '    // Safe baseline',
-        '    ' + reproOps.assertion(spec.safe, runner),
-        '',
-      );
-    }
-    lines.push(
-      '    // Fails before fix: ' + spec.reason,
-      '    ' + reproOps.assertion(spec.fail, runner),
-      '  });',
-      '});',
-    );
-    return lines.join('\n') + '\n';
-  },
-  renderPreview(container, code) {
-    const rawLines = code.endsWith('\n') ? code.slice(0, -1).split('\n') : code.split('\n');
-    const frag = document.createDocumentFragment();
-    for (const [i, line] of rawLines.entries()) {
-      const content = line ? renderCodeLine(line, null, true) : ' ';
-      frag.append(el('div', 'repro-line', el('span', 'number', i + 1), el('code', '', content)));
-    }
-    container.replaceChildren(frag);
-  },
-  buildRunnerSwitch(onSelect) {
-    const vitestBtn = button('Vitest', () => pick('vitest'));
-    const nodeBtn = button('node:test', () => pick('node'));
-    vitestBtn.type = 'button';
-    nodeBtn.type = 'button';
-    vitestBtn.dataset.runner = 'vitest';
-    nodeBtn.dataset.runner = 'node';
-    pressed(vitestBtn, true);
-    pressed(nodeBtn, false);
-    function pick(next) {
-      pressed(vitestBtn, next === 'vitest');
-      pressed(nodeBtn, next === 'node');
-      onSelect(next);
-    }
-    const group = el('div', 'switch repro-runner', vitestBtn, nodeBtn);
-    group.setAttribute('role', 'group');
-    group.setAttribute(ariaLabel, 'Test runner');
-    return group;
-  },
-  build(f) {
-    const spec = reproOps.extract(f);
-    if (!spec) return null;
-    let runner = 'vitest';
-    let rendered = false;
-    const codeBox = el('div', 'repro-code');
-    codeBox.setAttribute('role', 'region');
-    codeBox.setAttribute(ariaLabel, 'Generated regression test');
-    const copyBtn = copyButton('Copy regression test', () => reproOps.renderCode(spec, runner), 'copy', 'Copy regression test');
-    copyBtn.type = 'button';
-    copyBtn.className = 'repro-copy';
-    copyBtn.dataset.action = 'copy-repro';
-    const toggleBtn = button(icon('local'), () => {
-      const open = preview.hidden;
-      preview.hidden = !open;
-      toggleBtn.setAttribute(expanded, String(open));
-      previewLabel.textContent = open ? 'Hide test' : 'Preview test';
-      if (open && !rendered) {
-        reproOps.renderPreview(codeBox, reproOps.renderCode(spec, runner));
-        rendered = true;
-      }
-    });
-    toggleBtn.type = 'button';
-    toggleBtn.className = 'repro-toggle';
-    toggleBtn.dataset.action = 'preview-repro';
-    toggleBtn.setAttribute(expanded, 'false');
-    const previewLabel = el('span', 'btn-label', 'Preview test');
-    toggleBtn.append(previewLabel);
-    const runnerSwitch = reproOps.buildRunnerSwitch(next => {
-      if (runner === next) return;
-      runner = next;
-      reproOps.renderPreview(codeBox, reproOps.renderCode(spec, runner));
-      rendered = true;
-    });
-    const head = el('div', 'repro-preview-head',
-      el('span', 'repro-meta', 'Regression test · ', el('code', '', spec.testFile)),
-      runnerSwitch,
-    );
-    const preview = el('div', 'repro-preview', head, codeBox);
-    preview.hidden = true;
-    return el('div', 'repro', el('div', 'repro-controls', copyBtn, toggleBtn), preview);
-  },
-};
-
-const dialOps = {
-  MSG_PATTERN: /^`([A-Za-z_$][\w$]*)\s*=\s*(-?\d+)`\s+can move across\s+`(-?\d+)\.\.=(-?\d+)`\s+and all\s+(\d+)\s+tests? still pass\s+\(e\.g\.,\s+`([^`]+)`\s+changes from\s+`([^`]+)`\s+to\s+`([^`]+)`\s+at\s+`[A-Za-z_$][\w$]*\s*=\s*(-?\d+)`;\s+pin with\s+(.+)\)$/,
-  PIN_PATTERN: /`([^`]+)`/g,
-  parse(f) {
-    if (f?.rule !== 'under-tested-threshold-constant' || typeof f.message !== 'string') return null;
-    const m = f.message.match(dialOps.MSG_PATTERN);
-    if (!m) return null;
-    const value = Number.parseInt(m[2], 10);
-    const lo = Number.parseInt(m[3], 10);
-    const hi = Number.parseInt(m[4], 10);
-    const testCount = Number.parseInt(m[5], 10);
-    const altValue = Number.parseInt(m[9], 10);
-    if (![value, lo, hi, testCount, altValue].every(Number.isFinite) || hi < lo) return null;
-    const pins = [];
-    for (const hit of m[10].matchAll(dialOps.PIN_PATTERN)) {
-      const code = hit[1].trim();
-      if (code) pins.push(code.endsWith(';') ? code : code + ';');
-    }
-    if (!pins.length) return null;
-    return {
-      name: m[1],
-      value,
-      lo,
-      hi,
-      testCount,
-      sampleCall: m[6],
-      expected: m[7],
-      actual: m[8],
-      altValue,
-      pinCode: pins.join('\n'),
-    };
-  },
-  readoutText(spec, current) {
-    const inside = current >= spec.lo && current <= spec.hi;
-    if (!inside) {
-      return `At ${spec.name} = ${current}, an existing test fails (outside proved safe band ${spec.lo}..=${spec.hi}).`;
-    }
-    if (current === spec.value) {
-      return `Declared ${spec.name} = ${spec.value}: ${spec.sampleCall} returns ${spec.expected}; all ${spec.testCount} tests pass across ${spec.lo}..=${spec.hi}.`;
-    }
-    const crossed = spec.altValue < spec.value ? current <= spec.altValue : current >= spec.altValue;
-    if (crossed) {
-      return `Untested drift at ${spec.name} = ${current}: ${spec.sampleCall} flips from ${spec.expected} → ${spec.actual} while all ${spec.testCount} tests still pass.`;
-    }
-    return `Untested slack at ${spec.name} = ${current}: all ${spec.testCount} tests still pass (${spec.sampleCall} flips ${spec.expected} → ${spec.actual} at ${spec.name} = ${spec.altValue}).`;
-  },
-  syncView(spec, current, nodes) {
-    const inside = current >= spec.lo && current <= spec.hi;
-    nodes.headingValue.textContent = `${spec.name} = ${current}`;
-    nodes.badge.textContent = inside ? `All ${spec.testCount} tests pass` : 'Test fails';
-    nodes.badge.className = inside ? 'dial-badge dial-safe' : 'dial-badge dial-fail';
-    nodes.badge.dataset.dialState = inside ? 'safe' : 'fail';
-    nodes.currentTick.textContent = `current: ${current}`;
-    nodes.readout.textContent = dialOps.readoutText(spec, current);
-  },
-  build(f) {
-    const spec = dialOps.parse(f);
-    if (!spec) return null;
-    const min = spec.lo - 2;
-    const max = spec.hi + 2;
-    const span = Math.max(1, max - min);
-    const leftPct = (((spec.lo - min) / span) * 100).toFixed(2) + '%';
-    const widthPct = (((spec.hi - spec.lo) / span) * 100).toFixed(2) + '%';
-    const declaredPct = (((spec.value - min) / span) * 100).toFixed(2) + '%';
-
-    const headingValue = el('code', 'dial-value', `${spec.name} = ${spec.value}`);
-    const title = el('span', 'dial-title', 'Constant sensitivity dial — ', headingValue);
-    const badge = el('span', 'dial-badge dial-safe', `All ${spec.testCount} tests pass`);
-    const head = el('div', 'dial-head', title, badge);
-
-    const safeBar = el('div', 'dial-safe-band');
-    safeBar.style.left = leftPct;
-    safeBar.style.width = widthPct;
-    const declaredMark = el('div', 'dial-declared-mark');
-    declaredMark.style.left = declaredPct;
-    const track = el('div', 'dial-track', safeBar, declaredMark);
-
-    const slider = document.createElement('input');
-    slider.type = 'range';
-    slider.className = 'dial-range';
-    slider.min = String(min);
-    slider.max = String(max);
-    slider.step = '1';
-    slider.value = String(spec.value);
-    slider.setAttribute(ariaLabel, `Drag ${spec.name} value`);
-    const control = el('div', 'dial-slider-wrap', track, slider);
-
-    const loTick = el('span', 'dial-tick', `lo: ${spec.lo}`);
-    const currentTick = el('span', 'dial-tick dial-tick-current', `current: ${spec.value}`);
-    const hiTick = el('span', 'dial-tick', `hi: ${spec.hi}`);
-    const ticks = el('div', 'dial-ticks', loTick, currentTick, hiTick);
-
-    const readout = el('p', 'dial-readout');
-    const nodes = {headingValue, badge, currentTick, readout};
-    dialOps.syncView(spec, spec.value, nodes);
-
-    slider.addEventListener('input', () => {
-      const next = Number.parseInt(slider.value, 10);
-      if (Number.isFinite(next)) dialOps.syncView(spec, next, nodes);
-    });
-
-    const copyBtn = copyButton('Copy pinning test', () => spec.pinCode, 'copy', 'Copy pinning test');
-    copyBtn.type = 'button';
-    copyBtn.className = 'repro-copy dial-copy';
-    copyBtn.dataset.action = 'copy-dial-pin';
-    const pinPreview = el('code', 'dial-pin-code', spec.pinCode.replaceAll('\n', '  '));
-    const foot = el('div', 'dial-foot', copyBtn, pinPreview);
-
-    const card = el('section', 'dial-card', head, control, ticks, readout, foot);
-    card.dataset.dialName = spec.name;
-    card.dataset.dialLo = String(spec.lo);
-    card.dataset.dialHi = String(spec.hi);
-    return card;
-  },
-};
-
-function appendChange(view, unified, removed, added) {
-  if (unified) {
-    removed.forEach(row => view.append(row));
-    added.forEach(row => view.append(row));
-    return;
+function witnessFrames(f, model) {
+  const lbl = siteLabel(f);
+  const out = [{ tab: lbl, label: lbl, loc: model.shortPath(f.path) + ':' + f.span.line, lines: contextLines(f._win, f.span.line, f.source), isFix: false }];
+  const seenLoc = new Set([f.path + ':' + f.span.line]);
+  for (const w of (f.witness ?? []).slice(0, 4)) {
+    const key = w.path + ':' + w.span.line;
+    if (seenLoc.has(key)) continue;
+    seenLoc.add(key);
+    const wLbl = capitalize(clip((w.note ?? 'Witness').replaceAll('`', ''), 36));
+    out.push({ tab: clip(wLbl, 18), label: wLbl, loc: model.shortPath(w.path) + ':' + w.span.line, lines: contextLines(w._win, w.span.line, ''), isFix: false });
   }
-  for (let j = 0; j < Math.max(added.length,removed.length); j++) {
-    view.append(removed[j] ?? el('div'),added[j] ?? el('div'));
+  return out;
+}
+
+function framesFor(f, model) {
+  const frames = f.trace?.length ? traceFrames(f, model) : witnessFrames(f, model);
+  const fx = model.getFix(f);
+  if (fx) frames.push({ tab: 'Fix', label: 'Verified fix', loc: fx.loc, lines: fx.lines, isFix: true });
+  return frames;
+}
+
+function filteredGroups(model, state) {
+  const term = state.q.trim().toLowerCase();
+  const out = [];
+  for (const g of model.allGroups) {
+    if (state.lens && g.lens !== state.lens) continue;
+    const items = term
+      ? g.items.filter(f =>
+          (g.title + ' ' + g.rule + ' ' + f.path + ' ' + f.message + ' ' + (f.source ?? '')).toLowerCase().includes(term),
+        )
+      : g.items;
+    if (items.length) out.push({ ...g, items });
   }
+  return out;
 }
 
-function diffLine(n, sign, line) {
-  const r = el('div', sign, el('span', 'number', n), el('code','',line));
-  if (sign !== 'same') r.setAttribute(ariaLabel,sign + ' line ' + n);
-  return r;
-}
-
-const indentPattern = /^[+ -](\s*)\S/;
-function dedent(lines) {
-  // Remove common indentation for display only. Clipboard data stays byte-for-byte intact.
-  let indent = Infinity;
-  for (const line of lines) {
-    const match = line.match(indentPattern);
-    if (match) indent = Math.min(indent,match[1].length);
-  }
-  if (!Number.isFinite(indent) || !indent) return lines;
-  return lines.map(line => line.startsWith('\\') ? line : line.slice(0,1)+line.slice(indent+1));
-}
-
-function appendContextLine({ view, unified, a, b, line, highlight }) {
-  const content = renderCodeLine(line.slice(1), null, highlight);
-  const copy = !unified && content instanceof Node ? content.cloneNode(true) : content;
-  view.append(diffLine(a, 'same', content));
-  if (!unified) {
-    const duplicate = diffLine(b, 'same', copy);
-    duplicate.setAttribute('aria-hidden','true');
-    view.append(duplicate);
-  }
-}
-
-function hunk(text, unified, highlight = false) {
-  const [header, ...raw] = (text.endsWith('\n') ? text.slice(0,-1) : text).split('\n');
-  const address = header.match(hunkAddress);
-  if (!address) return el('pre', 'excerpt', text);
-  const lines = dedent(raw);
-  let a = Number(address[1]);
-  let b = Number(address[2]);
-  const view = el('div', unified ? 'unified' : 'split');
-  for (let i = 0; i < lines.length;) {
-    const line = lines[i];
-    if (line.startsWith(' ')) {
-      appendContextLine({ view, unified, a: a++, b: b++, line, highlight });
-      i++;
-      continue;
-    }
-    const minus = [], plus = [];
-    while (lines[i]?.startsWith('-')) {
-      minus.push(lines[i].slice(1));
-      i++;
-    }
-    while (lines[i]?.startsWith('+')) {
-      plus.push(lines[i].slice(1));
-      i++;
-    }
-    if (!minus.length && !plus.length) {
-      view.append(el('div', 'marker', lines[i++]));
-      continue;
-    }
-    const removed = minus.map((s,j) => diffLine(a++, 'removed', renderCodeLine(s, plus[j], highlight)));
-    const added = plus.map((s,j) => diffLine(b++, 'added', renderCodeLine(s, minus[j], highlight)));
-    appendChange(view, unified, removed, added);
-  }
-  return view;
-}
-
-function filePatch(file) {
-  return file.header + file.hunks.join('');
-}
-
-const combined = patches.get(plan.endstate.patchId) ?? [];
-const groups = plan.groups;
-function indexMoves() {
-  const byKey = new Map();
-  const byIdx = new Map();
-  const inPatchIdx = new Set();
-  const inPatchFallback = new Set();
-  for (const group of groups) for (const {move} of group) compactOps.indexMoveLinks(move, byKey, byIdx);
-  for (const id of included) {
-    const m = moves[id];
-    if (!m) continue;
-    const target = Array.isArray(m.clearsIndices) ? inPatchIdx : inPatchFallback;
-    for (const item of Array.isArray(m.clearsIndices) ? m.clearsIndices : (m.clears ?? [])) target.add(item);
-  }
-  return {forFinding: byKey, forFindingIndex: byIdx, inPatchIdx, inPatchFallback};
-}
-const {forFinding, forFindingIndex, inPatchIdx, inPatchFallback} = indexMoves();
-function movesForFinding(f) {
-  const byIdx = forFindingIndex.get(f.index) ?? [];
-  const byKey = forFinding.get(f.key) ?? [];
-  if (!byIdx.length) return byKey;
-  if (!byKey.length) return byIdx;
-  const merged = [...byIdx];
-  for (const id of byKey) if (!merged.includes(id)) merged.push(id);
-  return merged;
-}
-
-function fileName(file) {
-  return file.path ?? file.oldPath;
-}
-
-function hunkCounts(file) {
-  const hunks = file.hunks.join('');
-  return {plus: hunks.match(/^\+/gm)?.length ?? 0, minus: hunks.match(/^-/gm)?.length ?? 0};
-}
-
-function stats(file) {
-  const {plus,minus} = hunkCounts(file);
-  return el('span','stats',el('span','plus','+'+plus),el('span','minus','−'+minus));
-}
-
-function diff(file, {single, original, inline, multiple, collapsible = false, fixes = []}) {
-  const title = el('figcaption','tools file-head',icon('file'),pathLabel(fileName(file)));
-  const renamed = file.path && file.path !== file.oldPath;
-  const from = file.renamedFrom ?? (renamed && file.oldPath);
-  if (from) title.append('From ',pathLabel(from));
-  else if (!file.path) title.append('Removed');
-  else if (!file.oldPath) title.append('New file');
-  title.append(stats(file));
-  if (multiple) title.append(copyButton('Copy file',() => filePatch(original)));
-  const body = el('div','changes');
-  if (!single) body.append(el('div','split labels',el('b','','Before'),el('b','','After')));
-  const highlight = TS_JS_FILE.test(fileName(file));
-  for (const text of file.hunks) {
-    if (file.hunks.length > 1) {
-      body.append(el('div','tools hunk',el('code','',text.split('\n',1)[0]),copyButton('Copy hunk',() => file.header+text)));
-    }
-    const block = hunk(text,single,highlight);
-    diffFixOps.attachHunkTip(block, fixes, text);
-    body.append(block);
-  }
-  if (inline) return body;
-  if (collapsible) {
-    const fold = button('Collapse',() => {
-      const hidden = body.hidden = !body.hidden;
-      fold.textContent = hidden ? 'Expand' : 'Collapse';
-      fold.setAttribute(expanded,String(!hidden));
-    });
-    fold.className = 'file-fold quiet';
-    fold.setAttribute(expanded,'true');
-    title.append(fold);
-  }
-  return diffFixOps.decorateFigure(title, body, fixes);
-}
-
-function differentFiles(files,parent) {
-  if (!parent.length) return files;
-  const shared = new Map(parent.map(f => [f.header,new Set(f.hunks)]));
-  return files.flatMap(file => {
-    const same = shared.get(file.header);
-    if (!same) return [file];
-    const hunks = file.hunks.filter(h => !same.has(h));
-    return hunks.length ? [{...file,hunks}] : [];
-  });
-}
-
-const contextLine = /^ /m;
-function patchView(files, {parent = [], original = files, inline = false, collapsible = false}) {
-  const list = el('div','files');
-  const split = iconButton('diffs','Before / After',() => render(false));
-  const unified = iconButton('unified','Unified',() => render(true));
-  const modes = el('div','switch',unified,split);
-  modes.setAttribute('role','group');
-  modes.setAttribute(ariaLabel,'Diff layout');
-  const copy = copyButton('Copy full patch',() => original.map(filePatch).join(''));
-  copy.append('Copy patch');
-  copy.className = 'copy';
-  const tools = el('div','tools review',modes,copy);
-  const patch = inline ? el('div','patch',list,tools) : el('div','patch',tools,list);
-  const sources = new Map(files.map(f => [f.header,f]));
-  if (inline && files[0].hunks.length === 1 && contextLine.test(files[0].hunks[0])) {
-    const context = iconButton('context','Show context',() => {
-      const shown = !patch.classList.toggle('compact');
-      pressed(context,shown);
-      named(context,shown ? 'Hide context' : 'Show context');
-    });
-    pressed(context,false);
-    patch.classList.add('compact');
-    modes.after(context);
-    context.className = 'quiet';
-  }
-  let shown = differentFiles(files,parent);
-  if (parent.length) {
-    const toggle = button('Show full edit', () => {
-      const delta = toggle.getAttribute('aria-pressed') === 'true';
-      shown = delta ? differentFiles(files,parent) : files;
-      pressed(toggle,!delta);
-      toggle.textContent = delta ? 'Show full edit' : 'Only different hunks';
-      render(single);
-    });
-    pressed(toggle,false);
-    tools.prepend(toggle);
-  }
-  let single = true;
-  function render(mode) {
-    single = mode;
-    pressed(split, !single);
-    pressed(unified, single);
-    for (const slot of list.children) {
-      lazy.unobserve(slot);
-      pending.delete(slot);
-    }
-    list.replaceChildren();
-    if (!shown.length) list.append(el('p','muted','No additional hunks.'));
-    for (const [idx,file] of shown.entries()) {
-      const slot = el('div','file');
-      slot.dataset.fileIndex = String(idx);
-      const drawFile = () => slot.append(diff(file,{single:mode,original:sources.get(file.header),inline,multiple:original.length > 1,collapsible}));
-      list.append(slot);
-      if (shown.length > 6) {
-        const lines = file.hunks.reduce((n,h) => n + (h.match(/\n/g)?.length ?? 0),0);
-        defer(slot,80+lines*23,drawFile);
-      } else drawFile();
-    }
-  }
-  render(single);
-  return patch;
-}
-
-const directCall = /^call (`[^`]+`) directly/;
-function formatMovedTitle(moved) {
-  const first = moved[0];
-  const names = moved.flatMap(e => e.decls.map(d => d.name));
-  const subject = names.length === 1 ? '`' + clipped(names[0],56) + '`' : count(names.length,'declaration');
-  const destinations = new Set(moved.map(e => JSON.stringify(e.to)));
-  const into = destinations.size > 1 ? count(destinations.size,'module') :
-    typeof first.to === 'string' ? shortPath(first.to) : 'a new module';
-  return 'Move ' + subject + ' into ' + into;
-}
-
-function moveTitle(m) {
-  const edits = m.edits;
-  const moved = edits.filter(e => e.kind === 'move');
-  if (moved.length) return formatMovedTitle(moved);
-  const remove = edits.find(e => e.kind === 'delete');
-  if (m.kind === 'delete' && remove?.decls.length === 1) return 'Remove `'+clipped(remove.decls[0].name,72)+'`';
-  const step = m.steps[0]?.text ?? m.steps[0] ?? '';
-  const call = step.match(directCall);
-  if (call) return 'Call ' + call[1] + ' directly';
-  if (m.kind === 'replace-chunk' && edits.length === 1 && edits[0].text?.length) {
-    return 'Use `' + clipped(edits[0].text,68) + '`';
-  }
-  const labels = {'break-cycle':'Break the import cycle', 'split-module':'Split the module',
-    'synthesize-union':'Represent the reachable states as a union', 'replace-chunk':'Simplify the expression',
-    delete:'Remove unused code',inline:'Inline the call',
-    'repair-async':'Fix async handling','repair-safety':'Fix safety bug','repair-resource':'Fix resource cleanup',
-    'tighten-types':'Tighten types','refactor-signature':'Refactor signature','clean-architecture':'Clean up module structure',
-    'protect-mutation':'Prevent unwanted mutation','flatten-control-flow':'Flatten control flow','prune-local':'Remove dead code'};
-  if (step && m.kind in labels && !['break-cycle','split-module','synthesize-union','delete','inline'].includes(m.kind)) {
-    return clipped(step[0].toUpperCase() + step.slice(1), 76);
-  }
-  return labels[m.kind] ?? m.kind.replaceAll('-',' ');
-}
-
-function moveLink(id) {
-  const move = moveOf(id);
-  const label = '#' + (move+1);
-  return routes.has('m-'+move) ? named(link('m-'+move,label),label+' '+moveTitle(moves[move])) : label;
-}
-
-function relation(label,terms,separator) {
-  const row = el('div','relation',el('strong','',label));
-  terms.forEach((ids,i) => {
-    if (i) row.append(separator);
-    const group = el('span');
-    const brackets = terms.length > 1 && ids.length > 1;
-    if (brackets) group.append('(');
-    ids.forEach((id,j) => {
-      if (j) group.append(' and ');
-      group.append(moveLink(id));
-    });
-    if (brackets) group.append(')');
-    row.append(group);
-  });
-  return row;
-}
-
-function requirements(id) {
-  const node = constraints.get(nodes.get(id));
-  const box = el('div','requirements');
-  if (node.requiresAny.length) box.append(relation('Requires',node.requiresAny,' or '));
-  if (node.conflicts.length) box.append(relation('Conflicts with',node.conflicts.map(i => [i]),', '));
-  if (node.benefitsAfter.length) box.append(relation('Also benefits after',node.benefitsAfter.map(i => [i]),', '));
-  for (const clause of plan.forbidden) {
-    if (!clause.all.includes(node.node)) continue;
-    const constraint = relation('Cannot combine',[clause.all],'');
-    if (clause.absent.length) constraint.append(relation('without',clause.absent.map(i => [i]),' or '));
-    box.append(constraint);
-  }
-  return box;
-}
-
-function stepsFor(item,steps) {
-  const box = el('div','evidence');
-  for (const step of steps) box.append(el('p','',prose(step)));
-  if (item.text) box.append(el('pre','excerpt',item.text));
-  return box;
-}
-
-function moveBody(entry, group, finding, inline = false) {
-  const id = entry.move;
-  const m = moves[id];
-  const files = patches.get(m.patchId);
-  const parent = entry.relation === 'orinstead' && !included.has(id) ? moves[group[entry.parent].move] : null;
-  const other = patches.get(parent?.patchId) ?? [];
-  const status = included.has(id) ? 'In combined patch' : 'Outside combined patch';
-  const ref = embedded ? el('span','','#'+(id+1)) : named(link('m-'+id,'#'+(id+1)),'Link to move '+(id+1));
-  const meta = el('div','meta',ref,status);
-  const view = el('div','move',requirements(id));
-  if (!finding) view.prepend(meta);
-  if (entry.parent != null && entry.relation !== 'orinstead') {
-    const parentId = group[entry.parent].move;
-    const label = entry.relation === 'then' ? 'Unlocked by' : 'Before';
-    view.append(relation(label,[[nodes.get(parentId)]],''));
-  }
-  if (files) {
-    view.append(patchView(files,{parent:other,inline}));
-  }
-  const simple = m.kind === 'replace-chunk' && m.clears.length === 1 && included.has(id);
-  if (inline && solo && !parent && simple) return view;
-  view.append(expand(parent ? 'Different steps' : 'Details', () => moveDetails({ entry, m, files, parent, finding, meta, id }), false));
-  return view;
-}
-
-function moveDetails({ entry, m, files, parent, finding, meta, id }) {
-  const steps = entry.steps ?? m.steps.map(s => s.text);
-  const more = stepsFor(files ? {} : m, files && m.kind === 'replace-chunk' ? [] : steps);
-  if (parent) {
-    more.prepend(el('p','',entry.delta));
-  } else {
-    more.prepend(el('p','',prose(m.outcome)));
-    if (m.explanation) more.append(el('p','',prose(m.explanation)));
-    if (m.postcondition) more.append(el('p','',prose(m.postcondition)));
-  }
-  if (finding) more.prepend(meta);
-  const excluded = plan.endstate.excluded.find(e => e.node === nodes.get(id));
-  if (excluded) more.append(el('p','',prose(excluded.reason)));
-  return more;
-}
-
-function advice(items) {
-  const title = el('span','advice-title',el('bdi','where',shortPath(items[0].path ?? '.')),
-    count(items.length,'unverified suggestion'));
-  return el('article','',expand(title,() => {
-    const list = el('div','suggestions');
-    for (const item of items) {
-      list.append(expand(clipped(moveTitle(item)),() => {
-        const body = stepsFor(item,item.steps);
-        body.prepend(el('p','',prose(item.reason)));
-        if (item.path) body.prepend(pathLabel(item.path));
-        return body;
-      },false));
-    }
-    return list;
-  },false));
-}
-
-const targets = data.targets ?? [];
-const visible = findings;
-const PRIORITY_ORDER = {P1:0,P2:1,P3:2,P4:3};
-function compareReadings(a,b) {
-  return (PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]) || (b.impact - a.impact);
-}
-function proofSignature(f) {
-  return JSON.stringify([f.path,f.status,f.lane,f.target,f.message,f.traceInput,f.trace,f.evidence,forFinding.get(f.key)]);
-}
-// A type diagnostic can point to the argument while the flow proof points to
-// the call. Share a reading only for the same complete path, outcome, and move.
-function readings() {
-  const aliases = new Map();
-  const proofs = new Map();
-  const items = [];
-  for (const f of visible.slice().sort(compareReadings)) {
-    if (f.trace?.length) {
-      const signature = proofSignature(f);
-      const prior = proofs.get(signature);
-      if (prior && prior.rule !== f.rule && !prior.also?.some(other => other.rule === f.rule)) {
-        (prior.also ??= []).push(f);
-        aliases.set('f-'+f.index,'f-'+prior.index);
-        continue;
-      }
-      proofs.set(signature,f);
-    }
-    items.push(f);
-  }
-  const members = Map.groupBy(visible,f => f.target);
-  for (const t of targets) t.members = members.get(t.id) ?? [];
-  const byIndex = new Map(visible.map(f => [f.index,f]));
-  const byKey = new Map(visible.map(f => [f.key,f]));
-  return {problems:items,aliases,byIndex,byKey};
-}
-const {problems,aliases,byIndex,byKey} = readings();
-function cluster(c) {
-  const members = c.indices.map(i => byIndex.get(i)).filter(Boolean);
-  return el('article','',expand(clipped(c.root.name) + ' (' + members.length + ')',
-    () => el('div','',pathLabel(c.root.path),relatedFindings(members)),false));
-}
-
-const suggestions = plan.advice;
-const goals = Map.groupBy(suggestions, a => a.aims[0] ?? a.path ?? a.kind);
-const sections = [
-  [mainSection,'Findings',problems,finding],
-  ['diffs','Patch',combined],
-  ['targets','Affected code',targets,target],
-  ['clusters','Related findings',data.clusters ?? [],cluster],
-  ['advice','Suggestions',[...goals.values()],advice],
-  ['audit','Closure audit',data.closures ?? [],c => el('article','',c.verdict,' ',pathLabel(c.path),el('code','',c.key))]
-];
-byId('plan').hidden = true;
-
-function indexFiles() {
-  const filesToFindings = new Map();
-  for (const i of included) {
-    const m = moves[i];
-    for (const file of patches.get(m.patchId) ?? []) {
-      const path = fileName(file);
-      if (!filesToFindings.has(path)) filesToFindings.set(path,[]);
-      filesToFindings.get(path).push(...m.aims,...m.clears);
-    }
-  }
-  return filesToFindings;
-}
-const filesToFindings = indexFiles();
-
-function searchEntry(item, section, index) {
-  const row = {item, id:section+'-'+index, findings:[]};
-  let text;
-  if (item.rule) {
-    row.id = 'f-' + item.index;
-    text = [item.rule,item.message,item.path,item.source,item.traceInput,item.help,JSON.stringify(item.trace),
-      JSON.stringify(item.evidence),JSON.stringify(item.witness)];
-    row.findings = [item,...(item.also ?? [])];
-    for (const other of item.also ?? []) text.push(other.rule,other.help,JSON.stringify(other.witness));
-  } else if (item.members) {
-    row.findings = item.members;
-    text = [item.path,item.subject,...item.help,...item.members.map(f => f.rule+' '+f.message)];
-  } else if (section === 'diffs') {
-    text = [fileName(item),filePatch(item)];
-    row.findings = (filesToFindings.get(fileName(item)) ?? []).map(key => byKey.get(key)).filter(Boolean);
-  } else {
-    text = [JSON.stringify(item)];
-    if (section === 'advice') row.findings = item.flatMap(a => a.aims).map(key => byKey.get(key)).filter(Boolean);
-    if (item.indices) row.findings = item.indices.map(i => byIndex.get(i)).filter(Boolean);
-  }
-  row.text = text.join(' ').toLowerCase();
-  return row;
-}
-
-const nav = byId('sections');
-const extra = el('div','panel');
-const related = el('details','secondary menu',named(el('summary','',icon('menu')),'More views'),extra);
-const q = byId('q');
-const rule = byId('rule');
-const fix = byId('fix');
-const fields = [q,rule,fix];
-const onlyMove = groups[0]?.[0]?.move;
-const solo = problems.length === 1 && groups.length === 1 && groups[0].length === 1 &&
-  movesForFinding(problems[0]).includes(onlyMove) && moves[onlyMove].patchId === plan.endstate.patchId;
-
-function addTab(section, tab, size) {
-  if (section === mainSection) nav.append(tab);
-  else if (section === 'diffs') {
-    if (!solo && (size > 0 || groups.length > 0)) nav.append(tab);
-  } else if (size) extra.append(tab);
-}
-
-function catalog() {
-  const entries = new Map();
-  const routes = new Map();
-  for (const [section,title,items,render] of sections) {
-    const host = byId(section);
-    host.replaceChildren();
-    host.tabIndex = -1;
-    host.setAttribute(ariaLabel,title);
-    const number = el('span','total',items.length);
-    const tab = link(section,el('span','',title),number);
-    addTab(section,tab,items.length);
-    const rows = items.map((item,i) => searchEntry(item,section,i));
-    const view = {section,title,rows,render,host,tab,number};
-    for (const row of rows) routes.set(row.id,{view,row});
-    entries.set(section,view);
-  }
-  const diffsView = entries.get('diffs');
-  for (const group of groups) for (const e of group) routes.set('m-'+e.move,{view:diffsView,row:null});
-  return {entries,routes};
-}
-const {entries,routes} = catalog();
-
-if (embedded) {
-  const summary = byId('summary');
-  const sectionsMenu = summary.querySelector('.panel');
-  if (extra.childElementCount) {
-    extra.className = 'view-links';
-    sectionsMenu.prepend(extra);
-    named(summary.querySelector('summary'),'More views and run details');
-  }
-  byId('utilities').before(nav);
-} else if (extra.childElementCount) nav.append(related);
-nav.hidden = nav.childElementCount === 1 && (!embedded || problems.length <= 1);
-const rules = Array.from(new Set(visible.map(f => f.rule))).sort((a,b) => a.localeCompare(b));
-for (const id of rules) rule.append(el('option','',id));
-rule.hidden = rules.length < 2;
-const aside = document.querySelector('aside');
-const filters = byId('filters');
-filters.hidden = problems.length < 2 && groups.length < 2 && combined.length < 2 && targets.length < 2;
-aside.hidden = (embedded || nav.hidden) && filters.hidden;
-document.body.classList.toggle('focused',problems.length <= 1 && aside.hidden);
-
-// The frame shares the conversation's scroll. Keep a short index and one
-// reading in the DOM at a time, with a stable place to return to.
-const compactFilters = embedded && !filters.hidden;
-const searchToggle = iconButton('search','Search and filter',() => toggleSearch(filters.hidden));
-if (compactFilters) {
-  searchToggle.setAttribute('aria-controls','filters');
-  byId('utilities').prepend(searchToggle);
-  toggleSearch(false);
-}
-
-function toggleSearch(open) {
-  filters.hidden = !open;
-  searchToggle.setAttribute(expanded,String(open));
-  aside.hidden = (embedded || nav.hidden) && filters.hidden;
-  if (open) q.focus({preventScroll:true});
-}
-
-const reader = entries.get(mainSection);
-reader.current = location.hash.slice(1);
-reader.reading = -1;
-reader.listStart = 0;
-reader.returnTo = '';
-reader.all = false;
-
-function directions(subject,previous,next) {
-  function arrow(glyph,label,action) {
-    const node = iconButton(glyph,label+' '+subject,action);
-    node.disabled = !action;
-    return node;
-  }
-  return {prev:arrow('left','Previous',previous), next:arrow('right','Next',next)};
-}
-
-function pager(label,previous,next) {
-  const subject = reader.reading < 0 ? 'page' : 'finding';
-  const position = el('span','position',label);
-  position.setAttribute('aria-live','polite');
-  const {prev,next:forward} = directions(subject,previous,next);
-  const controls = el('div','pager',prev,position,forward);
-  controls.setAttribute('role','group');
-  controls.setAttribute(ariaLabel,reader.reading < 0 ? 'Pages' : 'Findings');
-  return controls;
-}
-
-// Keep the exact expression that distinguishes two diagnostics on one line.
-// Longer explanations and all proof data remain in the reading.
-const trailingPeriod = /\.$/;
-function issueText(f) {
-  const subject = f.source.slice(...f.mark).trim();
-  const names = {
-    'unused-export':'Unused export',
-    'unused-file':'Unused file',
-    'non-null-assertion':'Non-null assertion',
-    'type-assertion':'Unchecked cast',
-    'unsafe-type-assertion':'Unsafe cast',
-    'unsafe-any-leak':'Unchecked any',
-    'unnecessary-condition':'Redundant check',
-    'floating-promise':'Unhandled promise',
-  };
-  if (Object.hasOwn(names,f.rule) && subject) return [names[f.rule],subject];
-  if (f.rule === 'redundant-array-pass') return [f.message,subject];
-  const message = headline(f).split('; ')[0].replace(trailingPeriod,'');
-  const title = message.charAt(0).toUpperCase()+message.slice(1);
-  if (f.rule === 'cognitive-complexity') {
-    const name = f.links.find(l => l.relation === 'on')?.root.name;
-    return [title.replace('Cognitive complexity ','Complexity ').replace(' is over ',' · limit '),name];
-  }
-  return [title];
-}
-
-function groupTitle(label, item) {
-  const title = el('span','issue-title');
-  for (const [i,part] of label.split('`').entries()) title.append(i%2 ? el('code','',part) : part);
-  return el('div','issue-heading',badge(item),title);
-}
-
-function overviewRow(entry, sharedFile) {
-  const {f,row,code} = entry;
-  const line = String(f.span.line);
-  const snippet = el('code','sample',code);
-  const where = el('span','issue-location');
-  if (sharedFile) where.append(line);
-  else where.append(el('bdi','issue-path',shortPath(f.path)),':'+line);
-  const item = link(row.id,sharedFile ? where : snippet);
-  item.className = sharedFile ? 'issue numbered' : 'issue';
-  item.append(sharedFile ? snippet : where,icon('right'));
-  const position = f.path+':'+line+':'+f.span.column;
-  item.title = f.message+'\n'+position;
-  item.setAttribute(ariaLabel,[lensLabel(lensOf(f)),entry.label,code,position].join(' '));
-  if (row.id === reader.returnTo) item.setAttribute('aria-current','true');
-  return item;
-}
-
-// A page retains impact order. Only consecutive, matching labels share a heading.
-function overviewGroups(rows) {
-  const groups = [];
-  let current = [];
-  let previous;
-  for (const row of rows) {
-    const f = selectedReading(row);
-    const [label,code] = issueText(f);
-    const key = JSON.stringify([lensOf(f),f.priority,f.rule,label]);
-    if (previous !== key) {
-      current = [];
-      groups.push(current);
-    }
-    current.push({row,f,code,label});
-    previous = code ? key : null;
-  }
-  return groups;
-}
-
-function overviewGroup(group) {
-  const [{f,label,code}] = group;
-  const title = groupTitle(label,f);
-  const shared = group.length > 1 && group.every(e => e.f.path === f.path);
-  if (shared) title.append(el('bdi','issue-path',shortPath(f.path)));
-  const block = el('div','issue-group',title);
-  for (const entry of group) {
-    const item = overviewRow(entry,shared);
-    if (!code) {
-      item.querySelector('.sample').replaceWith(title);
-      item.classList.add('direct');
-    }
-    block.append(item);
-  }
-  return block;
-}
-
-function overview(start) {
-  const {host,filtered} = reader;
-  reader.listStart = start;
-  const first = reader.all ? 0 : start;
-  const end = reader.all ? filtered.length : Math.min(start+pageSize,filtered.length);
-  const list = el('div',reader.all ? 'overview expanded' : 'overview');
-  for (const group of overviewGroups(filtered.slice(first,end))) list.append(overviewGroup(group));
-  host.replaceChildren(filterStrip(), list);
-  if (filtered.length <= pageSize) return;
-  const toggle = button(reader.all ? 'Use pages' : 'Show all',() => {
-    reader.all = !reader.all;
-    changePage(start);
-  });
-  const tools = el('div','browse',toggle);
-  if (reader.all) list.before(tools);
-  else {
-    tools.append(pager((start+1)+'–'+end+' / '+filtered.length,
-      start ? () => changePage(start-pageSize) : null,
-      end < filtered.length ? () => changePage(end) : null));
-    host.append(tools);
-  }
-}
-
-function changePage(start) {
-  overview(start);
-  const first = reader.host.querySelector('.issue');
-  first.focus({preventScroll:true});
-  feedback.textContent = reader.all ? 'All findings' : 'Page '+(start/pageSize+1)+' of '+Math.ceil(reader.filtered.length/pageSize);
-  window.scrollTo(0,0);
-}
-
-function showIndex() {
-  reader.current = mainSection;
-  draw(reader.current);
-  const last = reader.host.querySelector('.issue[aria-current]');
-  (last ?? reader.host).focus({preventScroll:true});
-  if (reader.all && last) last.scrollIntoView({block:'nearest'});
-  else window.scrollTo(0,0);
-}
-
-function readFinding(index) {
-  const {host,filtered} = reader;
-  const row = filtered[index];
-  const f = selectedReading(row);
-  reader.reading = index;
-  reader.listStart = Math.floor(index/pageSize)*pageSize;
-  reader.returnTo = row.id;
-  reader.current = row.id;
-  const back = button(el('span','',fields.some(field => field.value) || reader.lens ? 'Results' : 'All findings'),showIndex);
-  back.prepend(icon('list'));
-  back.className = 'back';
-  const bar = el('div','reader-bar',back);
-  if (filtered.length>1) bar.append(pager((index+1)+' / '+filtered.length,
-    index ? () => stepFinding(index-1) : null,
-    index+1<filtered.length ? () => stepFinding(index+1) : null));
-  const card = finding(f,true);
-  card.id = row.id;
-  card.tabIndex = -1;
-  aside.hidden = true;
-  nav.hidden = true;
-  searchToggle.hidden = true;
-  byId('utilities').before(bar);
-  host.replaceChildren(card);
-}
-
-function stepFinding(index) {
-  const forward = index > reader.reading;
-  lazy.disconnect();
-  pending.clear();
-  document.querySelector('.reader-bar')?.remove();
-  readFinding(index);
-  const f = selectedReading(reader.filtered[index]);
-  feedback.textContent = 'Finding '+(index+1)+' of '+reader.filtered.length+'. '+headline(f);
-  const action = document.querySelector(forward ? '.pager button:last-child' : '.pager button:first-child');
-  const selected = action?.disabled ? document.querySelector('.pager button:enabled') : action;
-  selected?.focus({preventScroll:true});
-  window.scrollTo(0,0);
-}
-
-function canNavigateReader(event) {
-  if (!embedded || reader.host.hidden || event.defaultPrevented) return false;
-  if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return false;
-  if (!(event.target instanceof Element) || event.target.closest('input,textarea,select,dialog,.trace,.menu,.switch')) return false;
-  return !document.querySelector('.menu[open],dialog[open]');
-}
-
-document.addEventListener('keydown', event => {
-  if (!canNavigateReader(event)) return;
-  if (event.key === 'Escape' && reader.reading>=0) {
-    event.preventDefault();
-    showIndex();
-    return;
-  }
-  const action = event.key === 'ArrowLeft' ? 'first-child' : event.key === 'ArrowRight' ? 'last-child' : null;
-  if (!action) return;
-  const target = document.querySelector('.pager button:'+action);
-  if (!target || target.disabled) return;
-  event.preventDefault();
-  target.click();
-});
-
-reader.lens = '';
-const presentLenses = new Set(reader.rows.flatMap(row => row.findings.map(lensOf)));
-function isInPatch(f) {
-  return inPatchIdx.has(f.index) || inPatchFallback.has(f.key);
-}
-function hasProposedChange(f) {
-  return isInPatch(f) || (forFindingIndex.get(f.index)?.length ?? 0) > 0 || (forFinding.get(f.key)?.length ?? 0) > 0;
-}
-const inPatchRowCount = reader.rows.filter(row => row.findings.some(isInPatch)).length;
-const proposedRowCount = reader.rows.filter(row => row.findings.some(hasProposedChange)).length;
-const inPatchOpt = fix.querySelector('option[value="in-patch"]');
-const proposedOpt = fix.querySelector('option[value="proposed"]');
-if (inPatchOpt) {
-  inPatchOpt.textContent = 'In patch (' + inPatchRowCount + ')';
-  inPatchOpt.hidden = inPatchRowCount === 0;
-}
-if (proposedOpt) proposedOpt.textContent = 'Has proposed change (' + proposedRowCount + ')';
-fix.hidden = proposedRowCount === 0;
-byId('options').hidden = rule.hidden && fix.hidden;
-
-function matching(row, term) {
-  if (term && !row.text.includes(term)) return false;
-  if (!reader.lens && !rule.value && !fix.value) return true;
-  return row.findings.some(inScope);
-}
-
-function inScope(f) {
-  return (!reader.lens || reader.lens === lensOf(f)) &&
-    (!rule.value || rule.value === f.rule) &&
-    (!fix.value || (fix.value === 'in-patch' ? isInPatch(f) : hasProposedChange(f)));
-}
-
-function filterStrip() {
-  const strip = el('div', 'filter-strip');
-  strip.setAttribute('role', 'group');
-  strip.setAttribute(ariaLabel, 'Filter findings by category');
-  const term = q.value.trim().toLowerCase();
-  const baseRows = reader.rows.filter(row => {
-    if (term && !row.text.includes(term)) return false;
-    return row.findings.some(f => (!rule.value || rule.value === f.rule) &&
-      (!fix.value || (fix.value === 'in-patch' ? isInPatch(f) : hasProposedChange(f))));
-  });
-  function addPill(label, value, n, extraClass = '') {
-    const pill = button(el('span', '', label), () => {
-      reader.lens = value && reader.lens === value ? '' : value;
-      filter();
-    });
-    pill.type = 'button';
-    pill.className = 'pill' + (extraClass ? ' ' + extraClass : '') + (n === 0 ? ' pill-empty' : '');
-    pill.dataset.lens = value.length ? value : 'all';
-    if (n != null) pill.append(el('span', 'pill-count', n));
-    pressed(pill, reader.lens === value);
-    strip.append(pill);
-  }
-  addPill('All', '', null);
+function buildLensButtons(model, state, onPick) {
+  const buttons = [];
   for (const [id, label] of LENSES) {
-    if (!presentLenses.has(id)) continue;
-    const n = baseRows.filter(row => row.findings.some(f => lensOf(f) === id &&
-      (!rule.value || rule.value === f.rule) &&
-      (!fix.value || (fix.value === 'in-patch' ? isInPatch(f) : hasProposedChange(f))))).length;
-    addPill(label, id, n, 'lens-' + id);
+    if (id && !model.lensCounts[id]) continue;
+    const on = state.lens === id;
+    const btn = el('button', on ? 'tab on' : 'tab', label, id ? el('span', 'sub', String(model.lensCounts[id])) : null);
+    btn.type = 'button';
+    btn.setAttribute('aria-pressed', String(on));
+    btn.onclick = () => onPick(id);
+    buttons.push(btn);
   }
-  return strip;
+  return buttons;
 }
 
-function selectedReading(row) {
-  if (!row.item.also || inScope(row.item)) return row.item;
-  const selected = row.findings.find(inScope);
-  return {...selected, also:row.findings.filter(f => f !== selected)};
-}
-
-function emptyState() {
-  const files = data.files;
-  const partial = files.unparsed > 0 || files.skipped.length > 0;
-  let title = 'No files analyzed';
-  if (data.summary.total) title = 'No findings in this view';
-  else if (files.analyzed) title = partial ? 'No findings in the files checked' : 'No findings';
-  const box = el('article','',el('h2','',title));
-  if (files.analyzed) box.append(el('p','',count(files.analyzed,'file')+' analyzed'));
-  if (files.unparsed) box.append(el('p','',count(files.unparsed,'file')+' could not be parsed'));
-  if (files.skipped.length) {
-    box.append(el('p','',count(files.skipped.length,'file')+' skipped'));
-    box.append(expand('Skipped paths (' + files.skipped.length + ')', () => {
-      const list = el('div', 'evidence');
-      for (const p of files.skipped) list.append(el('p', '', el('code', '', p)));
-      return list;
-    }, false));
-  }
-  return box;
-}
-
-function deferredFiles() {
-  const pending = new Map();
-  const lazy = new IntersectionObserver(records => {
-    for (const entry of records) {
-      if (entry.isIntersecting) mount(entry.target);
-    }
-  },{rootMargin:'360px 0px'});
-  function defer(slot,height,render) {
-    slot.style.minHeight = height+'px';
-    pending.set(slot,render);
-    lazy.observe(slot);
-  }
-  function mount(slot) {
-    const render = pending.get(slot);
-    if (!render) return;
-    lazy.unobserve(slot);
-    pending.delete(slot);
-    slot.style.minHeight = '';
-    if (slot.isConnected) render();
-  }
-
-  return {lazy,pending,defer,mount};
-}
-const {lazy,pending,defer,mount} = deferredFiles();
-
-function fileIndexRow(file, idx, patch) {
-  const name = fileName(file);
-  const tag = !file.path ? 'D' : !file.oldPath ? 'A' : file.renamedFrom ? 'R' : 'M';
-  const jump = el(
-    'button',
-    'file-index-item',
-    el('span','file-status file-status-'+tag.toLowerCase(),tag),
-    el('bdi','file-index-path',shortPath(name)),
-    stats(file),
+function buildGroupHeader(g) {
+  return el(
+    'div',
+    'grp',
+    el('span', '', g.title),
+    el('span', 'mono sub rule', g.rule),
+    el('span', 'sub push', g.priority),
   );
-  jump.type = 'button';
-  jump.title = name;
-  jump.onclick = () => {
-    const slot = patch.querySelector('.file[data-file-index="'+idx+'"]');
-    if (!slot) return;
-    mount(slot);
-    const body = slot.querySelector('.changes');
-    if (body?.hidden) slot.querySelector('.file-fold')?.click();
-    slot.scrollIntoView({behavior:'smooth',block:'start'});
+}
+
+function renderInlineDrawer(f, model, state, render) {
+  const frames = framesFor(f, model);
+  const activeTab = state.inlineTab !== null && state.inlineTab < frames.length ? state.inlineTab : frames.length - 1;
+  const curFrame = frames[activeTab];
+
+  const tabStrip = el('div', 'tabs in');
+  for (let ti = 0; ti < frames.length; ti++) {
+    const tOn = ti === activeTab;
+    const tBtn = el('button', tOn ? 'tab on' : 'tab', frames[ti].tab);
+    tBtn.type = 'button';
+    tBtn.setAttribute('aria-pressed', String(tOn));
+    tBtn.onclick = () => {
+      state.inlineTab = ti;
+      render();
+    };
+    tabStrip.append(tBtn);
+  }
+  tabStrip.append(el('span', 'mono loc push hidn inline-tab-loc', curFrame.loc));
+
+  const helpText = f.help && f.help !== f.message ? capitalize(f.help) : f.message;
+  const copyBtn = el('button', 'btn', state.copiedFinding === f.index ? 'Copied' : 'Copy for agent');
+  copyBtn.type = 'button';
+  copyBtn.onclick = () => {
+    state.copiedFinding = f.index;
+    copyAndNotify(findingText(f), 'Copied finding', render);
   };
-  return jump;
+  return [tabStrip, renderCodeBlock(curFrame.lines, false), el('div', 'cap', renderInlineText(el('span', ''), helpText), copyBtn)];
 }
 
-const includedMoves = (() => {
-  const order = [];
-  const seen = new Set();
-  for (const group of groups) {
-    for (const e of group) {
-      if (included.has(e.move) && !seen.has(e.move)) {
-        seen.add(e.move);
-        order.push(e.move);
-      }
-    }
-  }
-  for (const id of included) {
-    if (!seen.has(id)) order.push(id);
-  }
-  return order;
-})();
-reader.selectedMoves = new Set(includedMoves);
-
-const fullHunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
-
-const hunkOps = {
-  range(start, n) {
-    return n === 1 ? String(start) : start + ',' + n;
-  },
-  append(map, key, items) {
-    const list = map.get(key) ?? [];
-    list.push(...items);
-    map.set(key, list);
-  },
-  parseLine(state, raw) {
-    if (raw.startsWith('\\')) {
-      if (state.lastEntry) state.lastEntry.noNl = raw;
-      return;
-    }
-    const entry = {text: raw.slice(1), noNl: ''};
-    state.lastEntry = entry;
-    if (raw[0] === '+') {
-      hunkOps.append(state.lastDeleted == null ? state.insertBefore : state.replaceAfter, state.lastDeleted ?? state.oldLine, [entry]);
-      return;
-    }
-    state.orig.set(state.oldLine, entry);
-    state.lastDeleted = raw[0] === '-' ? state.oldLine : null;
-    if (raw[0] === '-') state.deleted.add(state.oldLine);
-    state.oldLine++;
-  },
-  parse(text) {
-    const lines = (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n');
-    const match = lines[0]?.match(fullHunkHeader);
-    if (!match) return null;
-    const oldStart = Number(match[1]);
-    const state = {orig: new Map(), deleted: new Set(), insertBefore: new Map(), replaceAfter: new Map(), oldLine: oldStart, lastDeleted: null, lastEntry: null};
-    for (const raw of lines.slice(1)) hunkOps.parseLine(state, raw);
-    return {
-      text, oldStart, oldCount: match[2] == null ? 1 : Number(match[2]),
-      newStart: Number(match[3]), newCount: match[4] == null ? 1 : Number(match[4]),
-      suffix: match[5] ?? '', body: lines.slice(1).join('\n'),
-      orig: state.orig, deleted: state.deleted, insertBefore: state.insertBefore, replaceAfter: state.replaceAfter,
+function renderInlineGroup(g, model, state, render) {
+  const gWrap = el('div', '', buildGroupHeader(g));
+  const limit = state.inlineAll ? GROUP_BATCH : INLINE_ROWS_PER_GROUP;
+  for (const f of g.items.slice(0, limit)) {
+    const isOpen = state.inlineOpen === f.index;
+    const rowBtn = el(
+      'button',
+      isOpen ? 'row cur' : 'row',
+      el('span', 'mono cut', rowSnippet(f)),
+      el('span', 'mono loc cut', model.shortPath(f.path) + ':' + f.span.line),
+      el('span', 'fx', model.getFix(f) ? 'Fix' : ''),
+      chevronSvg(isOpen),
+    );
+    rowBtn.type = 'button';
+    rowBtn.setAttribute('aria-expanded', String(isOpen));
+    rowBtn.onclick = () => {
+      state.inlineOpen = isOpen ? null : f.index;
+      state.inlineTab = null;
+      state.copiedFinding = null;
+      render();
     };
-  },
-  mergeInto(target, seenMap, entries) {
-    for (const [k, v] of entries) {
-      const sig = JSON.stringify(v);
-      const seen = seenMap.get(k) ?? new Set();
-      seenMap.set(k, seen);
-      if (seen.has(sig)) continue;
-      seen.add(sig);
-      hunkOps.append(target, k, v);
-    }
-  },
-  collect(cluster) {
-    const orig = new Map(), deleted = new Set(), insertBefore = new Map(), replaceAfter = new Map();
-    const seenIns = new Map(), seenRep = new Map();
-    let minOld = Infinity, maxOld = 0;
-    for (const h of cluster) {
-      if (h.oldCount > 0) { minOld = Math.min(minOld, h.oldStart); maxOld = Math.max(maxOld, h.oldStart + h.oldCount - 1); }
-      for (const [k, v] of h.orig) if (!orig.has(k)) orig.set(k, v);
-      for (const k of h.deleted) deleted.add(k);
-      hunkOps.mergeInto(insertBefore, seenIns, h.insertBefore);
-      hunkOps.mergeInto(replaceAfter, seenRep, h.replaceAfter);
-    }
-    return {minOld, maxOld, orig, deleted, insertBefore, replaceAfter};
-  },
-  emit(s, delta) {
-    const out = [];
-    let oldCount = 0, newCount = 0;
-    const push = (sign, entry) => { out.push(sign + entry.text); if (entry.noNl) out.push(entry.noNl); };
-    for (let line = s.minOld; line <= s.maxOld + 1; line++) {
-      for (const ins of s.insertBefore.get(line) ?? []) { push('+', ins); newCount++; }
-      const baseLine = line <= s.maxOld ? s.orig.get(line) : null;
-      if (!baseLine) continue;
-      oldCount++;
-      if (!s.deleted.has(line)) { push(' ', baseLine); newCount++; continue; }
-      push('-', baseLine);
-      for (const rep of s.replaceAfter.get(line) ?? []) { push('+', rep); newCount++; }
-    }
-    const newStart = newCount === 0 ? Math.max(0, s.minOld + delta - 1) : s.minOld + delta;
-    return {
-      text: '@@ -' + hunkOps.range(s.minOld, oldCount) + ' +' + hunkOps.range(newStart, newCount) + ' @@\n' + out.join('\n') + '\n',
-      delta: delta + (newCount - oldCount),
+    const itemWrap = el('div', '', rowBtn);
+    if (isOpen) itemWrap.append(...renderInlineDrawer(f, model, state, render));
+    gWrap.append(itemWrap);
+  }
+  return gWrap;
+}
+
+function buildInlineFooter(groups, ctx) {
+  const { model, state, render } = ctx;
+  const hasMore = groups.length > INLINE_GROUPS_DEFAULT || groups.some(g => g.items.length > INLINE_ROWS_PER_GROUP);
+  if (!hasMore && !model.patchFiles.length) return null;
+  const foot = el('div', 'bar last inline-foot');
+  if (hasMore) {
+    const moreBtn = el('button', 'btn', state.inlineAll ? 'Show less' : 'Show more');
+    moreBtn.type = 'button';
+    moreBtn.onclick = () => { state.inlineAll = !state.inlineAll; render(); };
+    foot.append(moreBtn);
+  }
+  if (model.patchFiles.length) {
+    const cpBtn = el('button', 'btn push', state.copiedPatch ? 'Copied' : 'Copy patch, ' + count(model.patchFiles.length, 'file'));
+    cpBtn.type = 'button';
+    cpBtn.onclick = () => {
+      state.copiedPatch = true;
+      copyAndNotify(buildPatchString(model.patchFiles), 'Copied patch', render);
     };
-  },
-  mergeCluster(cluster, delta) {
-    if (cluster.length === 1) {
-      const h = cluster[0];
-      const baseStart = h.oldCount === 0 ? h.newStart : h.oldStart;
-      const newStart = h.newCount === 0 ? Math.max(0, h.oldStart + delta - 1) : baseStart + delta;
-      return {
-        text: '@@ -' + hunkOps.range(h.oldStart, h.oldCount) + ' +' + hunkOps.range(newStart, h.newCount) + ' @@' + h.suffix + '\n' + h.body + '\n',
-        delta: delta + h.newCount - h.oldCount,
-      };
-    }
-    const s = hunkOps.collect(cluster);
-    return Number.isFinite(s.minOld) ? hunkOps.emit(s, delta) : {text: cluster[0].text, delta};
-  },
-};
-
-function mergeFileDiffs(fileEntries) {
-  if (fileEntries.length === 1) return fileEntries[0];
-  const base = fileEntries[0];
-  if (!base.oldPath || !base.path || fileEntries.some(f => f.header !== base.header)) return base;
-  const parsed = [];
-  for (const h of new Set(fileEntries.flatMap(e => e.hunks))) {
-    const p = hunkOps.parse(h);
-    if (p) parsed.push(p);
+    foot.append(cpBtn);
   }
-  if (!parsed.length) return base;
-  parsed.sort((a, b) => a.oldStart - b.oldStart || a.oldCount - b.oldCount);
-  const clusters = [];
-  for (const h of parsed) {
-    const prev = clusters.at(-1);
-    const overlaps = prev && h.oldStart < Math.max(...prev.map(x => x.oldStart + Math.max(x.oldCount, 1)));
-    if (overlaps) prev.push(h); else clusters.push([h]);
-  }
-  let delta = 0;
-  const hunks = clusters.map(cluster => {
-    const merged = hunkOps.mergeCluster(cluster, delta);
-    delta = merged.delta;
-    return merged.text;
-  });
-  return {...base, hunks};
+  return foot;
 }
 
-function composeSelectedFiles(selectedSet) {
-  if (!includedMoves.length || selectedSet.size === includedMoves.length) return combined;
-  if (!selectedSet.size) return [];
-  const byFile = new Map();
-  for (const id of includedMoves) {
-    if (!selectedSet.has(id)) continue;
-    for (const file of patches.get(moves[id]?.patchId) ?? []) {
-      const key = fileName(file);
-      const list = byFile.get(key);
-      if (list) list.push(file);
-      else byFile.set(key, [file]);
-    }
-  }
-  return [...byFile.values()].map(mergeFileDiffs);
-}
-
-function filesTotals(files) {
-  return files.reduce((acc, f) => {
-    const c = hunkCounts(f);
-    return {plus: acc.plus + c.plus, minus: acc.minus + c.minus};
-  }, {plus: 0, minus: 0});
-}
-
-const diffFixOps = {
-  findingOf(move) {
-    const idx = move.clearsIndices?.[0];
-    if (Number.isInteger(idx) && findings[idx]) return findings[idx];
-    const key = move.clears?.[0] ?? move.aims?.[0];
-    return key ? findings.find(f => f.key === key) : null;
-  },
-  hunkRange(text) {
-    const m = text.split('\n', 1)[0]?.match(fullHunkHeader);
-    if (!m) return null;
-    const start = Number(m[1]);
-    const count = m[2] == null ? 1 : Math.max(Number(m[2]), 1);
-    return [start, start + count];
-  },
-  entryForMove(id, file) {
-    const m = moves[id];
-    if (!m) return null;
-    const f = diffFixOps.findingOf(m);
-    const ranges = file.hunks.map(diffFixOps.hunkRange).filter(Boolean);
-    return {
-      lens: f ? lensOf(f) : '',
-      priority: f?.priority ?? '',
-      rule: f?.rule ?? m.kind ?? '',
-      title: moveTitle(m),
-      ranges,
-    };
-  },
-  indexForSelected(selectedSet) {
-    const byFile = new Map();
-    for (const id of includedMoves) {
-      if (!selectedSet.has(id)) continue;
-      for (const f of patches.get(moves[id]?.patchId) ?? []) {
-        const entry = diffFixOps.entryForMove(id, f);
-        if (!entry) continue;
-        const key = fileName(f);
-        const list = byFile.get(key) ?? [];
-        list.push(entry);
-        byFile.set(key, list);
-      }
-    }
-    return byFile;
-  },
-  formatLine(entry) {
-    const tag = entry.lens ? lensLabel(entry.lens) + ' ' : '';
-    const rule = entry.rule ? '[' + entry.rule + '] ' : '';
-    return tag + rule + entry.title;
-  },
-  tooltipText(entries) {
-    if (!entries.length) return undefined;
-    return entries.map(diffFixOps.formatLine).join('\n');
-  },
-  tooltipForHunk(entries, text) {
-    if (!entries.length) return undefined;
-    const range = diffFixOps.hunkRange(text);
-    if (!range) return diffFixOps.tooltipText(entries);
-    const hits = entries.filter(e => e.ranges.some(([s, end]) => s < range[1] && range[0] < end));
-    return diffFixOps.tooltipText(hits.length ? hits : entries);
-  },
-  attachHunkTip(block, entries, text) {
-    const tip = diffFixOps.tooltipForHunk(entries, text);
-    if (tip) block.title = tip;
-  },
-  decorateFigure(title, body, entries) {
-    const strip = diffFixOps.renderStrip(entries);
-    const fig = strip ? el('figure', '', title, strip, body) : el('figure', '', title, body);
-    const tip = diffFixOps.tooltipText(entries);
-    if (tip) {
-      title.title = tip;
-      fig.dataset.fixes = String(entries.length);
-    }
-    return fig;
-  },
-  renderPill(entry, repeats = 1) {
-    const pill = el('span', 'diff-fix-pill');
-    if (entry.lens) pill.append(badge(entry));
-    if (entry.rule) pill.append(el('span', 'diff-fix-rule', entry.rule));
-    pill.append(el('span', 'diff-fix-text', prose(clipped(entry.title, 72))));
-    if (repeats > 1) pill.append(el('span', 'diff-fix-count', '×' + repeats));
-    pill.title = diffFixOps.formatLine(entry) + (repeats > 1 ? ' (×' + repeats + ')' : '');
-    return pill;
-  },
-  renderStrip(entries) {
-    if (!entries.length) return null;
-    const grouped = [];
-    const bySig = new Map();
-    for (const entry of entries) {
-      const sig = entry.lens + '\0' + entry.rule + '\0' + entry.title;
-      const existing = bySig.get(sig);
-      if (existing) existing.count += 1;
-      else {
-        const item = {entry, count: 1};
-        bySig.set(sig, item);
-        grouped.push(item);
-      }
-    }
-    const strip = el('div', 'diff-fixes');
-    const visible = grouped.slice(0, 3);
-    for (const {entry, count} of visible) strip.append(diffFixOps.renderPill(entry, count));
-    if (grouped.length > visible.length) {
-      const rest = grouped.slice(visible.length);
-      const hiddenCount = rest.reduce((sum, g) => sum + g.count, 0);
-      const more = el('span', 'diff-fix-more', '+' + hiddenCount + ' more');
-      more.title = diffFixOps.tooltipText(rest.map(g => g.entry));
-      strip.append(more);
-    }
-    return strip;
-  },
-};
-
-function renderDiffSlots(shown, opts) {
-  const {list, indexSlot, patch, single, setAllSelected} = opts;
-  for (const slot of list.children) {
-    lazy.unobserve(slot);
-    pending.delete(slot);
-  }
-  list.replaceChildren();
-  indexSlot.replaceChildren();
-  if (!shown.length) {
-    if (includedMoves.length && reader.selectedMoves.size === 0) {
-      const reselect = button('Restore verified patch', () => setAllSelected(true));
-      reselect.type = 'button';
-      reselect.className = 'picker-action';
-      list.append(el('div', 'picker-empty', el('p', 'muted', 'No refactors selected.'), reselect));
-    } else if (includedMoves.length === 0 && groups.length > 0) {
-      list.append(el('p', 'muted', 'No verified patch selected.'));
-    } else {
-      list.append(el('p', 'muted', 'No matching file diffs.'));
-    }
-    return;
-  }
-  const fixesByFile = diffFixOps.indexForSelected(reader.selectedMoves);
-  if (shown.length > 6) {
-    indexSlot.append(el('div', 'file-index', ...shown.map((file, idx) => fileIndexRow(file, idx, patch))));
-  }
-  for (const [idx, file] of shown.entries()) {
-    const slot = el('div', 'file');
-    slot.dataset.fileIndex = String(idx);
-    const fileFixes = fixesByFile.get(fileName(file)) ?? [];
-    const drawFile = () => slot.append(diff(file, {
-      single,
-      original: file,
-      inline: false,
-      multiple: shown.length > 1,
-      collapsible: shown.length > 1,
-      fixes: fileFixes,
-    }));
-    list.append(slot);
-    if (shown.length > 6) {
-      const lines = file.hunks.reduce((n, h) => n + (h.match(/\n/g)?.length ?? 0), 0);
-      defer(slot, 80 + lines * 23, drawFile);
-    } else drawFile();
-  }
-}
-
-function combinedReview(rows) {
-  const box = el('div', 'combined');
-  const filtering = Boolean(reader.lens) || fields.some(field => field.value.trim());
-  const allowedNames = filtering ? new Set(rows.map(r => fileName(r.item))) : null;
-  let single = true;
-  let allCollapsed = false;
-  let currentExport = [];
-
-  const patchBytes = () => currentExport.map(filePatch).join('');
-  const list = el('div', 'files');
-  const indexSlot = el('div', 'file-index-slot');
-  const split = iconButton('diffs', 'Before / After', () => { single = false; refreshDiffs(); });
-  const unified = iconButton('unified', 'Unified', () => { single = true; refreshDiffs(); });
-  const modes = el('div', 'switch', unified, split);
-  modes.setAttribute('role', 'group');
-  modes.setAttribute(ariaLabel, 'Diff layout');
-
-  const setSlotCollapsed = (slot, collapsed) => {
-    if (!collapsed) mount(slot);
-    const body = slot.querySelector('.changes');
-    const fold = slot.querySelector('.file-fold');
-    if (!body || !fold) return;
-    body.hidden = collapsed;
-    fold.textContent = collapsed ? 'Expand' : 'Collapse';
-    fold.setAttribute(expanded, String(!collapsed));
-  };
-  const toggleAll = button('Collapse all', () => {
-    allCollapsed = !allCollapsed;
-    toggleAll.textContent = allCollapsed ? 'Expand all' : 'Collapse all';
-    for (const slot of patch.querySelectorAll('.file')) setSlotCollapsed(slot, allCollapsed);
-  });
-  toggleAll.className = 'quiet';
-
-  const copy = copyButton('Copy full patch', patchBytes, 'copy', 'Copy patch');
-  copy.className = 'copy';
-  copy.dataset.action = 'copy-patch';
-
-  const downloadLabel = el('span', 'btn-label', 'Download patch');
-  const download = button(icon('download'), () => savePatch(patchBytes(), 'slopzero-fixes.patch'));
-  download.append(downloadLabel);
-  named(download, 'Download patch');
-  download.className = 'patch-primary';
-  download.dataset.action = 'download-patch';
-
-  const summaryLine = el('div', 'patch-summary');
-  summaryLine.setAttribute('role', 'status');
-  summaryLine.setAttribute('aria-live', 'polite');
-
-  const restoreBtn = button('Restore verified patch', () => setAllSelected(true));
-  restoreBtn.type = 'button';
-  restoreBtn.className = 'picker-action patch-restore-btn';
-  restoreBtn.dataset.action = 'restore-verified';
-
-  const previewBar = el('div', 'patch-preview-bar',
-    el('span', 'patch-preview-badge', 'Preview · selection changed'),
-    restoreBtn,
+function renderInline(ctx) {
+  const { app, model, state, render } = ctx;
+  const panel = el(
+    'div',
+    'panel',
+    el(
+      'div',
+      'bar bar-inline',
+      logoSvg(),
+      el('span', 'ttl', model.visible.length ? count(model.visible.length, 'finding') : 'No findings'),
+      el('span', 'sub', model.view?.repo || model.data.repo || ''),
+    ),
   );
-  previewBar.hidden = true;
-
-  const barInfo = el('div', 'patch-bar-info', summaryLine, previewBar);
-  const barActions = el('div', 'patch-bar-actions', download, copy, modes, toggleAll);
-  const patchBar = el('div', 'patch-bar', barInfo, barActions);
-  const cycleSlot = el('div', 'diffs-cycle-slot');
-  cycleSlot.hidden = true;
-  const patch = el('div', 'patch', indexSlot, list);
-  const checkboxes = new Map();
-
-  function setAllSelected(on) {
-    reader.selectedMoves.clear();
-    if (on) for (const id of includedMoves) reader.selectedMoves.add(id);
-    for (const [id, cb] of checkboxes) cb.checked = reader.selectedMoves.has(id);
-    refreshDiffs();
-    feedback.textContent = on ? 'Restored verified patch' : 'No refactors selected';
-  }
-
-  const editSel = includedMoves.length > 0
-    ? archMapOps.buildEditSelection(checkboxes, setAllSelected, () => refreshDiffs())
-    : null;
-
-  function refreshDiffs() {
-    const verified = !includedMoves.length || archMapOps.isVerifiedSelection(reader.selectedMoves);
-    const baseFiles = includedMoves.length ? composeSelectedFiles(reader.selectedMoves) : combined;
-    const shown = allowedNames ? baseFiles.filter(f => allowedNames.has(fileName(f))) : baseFiles;
-    currentExport = verified ? combined : baseFiles;
-
-    const sim = archMapOps.syncPatchHeader({
-      summaryLine, previewBar, cycleSlot, download, downloadLabel, copy,
-      shown, currentExport, editCountNode: editSel?.editCountNode,
-    });
-    const diffsEntry = entries.get('diffs');
-    if (diffsEntry) {
-      diffsEntry.number.textContent = count(shown.length, 'file');
-    }
-
-    pressed(split, !single);
-    pressed(unified, single);
-    copy.disabled = currentExport.length === 0;
-    download.disabled = currentExport.length === 0;
-    toggleAll.hidden = shown.length <= 1;
-    allCollapsed = false;
-    toggleAll.textContent = 'Collapse all';
-    renderDiffSlots(shown, {list, indexSlot, patch, single, setAllSelected});
-    return sim;
-  }
-
-  if (!plan.endstate.zero_regressions) box.append(el('p', 'muted', 'Regressions remain'));
-  box.append(patchBar);
-  if (editSel) box.append(editSel.disclosure);
-  box.append(cycleSlot, patch);
-  refreshDiffs();
-  return box;
-}
-
-function appendRows(view,from,to) {
-  const list = document.createDocumentFragment();
-  for (let i=from; i<to; i++) {
-    const row = view.filtered[i];
-    const arg = i === 0 && view.section === mainSection;
-    const card = view.render(view.section === mainSection ? selectedReading(row) : row.item,arg);
-    card.id = row.id;
-    card.tabIndex = -1;
-    list.append(card);
-  }
-  return list;
-}
-
-// Direct links and history restore only need the matching slice of the selected list.
-const paging = new IntersectionObserver(records => {
-  for (const {target,isIntersecting,boundingClientRect} of records) {
-    if (isIntersecting && boundingClientRect.top >= 0 && target.isConnected) target.loadMore();
-  }
-},{rootMargin:'0px 0px 160px'});
-function page(view,first,last) {
-  const {list:host,filtered} = view;
-  view.first = first;
-  view.last = last;
-  if (first) {
-    const previous = button('Show earlier',() => {
-      const start = Math.max(0,view.first-pageSize);
-      previous.after(appendRows(view,start,view.first));
-      view.first = start;
-      if (!start) previous.remove();
-      jump(byId(filtered[start].id));
-    });
-    host.append(previous);
-  }
-  host.append(appendRows(view,first,last));
-  if (last === filtered.length) return;
-  const more = button('Show more',() => {
-    const start = view.last;
-    more.loadMore();
-    jump(byId(filtered[start].id));
-  });
-  more.className = 'more';
-  more.loadMore = () => {
-    const end = Math.min(filtered.length,view.last+pageSize);
-    more.before(appendRows(view,view.last,end));
-    view.last = end;
-    if (view.last === filtered.length) {
-      paging.unobserve(more);
-      more.remove();
-    }
-  };
-  host.append(more);
-  if (!embedded) paging.observe(more);
-}
-
-function render(view,id,range) {
-  const {section,filtered,host} = view;
-  host.replaceChildren();
-  if (section === 'diffs' && (combined.length > 0 || groups.length > 0)) {
-    host.append(combinedReview(filtered));
+  if (!model.visible.length) {
+    panel.append(el('div', CLS_EMPTY, count(model.data.files?.analyzed ?? 0, 'file') + ' analyzed · 0 findings'));
+    app.replaceChildren(panel);
     return;
   }
-  if (!view.rows.length) {
-    host.append(emptyState());
-    return;
-  }
-  if (!filtered.length) {
-    if (view === reader && problems.length > 1) host.append(filterStrip());
-    host.append(el('p','muted','No matches.'),button('Clear filters',reset));
-    return;
-  }
-  archMapOps.renderViewBody(view,id,range);
-}
 
-// Combined-patch links resolve to the single move when there is only one representation.
-function destination() {
-  const id = embedded ? reader.current : location.hash.slice(1);
-  if (solo && (id === 'plan' || id === 'diffs')) return 'm-'+onlyMove;
-  if (!solo && id === 'plan') return 'diffs';
-  return aliases.get(id) ?? id;
-}
-function viewFor(id) {
-  if (solo && id === 'm-'+onlyMove) return entries.get(mainSection);
-  if (!solo && id === 'plan') return entries.get('diffs');
-  return routes.get(id)?.view ?? entries.get(id) ?? entries.get(mainSection);
-}
+  const filt = el('div', 'tabs filt', ...buildLensButtons(model, state, id => {
+    state.lens = id;
+    state.inlineOpen = null;
+    state.inlineTab = null;
+    render();
+  }));
+  filt.setAttribute('role', 'group');
+  filt.setAttribute(ATTR_LABEL, 'Filter findings');
+  panel.append(filt);
 
-function updateViewEntry(view, opts) {
-  const {host,section,rows,tab} = view;
-  const {filtering, term, active} = opts;
-  view.filtered = filtering ? rows.filter(row => matching(row,term)) : rows;
-  const total = view.filtered.reduce((sum,row) => sum + (Array.isArray(row.item) ? row.item.length : 1),0);
-  if (section === 'diffs') {
-    if (includedMoves.length && !archMapOps.isVerifiedSelection(reader.selectedMoves)) {
-      const selectedFiles = composeSelectedFiles(reader.selectedMoves);
-      const shownCount = filtering ? selectedFiles.filter(f => view.filtered.some(r => fileName(r.item) === fileName(f))).length : selectedFiles.length;
-      view.number.textContent = count(shownCount,'file');
-    } else {
-      view.number.textContent = count(total,'file');
-    }
+  const groups = filteredGroups(model, state);
+  if (!groups.length) {
+    panel.append(el('div', CLS_EMPTY, 'No findings in this category'));
   } else {
-    view.number.textContent = total;
+    const shownGroups = state.inlineAll || state.lens ? groups : groups.slice(0, INLINE_GROUPS_DEFAULT);
+    for (const g of shownGroups) panel.append(renderInlineGroup(g, model, state, render));
   }
-  tab.setAttribute('aria-current',view === active ? 'page' : 'false');
-  host.hidden = view !== active;
-  host.replaceChildren();
+  const foot = buildInlineFooter(groups, ctx);
+  if (foot) panel.append(foot);
+  app.replaceChildren(panel);
 }
 
-function draw(id,saved) {
-  reader.reading = -1;
-  document.querySelector('.reader-bar')?.remove();
-  nav.hidden = nav.childElementCount === 1 && (!embedded || problems.length <= 1);
-  aside.hidden = (embedded || nav.hidden) && filters.hidden;
-  searchToggle.hidden = false;
-  lazy.disconnect();
-  pending.clear();
-  paging.disconnect();
-  const term = q.value.trim().toLowerCase();
-  const active = viewFor(id);
-  document.body.dataset.view = active.section;
-  const filtering = Boolean(reader.lens) || fields.some(field => field.value.trim());
-  byId('reset').hidden = !filtering;
-  searchToggle.classList.toggle('applied',filtering);
-  byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value));
-  for (const view of entries.values()) updateViewEntry(view, {filtering, term, active});
-  if (extra.contains(active.tab)) {
-    related.firstElementChild.replaceChildren(el('span','',active.title),icon('menu'));
-  } else related.firstElementChild.replaceChildren(icon('menu'));
-  render(active,id,saved?.range);
-}
+function buildTopBar(ctx) {
+  const { model, state, applyTheme, render } = ctx;
+  const nav = el('nav', 'views-nav');
+  nav.setAttribute(ATTR_LABEL, 'Report views');
 
-function jump(node) {
-  if (node.matches('.editable .action')) node = node.firstElementChild;
-  node.focus({preventScroll:true});
-  if (embedded || node.matches('section,main') || solo) window.scrollTo(0,0);
-  else node.scrollIntoView({block:'start'});
-}
+  const fTab = el('button', state.page === PAGE_FINDINGS ? 'tab on' : 'tab', 'Findings', el('span', 'sub wide', String(model.visible.length)));
+  fTab.type = 'button';
+  if (state.page === PAGE_FINDINGS) fTab.setAttribute('aria-current', 'page');
+  fTab.onclick = () => { state.page = PAGE_FINDINGS; render(); };
+  nav.append(fTab);
 
-function reveal(id) {
-  const view = viewFor(id);
-  if (!routes.has(id)) return view.host;
-  if (!document.getElementById(id)) render(view,id);
-  const row = document.getElementById(id);
-  if (!row) return view.host;
-  let ancestor = row.parentElement?.closest('details');
-  while (ancestor) {
-    ancestor.open = true;
-    ancestor = ancestor.parentElement?.closest('details');
+  if (model.patchFiles.length) {
+    const pTab = el('button', state.page === PAGE_PATCH ? 'tab on' : 'tab', 'Patch', el('span', 'sub wide', count(model.patchFiles.length, 'file')));
+    pTab.type = 'button';
+    if (state.page === PAGE_PATCH) pTab.setAttribute('aria-current', 'page');
+    pTab.onclick = () => { state.page = PAGE_PATCH; render(); };
+    nav.append(pTab);
   }
-  const details = row.matches('details') ? row : row.querySelector(':scope > details');
-  if (details) {
-    details.open = true;
-    if (details.ontoggle) details.ontoggle();
+
+  const themeBtn = el('button', 'btn wide', state.theme === 'dark' ? 'Light' : 'Dark');
+  themeBtn.type = 'button';
+  themeBtn.onclick = () => {
+    state.theme = state.theme === 'dark' ? 'light' : 'dark';
+    applyTheme();
+    render();
+  };
+
+  return el(
+    'header',
+    'bar top',
+    logoSvg(),
+    el('span', 'ttl brand-ttl', 'slopzero'),
+    el('span', 'sub wide cut', makeIdentity(model.data, model.view)),
+    nav,
+    themeBtn,
+  );
+}
+
+function buildFindingRow(f, ctx, refreshBody) {
+  const { model, state, ui } = ctx;
+  const isCur = f.index === state.selectedIdx;
+  const rowBtn = el(
+    'button',
+    isCur ? 'row cur' : 'row',
+    el('span', 'mono cut', rowSnippet(f)),
+    el('span', 'mono loc cut', model.shortPath(f.path) + ':' + f.span.line),
+    el('span', 'fx', model.getFix(f) ? 'Fix' : ''),
+    chevronSvg(false),
+  );
+  rowBtn.type = 'button';
+  rowBtn.setAttribute('aria-current', String(isCur));
+  rowBtn.onclick = () => {
+    state.selectedIdx = f.index;
+    state.phoneView = 'reader';
+    state.copiedFinding = null;
+    const shell = ui.app.querySelector('.shell');
+    shell?.classList.remove('v-list');
+    shell?.classList.add('v-reader');
+    refreshBody();
+  };
+  return rowBtn;
+}
+
+function buildFindingsList(groups, ctx, refreshBody) {
+  const { model, state, ui } = ctx;
+  const side = el('section', 'pane side');
+  side.setAttribute(ATTR_LABEL, 'Findings by problem');
+  side.onscroll = () => { ui.listScrollTop = side.scrollTop; };
+
+  if (!model.visible.length) {
+    side.append(el('div', CLS_EMPTY, 'No findings · ' + count(model.data.files?.analyzed ?? 0, 'file') + ' analyzed'));
+    return side;
   }
-  return row;
-}
-
-function state() {
-  const {first,last} = viewFor(destination());
-  return {values:fields.map(field => field.value),lens:reader.lens,range:last == null ? null : [first,last],
-    scroll:window.scrollY,focus:document.activeElement?.closest('main [id], input, select')?.id,
-    open:[...document.querySelectorAll('main details')].filter(n => n.open).map(n => n.id || n.closest('article')?.id).filter(Boolean)};
-}
-
-function navigate(id) {
-  if (embedded) reader.current = id;
-  else {
-    history.replaceState(state(),'');
-    history.pushState(null,'','#'+id);
+  if (!groups.length) {
+    side.append(el('div', CLS_EMPTY, 'No findings match this filter'));
+    return side;
   }
-  id = destination();
-  const route = routes.get(id);
-  if (route?.row && !route.view.filtered.includes(route.row)) {
-    for (const field of fields) field.value = '';
-    reader.lens = '';
-    reader.listStart = 0;
+
+  for (const g of groups) {
+    const gBox = el('div', '', buildGroupHeader(g));
+    const expanded = state.expandedGroups.has(g.rule);
+    for (const f of expanded ? g.items : g.items.slice(0, GROUP_BATCH)) {
+      gBox.append(buildFindingRow(f, ctx, refreshBody));
+    }
+    if (!expanded && g.items.length > GROUP_BATCH) {
+      const more = el('button', 'row-more', 'Show ' + (g.items.length - GROUP_BATCH) + ' more');
+      more.type = 'button';
+      more.onclick = () => { state.expandedGroups.add(g.rule); refreshBody(); };
+      gBox.append(more);
+    }
+    side.append(gBox);
   }
-  draw(id);
-  jump(reveal(id));
+  return side;
 }
 
-function filter() {
-  reader.listStart = 0;
-  reader.returnTo = '';
-  const active = viewFor(destination());
-  if (embedded) reader.current = active.section;
-  else if (routes.has(destination())) history.pushState(null,'','#'+active.section);
-  draw(active.section);
-  window.scrollTo(0,0);
-  if (!embedded) history.replaceState(state(),'');
-  feedback.textContent = active.filtered.length+' results';
-}
+function buildReaderNav({ flat, curIdx, cur, ctx, refreshBody }) {
+  const { state, ui } = ctx;
+  const backBtn = el('button', 'btn narrow', 'Back');
+  backBtn.type = 'button';
+  backBtn.onclick = () => {
+    state.phoneView = 'list';
+    const shell = ui.app.querySelector('.shell');
+    shell?.classList.remove('v-reader');
+    shell?.classList.add('v-list');
+  };
 
-function reset() {
-  for (const field of fields) field.value = '';
-  reader.lens = '';
-  filter();
-  if (!filters.hidden) q.focus();
-}
-
-function restore() {
-  const saved = embedded ? null : history.state;
-  const id = destination();
-  fields.forEach((field,i) => { field.value = saved?.values?.[i] ?? ''; });
-  reader.lens = typeof saved?.lens === 'string' ? saved.lens : '';
-  draw(id,saved);
-  const row = reveal(id);
-  if (saved) {
-    for (const open of saved.open) if (routes.has(open)) reveal(open);
-    (document.getElementById(saved.focus) ?? row).focus({preventScroll:true});
-    window.scrollTo(0,saved.scroll);
-  } else if (id) jump(row);
-}
-
-for (const field of fields) field.oninput = filter;
-byId('reset').onclick = reset;
-document.addEventListener('click',event => {
-  const anchor = event.target instanceof Element && event.target.closest('a');
-  const modified = event.ctrlKey || event.metaKey || event.shiftKey;
-  if (anchor && anchor.hash && !modified) {
-    event.preventDefault();
-    navigate(anchor.hash.slice(1));
-  }
-});
-window.addEventListener('beforeprint',() => {
-  for (const slot of pending.keys()) mount(slot);
-});
-if (!embedded) {
-  history.scrollRestoration = 'manual';
-  window.addEventListener('popstate',restore);
-}
-
-const archMapOps = {
-  CYCLE_RULES: new Set(['module-cycle', 'circular-dependency']),
-  HOTSPOT_RULES: new Set(['god-module', 'hub-module', 'low-cohesion-module', 'layer-inversion', 'tangle']),
-  ROLE_RANK: {cycle: 4, hotspot: 3, cluster: 2, target: 1, more: 0},
-  ROLE_LABELS: {cycle: 'Cycle', hotspot: 'Hotspot', cluster: 'Cluster', target: 'Target'},
-  IMPORT_NOTE: /(?:^|:\s*)imports\s+(\S+)$/,
-  BYPASS_NOTE: /\bto `([^`]+)`/,
-  MAX_NODES: 16,
-  NODE_H: 30,
-  svgEl(tag, attrs) {
-    const node = document.createElementNS(svgNS, tag);
-    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
-    return node;
-  },
-  nodeLabel(path) {
-    const label = shortPath(path);
-    return label.length <= 20 ? label : label.slice(0, 8) + '…' + label.slice(-11);
-  },
-  nodeWidth(label) {
-    return Math.max(84, Math.min(188, Math.round(label.length * 7.6 + 24)));
-  },
-  routeForPath(path, excludeId) {
-    const own = problems.find(f => f.path === path && routes.has('f-' + f.index) && 'f-' + f.index !== excludeId);
-    if (own) return 'f-' + own.index;
-    const anyFinding = problems.find(f => f.path === path && routes.has('f-' + f.index));
-    if (anyFinding) return 'f-' + anyFinding.index;
-    const targetRow = entries.get('targets')?.rows.find(row => row.item.path === path);
-    if (targetRow && routes.has(targetRow.id)) return targetRow.id;
-    return excludeId && routes.has(excludeId) ? excludeId : null;
-  },
-  witnessEdges(f) {
-    const edges = [];
-    for (const w of f.witness ?? []) {
-      const m = w.note?.match(archMapOps.IMPORT_NOTE);
-      if (!w.path || !m) continue;
-      edges.push({
-        from: w.path,
-        to: m[1],
-        kind: 'cycle',
-        label: shortPath(w.path) + ':' + w.span.line + ' → ' + shortPath(m[1]),
-      });
-    }
-    return edges;
-  },
-  cyclePathsFromMessage(f) {
-    if (!archMapOps.CYCLE_RULES.has(f.rule)) return [];
-    const sep = f.message.indexOf(': ');
-    if (sep < 0) return [];
-    return f.message.slice(sep + 2).split(', ').map(s => s.trim()).filter(Boolean);
-  },
-  capNodes(rawNodes, rawEdges) {
-    if (rawNodes.length <= archMapOps.MAX_NODES) {
-      return {nodes: rawNodes, edges: rawEdges, overflow: []};
-    }
-    const kept = rawNodes.slice(0, archMapOps.MAX_NODES - 1);
-    const overflow = rawNodes.slice(archMapOps.MAX_NODES - 1);
-    const keptIds = new Set(kept.map(n => n.id));
-    kept.push({
-      id: '__more__',
-      label: '+' + overflow.length + ' more',
-      role: 'more',
-      routeId: null,
-      fullTitle: overflow.map(n => n.id).join(', '),
-    });
-    const edges = rawEdges.filter(e => keptIds.has(e.from) && keptIds.has(e.to));
-    return {nodes: kept, edges, overflow};
-  },
-  parseCycleFinding(f) {
-    const isCycle = archMapOps.CYCLE_RULES.has(f.rule) || f.rule === 'tangle';
-    if (!isCycle) return null;
-    const edges = archMapOps.witnessEdges(f);
-    const seen = new Set();
-    const order = [];
-    const push = p => { if (p && !seen.has(p)) { seen.add(p); order.push(p); } };
-    for (const e of edges) { push(e.from); push(e.to); }
-    for (const p of archMapOps.cyclePathsFromMessage(f)) push(p);
-    push(f.path);
-    if (order.length < 2 && !edges.some(e => e.from === e.to)) return null;
-    const excludeId = 'f-' + f.index;
-    const rawNodes = order.map(path => ({
-      id: path,
-      label: archMapOps.nodeLabel(path),
-      role: 'cycle',
-      routeId: archMapOps.routeForPath(path, excludeId),
-      fullTitle: path,
-    }));
-    const capped = archMapOps.capNodes(rawNodes, edges);
-    return {...capped, totalModules: order.length};
-  },
-  recordRoleNode(map, path, role) {
-    if (!path) return;
-    const prev = map.get(path);
-    if (prev) {
-      if (archMapOps.ROLE_RANK[role] > archMapOps.ROLE_RANK[prev.role]) prev.role = role;
-      return;
-    }
-    map.set(path, {
-      id: path,
-      label: archMapOps.nodeLabel(path),
-      role,
-      routeId: archMapOps.routeForPath(path, null),
-      fullTitle: path,
-    });
-  },
-  recordUniqueEdge(edges, edgeKeys, edge) {
-    const key = edge.from + '\0' + edge.to + '\0' + edge.kind;
-    if (edgeKeys.has(key)) return;
-    edgeKeys.add(key);
-    edges.push(edge);
-  },
-  collectFindingIntoMap(f, nodeMap, edges, edgeKeys) {
-    if (archMapOps.CYCLE_RULES.has(f.rule) || f.rule === 'tangle') {
-      for (const e of archMapOps.witnessEdges(f)) {
-        archMapOps.recordRoleNode(nodeMap, e.from, 'cycle');
-        archMapOps.recordRoleNode(nodeMap, e.to, 'cycle');
-        archMapOps.recordUniqueEdge(edges, edgeKeys, e);
-      }
-      for (const p of archMapOps.cyclePathsFromMessage(f)) archMapOps.recordRoleNode(nodeMap, p, 'cycle');
-      archMapOps.recordRoleNode(nodeMap, f.path, 'cycle');
-      return;
-    }
-    if (!archMapOps.HOTSPOT_RULES.has(f.rule)) return;
-    archMapOps.recordRoleNode(nodeMap, f.path, 'hotspot');
-    const target = f.message.match(archMapOps.BYPASS_NOTE)?.[1];
-    if (!target) return;
-    archMapOps.recordRoleNode(nodeMap, target, 'target');
-    archMapOps.recordUniqueEdge(edges, edgeKeys, {
-      from: f.path, to: target, kind: 'inversion',
-      label: shortPath(f.path) + ' → ' + shortPath(target),
-    });
-  },
-  collectOverviewData() {
-    const nodeMap = new Map();
-    const edges = [];
-    const edgeKeys = new Set();
-    for (const f of visible) archMapOps.collectFindingIntoMap(f, nodeMap, edges, edgeKeys);
-    for (const c of data.clusters ?? []) {
-      const rootPath = c.root?.path;
-      if (!rootPath) continue;
-      archMapOps.recordRoleNode(nodeMap, rootPath, 'cluster');
-      for (const idx of c.indices ?? []) {
-        const member = byIndex.get(idx);
-        if (!member || member.path === rootPath) continue;
-        archMapOps.recordRoleNode(nodeMap, member.path, 'target');
-        archMapOps.recordUniqueEdge(edges, edgeKeys, {
-          from: rootPath, to: member.path, kind: 'cluster',
-          label: shortPath(rootPath) + ' → ' + shortPath(member.path),
-        });
-      }
-    }
-    for (const t of targets) archMapOps.recordRoleNode(nodeMap, t.path, 'target');
-    const ranked = [...nodeMap.values()].sort((a, b) => archMapOps.ROLE_RANK[b.role] - archMapOps.ROLE_RANK[a.role]);
-    const capped = archMapOps.capNodes(ranked, edges);
-    return {...capped, totalModules: ranked.length};
-  },
-  hasMapData() {
-    if ((data.clusters ?? []).length > 0) return true;
-    return visible.some(f => archMapOps.CYCLE_RULES.has(f.rule) || archMapOps.HOTSPOT_RULES.has(f.rule));
-  },
-  hasOverlap(nodes) {
-    for (let i = 0; i < nodes.length; i++) {
-      const a = nodes[i];
-      for (let j = i + 1; j < nodes.length; j++) {
-        const b = nodes[j];
-        if (Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 8 && Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 8) return true;
-      }
-    }
-    return false;
-  },
-  placeEllipse(nodes, geom) {
-    const {rx, ry, cx, cy} = geom;
-    const step = (2 * Math.PI) / nodes.length;
-    for (const [i, node] of nodes.entries()) {
-      const angle = -Math.PI / 2 + i * step;
-      node.x = cx + rx * Math.cos(angle);
-      node.y = cy + ry * Math.sin(angle);
-    }
-  },
-  layoutGraph(nodes) {
-    const nodeH = archMapOps.NODE_H;
-    for (const node of nodes) {
-      node.w = archMapOps.nodeWidth(node.label);
-      node.h = nodeH;
-    }
-    const maxW = Math.max(...nodes.map(n => n.w), 96);
-    if (nodes.length === 1) {
-      nodes[0].x = Math.round(maxW / 2 + 44);
-      nodes[0].y = 76;
-      return {width: Math.round(maxW + 88), height: 120};
-    }
-    if (nodes.length === 2) {
-      const dx = Math.max(116, Math.round(maxW * 0.62 + 44));
-      const width = Math.round(2 * dx + maxW + 48);
-      nodes[0].x = width / 2 - dx;
-      nodes[1].x = width / 2 + dx;
-      nodes[0].y = 62;
-      nodes[1].y = 62;
-      return {width, height: 124};
-    }
-    const sinStep = Math.max(0.25, Math.sin((2 * Math.PI) / nodes.length));
-    let rx = Math.max(150, Math.ceil((maxW + 20) / sinStep));
-    let ry = Math.max(76, Math.ceil((archMapOps.NODE_H + 16) / sinStep));
-    archMapOps.placeEllipse(nodes, {rx, ry, cx: 0, cy: 0});
-    for (let k = 0; k < 6 && archMapOps.hasOverlap(nodes); k++) {
-      rx = Math.ceil(rx * 1.12);
-      ry = Math.ceil(ry * 1.12);
-      archMapOps.placeEllipse(nodes, {rx, ry, cx: 0, cy: 0});
-    }
-    const width = Math.ceil(2 * rx + maxW + 48);
-    const height = Math.ceil(2 * ry + archMapOps.NODE_H + 52);
-    archMapOps.placeEllipse(nodes, {rx, ry, cx: width / 2, cy: height / 2});
-    return {width, height};
-  },
-  borderPoint(node, dx, dy, pad) {
-    const hw = node.w / 2 + pad;
-    const hh = node.h / 2 + pad;
-    const tx = Math.abs(dx) > 1e-4 ? hw / Math.abs(dx) : Infinity;
-    const ty = Math.abs(dy) > 1e-4 ? hh / Math.abs(dy) : Infinity;
-    const t = Math.min(tx, ty);
-    return {x: node.x + dx * t, y: node.y + dy * t};
-  },
-  arrowPath(ex, ey, ang) {
-    const len = 8;
-    const spread = 0.42;
-    const x1 = ex - len * Math.cos(ang - spread);
-    const y1 = ey - len * Math.sin(ang - spread);
-    const x2 = ex - len * Math.cos(ang + spread);
-    const y2 = ey - len * Math.sin(ang + spread);
-    return 'M ' + ex.toFixed(1) + ' ' + ey.toFixed(1) +
-      ' L ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
-      ' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1) + ' Z';
-  },
-  edgeGeometry(a, b, hasPair) {
-    if (a === b) {
-      const topY = a.y - a.h / 2 - 4;
-      const sx = a.x - 12, ex = a.x + 12;
-      const lineD = 'M ' + sx.toFixed(1) + ' ' + topY.toFixed(1) +
-        ' C ' + (a.x - 28).toFixed(1) + ' ' + (topY - 34).toFixed(1) +
-        ' ' + (a.x + 28).toFixed(1) + ' ' + (topY - 34).toFixed(1) +
-        ' ' + ex.toFixed(1) + ' ' + (topY - 2).toFixed(1);
-      return {lineD, headD: archMapOps.arrowPath(ex, topY, Math.PI * 0.62)};
-    }
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const curve = hasPair ? Math.min(44, Math.max(26, dist * 0.18)) : Math.min(22, dist * 0.08);
-    const qx = (a.x + b.x) / 2 + (-dy / dist) * curve;
-    const qy = (a.y + b.y) / 2 + (dx / dist) * curve;
-    const start = archMapOps.borderPoint(a, qx - a.x, qy - a.y, 4);
-    const end = archMapOps.borderPoint(b, qx - b.x, qy - b.y, 5);
-    const ang = Math.atan2(end.y - qy, end.x - qx);
-    const lx = end.x - 3 * Math.cos(ang);
-    const ly = end.y - 3 * Math.sin(ang);
-    const lineD = 'M ' + start.x.toFixed(1) + ' ' + start.y.toFixed(1) +
-      ' Q ' + qx.toFixed(1) + ' ' + qy.toFixed(1) +
-      ' ' + lx.toFixed(1) + ' ' + ly.toFixed(1);
-    return {lineD, headD: archMapOps.arrowPath(end.x, end.y, ang)};
-  },
-  highlight(svg, activeId) {
-    svg.classList.toggle('arch-map-hovering', Boolean(activeId));
-    const neighbors = new Set(activeId ? [activeId] : []);
-    for (const edgeEl of svg.querySelectorAll('.arch-edge')) {
-      const hit = Boolean(activeId) && (edgeEl.dataset.from === activeId || edgeEl.dataset.to === activeId);
-      edgeEl.classList.toggle('arch-active', hit);
-      if (hit) { neighbors.add(edgeEl.dataset.from); neighbors.add(edgeEl.dataset.to); }
-    }
-    for (const nodeEl of svg.querySelectorAll('.arch-node')) {
-      nodeEl.classList.toggle('arch-active', neighbors.has(nodeEl.dataset.nodeId));
-    }
-  },
-  renderEdgeGroup(edge, nodeById, pairSet) {
-    const a = nodeById.get(edge.from), b = nodeById.get(edge.to);
-    if (!a || !b) return null;
-    const hasPair = edge.from !== edge.to && pairSet.has(edge.to + '\0' + edge.from);
-    const {lineD, headD} = archMapOps.edgeGeometry(a, b, hasPair);
-    const g = archMapOps.svgEl('g', {class: 'arch-edge arch-edge-' + edge.kind});
-    g.dataset.from = edge.from;
-    g.dataset.to = edge.to;
-    const title = archMapOps.svgEl('title', {});
-    title.textContent = edge.label;
-    g.append(
-      title,
-      archMapOps.svgEl('path', {class: 'arch-edge-line', d: lineD}),
-      archMapOps.svgEl('path', {class: 'arch-edge-head', d: headD}),
-    );
-    return g;
-  },
-  renderNodeGroup(node, svg, onMore) {
-    const g = archMapOps.svgEl('g', {
-      class: 'arch-node arch-node-' + node.role,
-      tabindex: '0',
-      role: 'button',
-      'aria-label': node.role === 'more' ? 'Show ' + node.label + ' modules' : 'Jump to ' + node.fullTitle,
-    });
-    g.dataset.nodeId = node.id;
-    if (node.role === 'more') g.setAttribute(expanded, 'false');
-    const title = archMapOps.svgEl('title', {});
-    title.textContent = node.fullTitle;
-    const rect = archMapOps.svgEl('rect', {
-      class: 'arch-node-box',
-      x: (node.x - node.w / 2).toFixed(1),
-      y: (node.y - node.h / 2).toFixed(1),
-      width: node.w,
-      height: node.h,
-      rx: 8,
-      ry: 8,
-    });
-    const label = archMapOps.svgEl('text', {
-      class: 'arch-node-label',
-      x: node.x.toFixed(1),
-      y: node.y.toFixed(1),
-      'text-anchor': 'middle',
-      'dominant-baseline': 'central',
-    });
-    label.textContent = node.label;
-    g.append(title, rect, label);
-    g.addEventListener('mouseenter', () => archMapOps.highlight(svg, node.id));
-    g.addEventListener('mouseleave', () => archMapOps.highlight(svg, null));
-    g.addEventListener('focus', () => archMapOps.highlight(svg, node.id));
-    g.addEventListener('blur', () => archMapOps.highlight(svg, null));
-    const activate = () => {
-      if (node.role === 'more' && onMore) g.setAttribute(expanded, String(onMore()));
-      else if (node.routeId) navigate(node.routeId);
+  const stepBtn = (label, target, disabled) => {
+    const b = el('button', 'btn', label);
+    b.type = 'button';
+    b.disabled = disabled;
+    b.onclick = () => {
+      if (!target) return;
+      state.selectedIdx = target.index;
+      state.copiedFinding = null;
+      refreshBody();
     };
-    g.addEventListener('click', activate);
-    g.addEventListener('keydown', event => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); activate(); }
-    });
-    return g;
-  },
-  buildOverflowDrawer(overflow) {
-    const drawer = document.createElement('div');
-    drawer.className = 'arch-overflow';
-    drawer.hidden = true;
-    for (const node of overflow) {
-      const label = shortPath(node.id);
-      if (node.routeId) {
-        const chip = el('a', 'arch-overflow-chip', label);
-        chip.href = '#' + node.routeId;
-        drawer.append(chip);
-      } else {
-        drawer.append(el('span', 'arch-overflow-chip', label));
-      }
-    }
-    return drawer;
-  },
-  renderSvg(graph, label) {
-    const nodes = graph.nodes.map(n => ({...n}));
-    const {width, height} = archMapOps.layoutGraph(nodes);
-    const svg = archMapOps.svgEl('svg', {
-      class: 'arch-map-svg',
-      viewBox: '0 0 ' + width + ' ' + height,
-      role: 'img',
-      'aria-label': label,
-    });
-    svg.style.maxWidth = Math.max(width, 460) + 'px';
-    const edgeLayer = archMapOps.svgEl('g', {class: 'arch-edges'});
-    const nodeLayer = archMapOps.svgEl('g', {class: 'arch-nodes'});
-    const nodeById = new Map(nodes.map(n => [n.id, n]));
-    const pairSet = new Set(graph.edges.map(e => e.from + '\0' + e.to));
-    for (const edge of graph.edges) {
-      const g = archMapOps.renderEdgeGroup(edge, nodeById, pairSet);
-      if (g) edgeLayer.append(g);
-    }
-    const drawer = graph.overflow.length ? archMapOps.buildOverflowDrawer(graph.overflow) : null;
-    const toggleMore = drawer ? () => !(drawer.hidden = !drawer.hidden) : null;
-    for (const node of nodes) nodeLayer.append(archMapOps.renderNodeGroup(node, svg, toggleMore));
-    svg.append(edgeLayer, nodeLayer);
-    const wrap = el('div', 'arch-map-canvas', svg);
-    if (drawer) wrap.append(drawer);
-    return wrap;
-  },
-  buildLegend(nodes) {
-    const present = new Set(nodes.map(n => n.role));
-    const legend = el('div', 'arch-legend');
-    for (const role of ['cycle', 'hotspot', 'cluster', 'target']) {
-      if (!present.has(role)) continue;
-      legend.append(el('span', 'arch-legend-item arch-legend-' + role, el('span', 'arch-legend-dot'), archMapOps.ROLE_LABELS[role]));
-    }
-    return legend;
-  },
-  buildFindingCycle(f) {
-    const graph = archMapOps.parseCycleFinding(f);
-    if (!graph) return null;
-    const label = 'Import cycle map for ' + count(graph.totalModules, 'module');
-    const head = el('div', 'arch-map-head',
-      el('span', 'arch-map-title', 'Cycle map · ' + count(graph.totalModules, 'module')),
-      el('span', 'arch-map-hint', 'Click a module to inspect'),
-    );
-    const card = el('div', 'arch-map arch-map-compact', head, archMapOps.renderSvg(graph, label));
-    card.dataset.cycleKey = f.key;
-    return card;
-  },
-  buildSectionPanel(section) {
-    if (section !== 'targets' && section !== 'clusters') return null;
-    if (!archMapOps.hasMapData()) return null;
-    const graph = archMapOps.collectOverviewData();
-    if (!graph.nodes.length) return null;
-    const label = 'Cycle and architecture map with ' + count(graph.totalModules, 'module');
-    const meta = count(graph.totalModules, 'module') + (graph.edges.length ? ' · ' + count(graph.edges.length, 'edge') : '');
-    const head = el('div', 'arch-map-head',
-      el('div', 'arch-map-heading', el('span', 'arch-map-title', 'Cycle & Architecture Map'), el('span', 'arch-map-meta', meta)),
-      archMapOps.buildLegend(graph.nodes),
-    );
-    return el('div', 'arch-map arch-map-overview', head, archMapOps.renderSvg(graph, label));
-  },
-  renderViewBody(view, id, range) {
-    const {section, filtered, host} = view;
-    if (embedded && view === reader && problems.length > 1) {
-      const index = filtered.indexOf(routes.get(id)?.row);
-      if (index >= 0) readFinding(index);
-      else overview(reader.listStart);
-      return;
-    }
-    if (view === reader && problems.length > 1) host.append(filterStrip());
-    const archPanel = archMapOps.buildSectionPanel(section);
-    if (archPanel) host.append(archPanel);
-    const index = filtered.indexOf(routes.get(id)?.row);
-    const start = range?.[0] ?? Math.floor(Math.max(0, index) / pageSize) * pageSize;
-    view.list = el('div', 'rows');
-    page(view, start, range?.[1] ?? Math.min(start + pageSize, filtered.length));
-    host.append(view.list);
-  },
-  isVerifiedSelection(selectedSet) {
-    if (selectedSet.size !== includedMoves.length) return false;
-    for (const id of includedMoves) if (!selectedSet.has(id)) return false;
-    return true;
-  },
-  buildEditSelection(checkboxes, setAllSelected, onChange) {
-    const editCountNode = el('span', 'patch-disclosure-meta', reader.selectedMoves.size + ' of ' + includedMoves.length + ' refactors');
-    const summary = el('summary', '', el('span', 'patch-disclosure-title', 'Edit selection'), editCountNode);
-    const selectAllBtn = button('All', () => setAllSelected(true));
-    selectAllBtn.type = 'button';
-    selectAllBtn.className = 'picker-action';
-    named(selectAllBtn, 'Select all refactors');
-    const selectNoneBtn = button('None', () => setAllSelected(false));
-    selectNoneBtn.type = 'button';
-    selectNoneBtn.className = 'picker-action';
-    named(selectNoneBtn, 'Deselect all refactors');
-    const pickerList = el('div', 'patch-picker-list');
-    for (const id of includedMoves) {
-      const m = moves[id];
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = reader.selectedMoves.has(id);
-      cb.dataset.move = String(id);
-      cb.onchange = () => {
-        if (cb.checked) reader.selectedMoves.add(id);
-        else reader.selectedMoves.delete(id);
-        onChange();
-      };
-      checkboxes.set(id, cb);
-      const t = filesTotals(patches.get(m.patchId) ?? []);
-      const rowLabel = el(
-        'label',
-        'picker-item',
-        cb,
-        el('span', 'picker-title', prose(clipped(moveTitle(m), 64))),
-        el('bdi', 'picker-path', shortPath(m.path)),
-        el('span', 'stats', el('span', 'plus', '+' + t.plus), el('span', 'minus', '−' + t.minus)),
-      );
-      const row = el('div', 'picker-row', rowLabel);
-      const group = groups.find(g => g.some(e => e.move === id));
-      const entry = group?.find(e => e.move === id);
-      if (entry && group) {
-        const inspect = expand(el('span', '', 'Inspect'), () => moveBody(entry, group), false);
-        inspect.id = 'm-' + id;
-        inspect.className = 'move-inspect';
-        inspect.tabIndex = -1;
-        row.append(inspect);
-      }
-      pickerList.append(row);
-    }
-    const body = el('div', 'patch-disclosure-body',
-      el('div', 'picker-actions', selectAllBtn, selectNoneBtn),
-      pickerList,
-    );
-    const disclosure = el('details', 'patch-disclosure patch-edit-selection', summary, body);
-    return {disclosure, editCountNode};
-  },
-  targetLineTotals(clearedIndices, clearedKeys) {
-    const byFile = new Map();
-    for (const t of targets) {
-      const list = byFile.get(t.path) ?? [];
-      list.push(t);
-      byFile.set(t.path, list);
-    }
-    let total = 0, remaining = 0;
-    const fileLines = list => {
-      const mod = list.find(t => t.subject === '<module>');
-      return mod ? mod.lines : list.reduce((sum, t) => sum + t.lines, 0);
-    };
-    const isTargetCleared = t => {
-      if (Array.isArray(t.causeIndices) && t.causeIndices.length) {
-        return t.causeIndices.every(idx => clearedIndices.has(idx));
-      }
-      return Boolean(t.causes?.length && t.causes.every(k => clearedKeys.has(k)));
-    };
-    for (const list of byFile.values()) {
-      total += fileLines(list);
-      remaining += fileLines(list.filter(t => !isTargetCleared(t)));
-    }
-    return {total, remaining};
-  },
-  projectedCycles(selectedSet, cyclesBefore) {
-    if (cyclesBefore <= 0) return 0;
-    if (includedMoves.length > 0 && archMapOps.isVerifiedSelection(selectedSet)) {
-      return plan.endstate?.cyclic_files_after ?? cyclesBefore;
-    }
-    let delta = 0;
-    for (const id of selectedSet) delta += moves[id]?.payoff?.cyclic_files ?? 0;
-    return Math.max(0, cyclesBefore + delta);
-  },
-  addMoveClears(m, clearedIndices, fallbackKeys, clearedKeys) {
-    if (Array.isArray(m.clearsIndices)) {
-      for (const idx of m.clearsIndices) {
-        clearedIndices.add(idx);
-        const f = byIndex.get(idx);
-        if (f) clearedKeys.add(f.key);
-      }
-      return;
-    }
-    for (const k of m.clears ?? []) {
-      fallbackKeys.add(k);
-      clearedKeys.add(k);
-    }
-  },
-  collectCleared(selectedSet) {
-    const clearedIndices = new Set();
-    const fallbackKeys = new Set();
-    const clearedKeys = new Set();
-    let affectsCycle = false;
-    for (const id of selectedSet) {
-      const m = moves[id];
-      if (!m) continue;
-      if ((m.payoff?.cyclic_files ?? 0) < 0) affectsCycle = true;
-      archMapOps.addMoveClears(m, clearedIndices, fallbackKeys, clearedKeys);
-    }
-    return {clearedIndices, fallbackKeys, clearedKeys, affectsCycle};
-  },
-  countPriorities(clearedIndices, fallbackKeys) {
-    const byPriority = {P1: 0, P2: 0, P3: 0, P4: 0};
-    for (const idx of clearedIndices) {
-      const p = byIndex.get(idx)?.priority;
-      if (p && Object.hasOwn(byPriority, p)) byPriority[p]++;
-    }
-    let fallbackCount = 0;
-    for (const k of fallbackKeys) {
-      const f = byKey.get(k);
-      if (f && clearedIndices.has(f.index)) continue;
-      fallbackCount++;
-      if (f && Object.hasOwn(byPriority, f.priority)) byPriority[f.priority]++;
-    }
-    return {byPriority, exactCleared: clearedIndices.size + fallbackCount};
-  },
-  brokenCycles(clearedIndices, fallbackKeys) {
-    const broken = new Set();
-    for (const f of visible) {
-      if (archMapOps.CYCLE_RULES.has(f.rule) && (clearedIndices.has(f.index) || fallbackKeys.has(f.key))) {
-        broken.add(f.key);
-      }
-    }
-    return broken;
-  },
-  simulate(selectedSet) {
-    const {clearedIndices, fallbackKeys, clearedKeys, affectsCycle} = archMapOps.collectCleared(selectedSet);
-    const {byPriority, exactCleared} = archMapOps.countPriorities(clearedIndices, fallbackKeys);
-    const verified = archMapOps.isVerifiedSelection(selectedSet);
-    const clearedCount = verified && includedMoves.length > 0 && Number.isInteger(plan.endstate?.findings_cured)
-      ? plan.endstate.findings_cured
-      : exactCleared;
-    const cyclesBefore = plan.endstate?.cyclic_files_before ?? 0;
-    const cyclesAfter = archMapOps.projectedCycles(selectedSet, cyclesBefore);
-    const origHealth = data.summary?.health ?? null;
-    const {total, remaining} = archMapOps.targetLineTotals(clearedIndices, clearedKeys);
-    const projectedHealth = origHealth != null && origHealth < 100 && total > 0
-      ? Math.min(100, Math.max(origHealth, Math.round(100 - (100 - origHealth) * (remaining / total))))
-      : origHealth;
-    const brokenCycleKeys = archMapOps.brokenCycles(clearedIndices, fallbackKeys);
-    const touchesCycle = brokenCycleKeys.size > 0 || affectsCycle;
-    return {
-      clearedCount, byPriority, cyclesBefore, cyclesAfter,
-      origHealth, projectedHealth, brokenCycleKeys, touchesCycle, verified,
-    };
-  },
-  downloadLabelText(verified, narrowed, fileCount) {
-    if (verified) return narrowed ? 'Download all ' + count(fileCount, 'file') : 'Download patch';
-    return narrowed ? 'Download preview (all ' + count(fileCount, 'file') + ')' : 'Download preview patch';
-  },
-  affectedCycleFindings(selectedSet, sim) {
-    if (!sim.touchesCycle) return [];
-    const selectedPaths = new Set();
-    for (const id of selectedSet) {
-      const m = moves[id];
-      if (!m || (m.payoff?.cyclic_files ?? 0) >= 0) continue;
-      if (m.path) selectedPaths.add(m.path);
-    }
-    return visible.filter(f => {
-      if (!archMapOps.CYCLE_RULES.has(f.rule)) return false;
-      if (sim.brokenCycleKeys.has(f.key)) return true;
-      return selectedPaths.has(f.path) || archMapOps.cyclePathsFromMessage(f).some(p => selectedPaths.has(p));
-    });
-  },
-  renderSummaryParts(filesText, statNode, sim) {
-    const parts = [
-      el('span', 'patch-files-count', filesText),
-      el('span', 'patch-sep', '·'),
-      statNode,
-    ];
-    if (includedMoves.length > 0) {
-      parts.push(el('span', 'patch-sep', '·'), el('span', 'patch-resolved', count(sim.clearedCount, 'finding') + ' resolved'));
-    }
-    if (sim.cyclesBefore > 0 && sim.cyclesAfter < sim.cyclesBefore) {
-      parts.push(el('span', 'sim-pill sim-cycles sim-good', 'cycles: ' + sim.cyclesBefore + ' → ' + sim.cyclesAfter));
-    }
-    if (sim.origHealth != null && sim.projectedHealth > sim.origHealth) {
-      parts.push(el('span', 'sim-pill sim-health sim-good', 'Health ' + sim.origHealth + ' → ' + sim.projectedHealth));
-    }
-    return parts;
-  },
-  syncPatchHeader(ctx) {
-    const {summaryLine, previewBar, cycleSlot, download, downloadLabel, copy, shown, currentExport, editCountNode} = ctx;
-    const sim = archMapOps.simulate(reader.selectedMoves);
-    const verified = !includedMoves.length || sim.verified;
-    const totals = filesTotals(shown);
-    const statNode = el('span', 'stats', el('span', 'plus', '+' + totals.plus), el('span', 'minus', '−' + totals.minus));
-    const narrowed = shown.length < currentExport.length;
-    const filesText = narrowed
-      ? 'Showing ' + shown.length + ' of ' + count(currentExport.length, 'file')
-      : count(shown.length, 'file');
-    summaryLine.dataset.simFindings = String(sim.clearedCount);
-    summaryLine.dataset.simCyclesBefore = String(sim.cyclesBefore);
-    summaryLine.dataset.simCyclesAfter = String(sim.cyclesAfter);
-    summaryLine.dataset.verified = String(verified);
-    if (sim.projectedHealth != null) summaryLine.dataset.simHealth = String(sim.projectedHealth);
-    summaryLine.replaceChildren(...archMapOps.renderSummaryParts(filesText, statNode, sim));
+    return b;
+  };
+  const copyBtn = el('button', 'btn push', state.copiedFinding === cur.index ? 'Copied' : 'Copy for agent');
+  copyBtn.type = 'button';
+  copyBtn.onclick = () => {
+    state.copiedFinding = cur.index;
+    copyAndNotify(findingText(cur), 'Copied finding for agent', refreshBody);
+  };
+  return el('div', 'reader-nav', backBtn, stepBtn('Previous', flat[curIdx - 1], curIdx <= 0), stepBtn('Next', flat[curIdx + 1], curIdx >= flat.length - 1), copyBtn);
+}
 
-    previewBar.hidden = verified || !includedMoves.length;
-    if (editCountNode) editCountNode.textContent = reader.selectedMoves.size + ' of ' + includedMoves.length + ' refactors';
+function buildFindingReader(flat, ctx, refreshBody) {
+  const { model, state } = ctx;
+  const reader = el('main', 'pane reader');
+  reader.id = 'results';
+  reader.tabIndex = -1;
+  const pad = el('div', 'pad');
+  const curIdx = flat.findIndex(f => f.index === state.selectedIdx);
+  const cur = curIdx >= 0 ? flat[curIdx] : null;
 
-    const dlText = archMapOps.downloadLabelText(verified, narrowed, currentExport.length);
-    downloadLabel.textContent = dlText;
-    named(download, dlText);
-    named(copy, verified ? 'Copy full patch' : 'Copy preview patch');
+  if (!cur) {
+    pad.append(
+      el('h1', 'heading', model.visible.length ? 'No matching findings' : 'No findings'),
+      el('p', 'help-lead', model.visible.length ? 'Clear the search box or pick another category.' : count(model.data.files?.analyzed ?? 0, 'file') + ' analyzed with zero findings.'),
+    );
+    reader.append(pad);
+    return reader;
+  }
 
-    const cycleFindings = archMapOps.affectedCycleFindings(reader.selectedMoves, sim);
-    if (!cycleFindings.length) {
-      cycleSlot.hidden = true;
-      cycleSlot.replaceChildren();
-      return sim;
+  pad.append(buildReaderNav({ flat, curIdx, cur, ctx, refreshBody }));
+  pad.append(el('h1', 'heading', groupHeadline(cur.rule, cur)));
+  const subtitle = cur.help && cur.help !== cur.message ? capitalize(cur.help) : cur.message;
+  pad.append(renderInlineText(el('p', 'help-lead'), subtitle));
+
+  const frames = framesFor(cur, model);
+  const panel = el('div', 'panel reader-panel');
+  for (let i = 0; i < frames.length; i++) {
+    const fr = frames[i];
+    panel.append(
+      el(
+        'div',
+        '',
+        el('div', 'fr', el('span', fr.isFix ? 'fr-label-fix' : 'fr-label', fr.label), el('span', 'mono loc push', fr.loc)),
+        renderCodeBlock(fr.lines, i === frames.length - 1),
+      ),
+    );
+  }
+  pad.append(panel);
+
+  if (cur.traceInput) pad.append(el('p', 'reader-note', 'Failing input: ', el('code', '', cur.traceInput)));
+  if (cur.evidence?.reason) pad.append(renderInlineText(el('p', 'reader-note'), cur.evidence.reason));
+  if (cur.also?.length) pad.append(el('p', 'reader-note', 'Also matched: ', el('code', '', cur.also.map(a => a.rule).join(', '))));
+  pad.append(el('div', 'mono loc reader-foot', cur.path + ':' + cur.span.line));
+
+  reader.append(pad);
+  return reader;
+}
+
+function renderFindingsBody(panes, ctx) {
+  const { model, state, ui } = ctx;
+  const groups = filteredGroups(model, state);
+  const flat = groups.flatMap(g => g.items);
+  const first = flat[0];
+  if (first && !flat.some(f => f.index === state.selectedIdx)) {
+    state.selectedIdx = first.index;
+  }
+  const refresh = () => renderFindingsBody(panes, ctx);
+  const side = buildFindingsList(groups, ctx, refresh);
+  const reader = buildFindingReader(flat, ctx, refresh);
+  panes.replaceChildren(side, reader);
+  side.scrollTop = ui.listScrollTop;
+}
+
+function renderFindingsPage(ctx) {
+  const { app, model, state, ui, render } = ctx;
+  const shell = el('div', 'shell ' + (state.phoneView === 'reader' ? 'v-reader' : 'v-list'));
+  shell.append(buildTopBar(ctx));
+
+  const strip = el('div', 'tabs strip', ...buildLensButtons(model, state, id => {
+    state.lens = id;
+    const first = filteredGroups(model, state)[0]?.items[0];
+    if (first) state.selectedIdx = first.index;
+    state.copiedFinding = null;
+    ui.listScrollTop = 0;
+    render();
+  }));
+  strip.setAttribute('role', 'group');
+  strip.setAttribute(ATTR_LABEL, 'Filter findings');
+
+  const search = el('input', 'find push');
+  search.id = 'q-app';
+  search.type = 'search';
+  search.setAttribute(ATTR_LABEL, 'Search findings');
+  search.placeholder = 'Search';
+  search.value = state.q;
+  search.oninput = e => {
+    state.q = e.target.value;
+    const panes = app.querySelector('.panes');
+    if (panes) renderFindingsBody(panes, ctx);
+  };
+  ui.searchInput = search;
+  strip.append(search);
+  shell.append(strip);
+
+  const panes = el('div', 'panes');
+  shell.append(panes);
+  app.replaceChildren(shell);
+  renderFindingsBody(panes, ctx);
+}
+
+function downloadPatchFile(files, repoName) {
+  const blob = new Blob([buildPatchString(files)], { type: 'text/x-diff;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = el('a');
+  a.href = url;
+  a.download = (repoName || 'slopzero') + '.patch';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  announce('Downloaded patch');
+}
+
+function buildPatchCard(f, idx, ctx) {
+  const { state, render } = ctx;
+  const isOpen = !state.shutFiles.has(idx);
+  const headBtn = el(
+    'button',
+    isOpen ? 'fr fr-btn' : 'fr fr-btn fr-closed',
+    el('span', 'mono cut fr-path', f.displayPath),
+    el('span', 'sub wide cut fr-why', f.why),
+    el('span', 'mono push fr-stats', el('span', 'plus', '+' + f.plus), ' ', el('span', 'minus', '−' + f.minus)),
+    chevronSvg(isOpen),
+  );
+  headBtn.type = 'button';
+  headBtn.setAttribute('aria-expanded', String(isOpen));
+  headBtn.onclick = () => {
+    if (isOpen) state.shutFiles.add(idx);
+    else state.shutFiles.delete(idx);
+    render();
+  };
+  const card = el('section', 'panel', headBtn);
+  if (!isOpen) return card;
+
+  const grid = el('div', state.splitDiff ? 'diff-grid diff-grid-split' : 'diff-grid');
+  grid.append(state.splitDiff ? diffOps.renderSplit(f.parsedHunks) : diffOps.renderUnified(f.parsedHunks));
+  card.append(grid);
+  return card;
+}
+
+function buildPatchSidebar(ctx) {
+  const { model, state, render } = ctx;
+  const side = el('section', 'pane side side-files');
+  side.setAttribute(ATTR_LABEL, 'Files in the patch');
+  for (let i = 0; i < model.patchFiles.length; i++) {
+    const f = model.patchFiles[i];
+    const cb = el('input', 'file-cb');
+    cb.type = 'checkbox';
+    cb.checked = !state.offFiles.has(i);
+    cb.onchange = () => {
+      if (cb.checked) state.offFiles.delete(i);
+      else state.offFiles.add(i);
+      state.copiedPatch = false;
+      render();
+    };
+    const pathSpan = el('span', 'mono cut', f.displayPath);
+    pathSpan.title = f.path;
+    side.append(el('label', 'file-row', cb, pathSpan, el('span', 'mono', el('span', 'plus', '+' + f.plus), ' ', el('span', 'minus', '−' + f.minus))));
+  }
+  return side;
+}
+
+function renderPatchPage(ctx) {
+  const { app, model, state, render } = ctx;
+  const shell = el('div', 'shell', buildTopBar(ctx));
+  const activeFiles = model.patchFiles.map((f, i) => ({ f, i })).filter(({ i }) => !state.offFiles.has(i));
+  const totalPlus = activeFiles.reduce((a, { f }) => a + f.plus, 0);
+  const totalMinus = activeFiles.reduce((a, { f }) => a + f.minus, 0);
+  const clearedUnion = new Set(activeFiles.flatMap(({ f }) => [...f.clearedKeys]));
+  const clearedCount =
+    state.offFiles.size === 0 && typeof model.plan.endstate?.findings_cured === 'number'
+      ? model.plan.endstate.findings_cured
+      : clearedUnion.size || activeFiles.reduce((a, { f }) => a + f.clears, 0);
+
+  const meta = el(
+    'div',
+    'patch-meta',
+    el('h1', 'heading', 'Clears ' + clearedCount + ' of ' + model.visible.length + ' findings'),
+    el('p', 'sub', count(activeFiles.length, 'file') + ', ', el('span', 'plus', '+' + totalPlus), ' ', el('span', 'minus', '−' + totalMinus)),
+  );
+  const splitBtn = el('button', 'btn', state.splitDiff ? 'Unified view' : 'Split view');
+  splitBtn.type = 'button';
+  splitBtn.onclick = () => { state.splitDiff = !state.splitDiff; render(); };
+
+  const copyBtn = el('button', 'btn', state.copiedPatch ? 'Copied' : 'Copy patch');
+  copyBtn.type = 'button';
+  copyBtn.disabled = !activeFiles.length;
+  copyBtn.onclick = () => {
+    state.copiedPatch = true;
+    copyAndNotify(buildPatchString(activeFiles.map(x => x.f)), 'Copied patch', render);
+  };
+
+  const dlBtn = el('button', 'btn btn-primary', 'Download patch');
+  dlBtn.type = 'button';
+  dlBtn.disabled = !activeFiles.length;
+  dlBtn.onclick = () => downloadPatchFile(activeFiles.map(x => x.f), model.view?.repo || model.data.repo);
+
+  shell.append(el('div', 'bar bar-patch', meta, splitBtn, copyBtn, dlBtn));
+
+  const main = el('main', 'pane');
+  main.id = 'results';
+  main.tabIndex = -1;
+  const pad = el('div', 'pad pad-stack');
+  if (!activeFiles.length) {
+    pad.append(el('div', CLS_EMPTY, 'Select at least one file to preview or download the patch.'));
+  } else {
+    for (const { f, i } of activeFiles) pad.append(buildPatchCard(f, i, ctx));
+  }
+  main.append(pad);
+  shell.append(el('div', 'panes panes-patch', buildPatchSidebar(ctx), main));
+  app.replaceChildren(shell);
+}
+
+function stepFindingSelection(delta, ctx) {
+  const { model, state, ui } = ctx;
+  const flat = filteredGroups(model, state).flatMap(g => g.items);
+  const idx = flat.findIndex(f => f.index === state.selectedIdx);
+  const target = idx >= 0 ? flat[idx + delta] : undefined;
+  if (!target) return false;
+  state.selectedIdx = target.index;
+  state.copiedFinding = null;
+  const panes = ui.app.querySelector('.panes');
+  if (panes) renderFindingsBody(panes, ctx);
+  return true;
+}
+
+const NAV_KEYS = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 };
+
+function handleKeydown(e, ctx) {
+  const { state, ui, render } = ctx;
+  const active = document.activeElement;
+  if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA') {
+    if (e.key === 'Escape') {
+      if (state.q) { state.q = ''; render(); }
+      active.blur();
     }
-    cycleSlot.hidden = false;
-    const previews = [];
-    for (const f of cycleFindings) {
-      const graph = archMapOps.parseCycleFinding(f);
-      if (!graph) continue;
-      const head = el('div', 'arch-map-head',
-        el('span', 'arch-map-title', 'Cycle preview · ' + count(graph.totalModules, 'module')),
-        el('span', 'sim-pill sim-good', 'Cycle broken'),
-      );
-      const card = el('div', 'arch-map arch-map-compact', head, archMapOps.renderSvg(graph, 'Affected cycle preview for ' + count(graph.totalModules, 'module')));
-      card.dataset.cycleState = 'broken';
-      previews.push(card);
-    }
-    cycleSlot.replaceChildren(...previews);
-    return sim;
+    return;
+  }
+  if (e.key === '/' && state.page === PAGE_FINDINGS && ui.searchInput) {
+    e.preventDefault();
+    ui.searchInput.focus();
+    return;
+  }
+  if (e.key === 'Escape' && state.phoneView === 'reader') {
+    state.phoneView = 'list';
+    render();
+    return;
+  }
+  const delta = state.page === PAGE_FINDINGS ? (NAV_KEYS[e.key] ?? 0) : 0;
+  if (delta && stepFindingSelection(delta, ctx)) e.preventDefault();
+}
+
+function applyLocationHash(model, state) {
+  const h = location.hash;
+  if (h === '#patch' && model.patchFiles.length) {
+    state.page = PAGE_PATCH;
+    return;
+  }
+  const m = h.match(HASH_FINDING_RE);
+  if (!m) return;
+  const rawIdx = Number(m[1]);
+  const found = model.visible.find(f => f.index === (model.aliases.get(rawIdx) ?? rawIdx));
+  if (!found) return;
+  state.page = PAGE_FINDINGS;
+  state.selectedIdx = found.index;
+  state.inlineOpen = found.index;
+  state.phoneView = 'reader';
+}
+
+const viewOps = {
+  renderInline(ctx) {
+    renderInline(ctx);
+  },
+  renderFindings(ctx) {
+    renderFindingsPage(ctx);
+  },
+  renderPatch(ctx) {
+    renderPatchPage(ctx);
   },
 };
 
-restore();
+async function boot() {
+  const app = document.getElementById('app');
+  if (!app) return;
+  const { data, view } = await compactOps.loadPayloads();
+
+  const hostStyle = getComputedStyle(document.documentElement);
+  const embedded =
+    window.self !== window.top ||
+    Boolean(hostStyle.getPropertyValue('--foreground') && hostStyle.getPropertyValue('--background'));
+  document.documentElement.classList.toggle('embedded', embedded);
+  document.documentElement.classList.add('js-ready');
+
+  const model = modelOps.unpack(data, view);
+  const state = {
+    theme: detectDarkHost() ? 'dark' : 'light',
+    page: PAGE_FINDINGS,
+    lens: '',
+    q: '',
+    selectedIdx: model.visible[0]?.index ?? null,
+    phoneView: 'list',
+    expandedGroups: new Set(),
+    copiedFinding: null,
+    offFiles: new Set(),
+    shutFiles: new Set(model.patchFiles.length > 8 ? model.patchFiles.map((_, i) => i).slice(4) : []),
+    splitDiff: false,
+    copiedPatch: false,
+    inlineOpen: model.visible[0]?.index ?? null,
+    inlineTab: null,
+    inlineAll: false,
+  };
+  const ui = { app, searchInput: null, listScrollTop: 0 };
+  const applyTheme = () => {
+    app.style.colorScheme = state.theme;
+    document.documentElement.style.colorScheme = state.theme;
+  };
+  const ctx = { app, model, state, ui, applyTheme, render: () => {} };
+  ctx.render = () => {
+    if (embedded) viewOps.renderInline(ctx);
+    else if (state.page === PAGE_PATCH && model.patchFiles.length) viewOps.renderPatch(ctx);
+    else viewOps.renderFindings(ctx);
+  };
+
+  applyLocationHash(model, state);
+  applyTheme();
+
+  const ac = new AbortController();
+  if (!embedded) {
+    window.addEventListener('keydown', e => handleKeydown(e, ctx), { signal: ac.signal });
+  }
+  window.addEventListener('hashchange', () => { applyLocationHash(model, state); ctx.render(); }, { signal: ac.signal });
+  window.addEventListener('pagehide', () => ac.abort(), { once: true });
+
+  ctx.render();
+}
+
+void boot();
