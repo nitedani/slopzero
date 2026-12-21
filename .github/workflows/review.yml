@@ -6,17 +6,22 @@ on:
 permissions: {}
 
 concurrency:
-  group: slopzero-review-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
+  group: slopzero-review-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_sha) }}
   cancel-in-progress: true
 
-# Both jobs use the same trusted formatter. Neither job checks out the pull request.
+# Scan and comment use the same trusted formatter. Neither job checks out the pull request.
 env:
-  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/e1f4438acedaeffc8e6a3b6bc6b683b7d0af68ba/.github/review/report.py
-  FORMATTER_SHA256: b8a7204c1ea963b5a544e8bdac8bdfcd1a3ede5efb094f04e2bf786c61509785
+  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/021832e6948db8854e8bcfec58dcf0766faecbf2/.github/review/report.py
+  FORMATTER_SHA256: 8e988b6b4a4c3da8c8e1e67a97744e0e3331c58f8377a3d0027fa3ff6579371e
 
 jobs:
   handoff:
-    if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.event.action != 'edited' || github.event.changes.base != null)
+      && github.event.pull_request.state == 'open'
+      && !github.event.pull_request.draft
+      && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -27,6 +32,7 @@ jobs:
     if: >-
       (
         (github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        && (github.event.action != 'edited' || github.event.changes.base != null)
         && github.event.pull_request.state == 'open'
         && !github.event.pull_request.draft
       )
@@ -50,33 +56,47 @@ jobs:
           curl -fsSL --retry 3 "$FORMATTER" -o report.py
           echo "$FORMATTER_SHA256  report.py" | sha256sum --check
           python3 -I report.py resolve
-      - name: Fetch both commit histories without materializing the proposed tree
+      - name: Fetch commit histories without materializing the proposed tree
         id: fetch
         if: steps.target.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE: ${{ steps.target.outputs.base }}
-          HEAD_SHA: ${{ steps.target.outputs.head }}
-          HEAD_REF: ${{ steps.target.outputs.ref }}
         run: |
           git init -q --template= repo
-          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          echo "::add-mask::$auth"
-          git -C repo -c "http.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --no-recurse-submodules \
-            "https://github.com/$GITHUB_REPOSITORY.git" "$BASE:refs/slopzero/base" "$HEAD_REF:refs/slopzero/head"
-          if [ "$(git -C repo rev-parse refs/slopzero/base)" != "$BASE" ] || [ "$(git -C repo rev-parse refs/slopzero/head)" != "$HEAD_SHA" ]; then
-            echo "Pull request commits moved before fetch; skipping."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git -C repo update-ref --no-deref HEAD "$HEAD_SHA"
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-      - name: Verify the Linux release and compare the PR to its merge base
+          export AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          python3 -I - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          targets = json.loads(Path("targets.json").read_text())
+          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}.git"
+          auth = os.environ["AUTH"]
+          kept = []
+          for t in targets:
+              n, base, head = t["number"], t["base"], t["head"]
+              res = subprocess.run(
+                  ["git", "-C", "repo", "-c", f"http.extraheader=AUTHORIZATION: basic {auth}",
+                   "fetch", "--no-tags", "--no-recurse-submodules", url,
+                   f"{base}:refs/slopzero/base-{n}", f"refs/pull/{n}/head:refs/slopzero/head-{n}"],
+                  check=False,
+              )
+              if res.returncode != 0:
+                  print(f"Fetch skipped for PR #{n}.")
+                  continue
+              got_base = subprocess.check_output(["git", "-C", "repo", "rev-parse", f"refs/slopzero/base-{n}"], text=True).strip()
+              got_head = subprocess.check_output(["git", "-C", "repo", "rev-parse", f"refs/slopzero/head-{n}"], text=True).strip()
+              if got_base != base or got_head != head:
+                  print(f"Pull request #{n} commits moved before fetch; skipping.")
+                  continue
+              kept.append(t)
+          Path("targets.json").write_text(json.dumps(kept))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"ready={'true' if kept else 'false'}", file=out)
+          PY
+      - name: Verify the Linux release and compare each PR to its merge base
         if: steps.fetch.outputs.ready == 'true'
         env:
           SLOPZERO_NO_UPDATE: '1'
-          BASE: ${{ steps.target.outputs.base }}
-          HEAD_SHA: ${{ steps.target.outputs.head }}
         run: |
           release=https://github.com/nitedani/slopzero/releases/latest/download
           archive=slopzero-x86_64-unknown-linux-musl.tar.gz
@@ -85,12 +105,23 @@ jobs:
           awk -v file="$archive" '$2 == file { print }' SHA256SUMS | sha256sum --check
           tar -xzf "$archive" slopzero
           ./slopzero --version
-          (cd repo && ../slopzero --diff "$BASE...$HEAD_SHA" --format json --fail-on none) > slopzero.json
+          python3 -I - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          for t in json.loads(Path("targets.json").read_text()):
+              n, base, head = t["number"], t["base"], t["head"]
+              subprocess.run(["git", "-C", "repo", "update-ref", "--no-deref", "HEAD", head], check=True)
+              out = subprocess.check_output(
+                  ["../slopzero", "--diff", f"{base}...{head}", "--format", "json", "--fail-on", "none"],
+                  cwd="repo",
+              )
+              Path(f"slopzero-{n}.json").write_bytes(out)
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.fetch.outputs.ready == 'true'
         with:
           name: slopzero-${{ steps.target.outputs.number }}-${{ github.run_attempt }}
-          path: slopzero.json
+          path: slopzero-*.json
           if-no-files-found: error
       - name: Prepare the review and job summary
         id: format
