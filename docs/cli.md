@@ -28,7 +28,7 @@ Copy [slopzero.yml](../.github/workflows/slopzero.yml) and [slopzero-comment.yml
 
 When a pull request is ready, `github-actions[bot]` updates one comment and links to the scanned lines. New commits trigger another review. The workflow saves the full JSON report as an artifact. Findings alone do not fail the job.
 
-Same-repo pull requests scan and comment directly on `pull_request`. Fork pull requests trigger `slopzero-comment.yml` via `workflow_run` on the default branch, which re-runs the checksum-verified Linux binary against the two GitHub revisions without checking out fork code or downloading untrusted artifacts. Both workflows use only the built-in repository token and need no `pull_request_target` policy override.
+Same-repo pull requests scan and comment directly on `pull_request`. Fork pull requests run a read-only handoff step on `pull_request` (respecting GitHub's fork approval button) and then trigger `slopzero-comment.yml` via `workflow_run` on the default branch, which performs the single scan, uploads the report artifact, and updates the comment without checking out fork code. Both workflows use only the built-in repository token and need no `pull_request_target` policy override.
 
 ## Output
 
