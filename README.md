@@ -17,12 +17,12 @@ pnpm dlx slopzero --format html > report.html
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
-  <img alt="slopzero HTML report showing priority filters, a P1 floating-promise finding on checkout.ts with an inline verified diff, and Evidence disclosure" src="assets/report-light.png">
+  <img alt="slopzero HTML report showing Correctness, Shape, Types, Tests, and Docs lenses with floating-promise findings and collapsible Evidence" src="assets/report-light.png">
 </picture>
 
 ## What it proves automatically
 
-Every scan runs the full static, dataflow, and whole-program proof suite with no config files or opt-in flags. Findings are prioritized `P1` through `P4` and include concrete failing inputs and cross-file traces.
+Every scan runs the full static, dataflow, and whole-program proof suite with no config files or opt-in flags. Findings are grouped by **Correctness**, **Shape**, **Types**, **Tests**, and **Docs**, with concrete failing inputs and cross-file traces.
 
 - Cross-file null dereferences, unhandled promise rejections, async races, and `node_modules` dependency summaries
 - Taint and escaping bugs across HTML, `<script>`, SQL, shell, URL, and dynamic `RegExp` sinks
@@ -37,23 +37,26 @@ Fixes cover both local bugs (async, types, safety) and structural refactors such
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diff-studio-dark.png">
-  <img alt="slopzero Patch view showing five edited files, cycle resolution from 2 to 0, health rising from 55 to 97, Download patch and Copy patch controls, and syntax-highlighted diffs" src="assets/diff-studio-light.png">
+  <img alt="slopzero Patch view showing edited files, resolved finding count, Download patch and Copy patch controls, and inline syntax-highlighted diffs" src="assets/diff-studio-light.png">
 </picture>
 
-## Native TypeScript model checking (`*.tla.ts`)
+## Native TypeScript model checking (`@invariant` and `*.tla.ts`)
 
-Add a `*.tla.ts` file or annotate any TypeScript module with `@invariant`, `@always`, `@eventually`, `@fair`, `@noDeadlock`, or `@refines` and run `slopzero`. Its native Rust BFS and Tarjan-SCC model checker explores reachable states directly on TypeScript (including `async`/`await`, `Promise`, and `setTimeout` interleavings) and prints the shortest counterexample trace.
+Add `/** @invariant */` (or `@always`, `@eventually`, `@fair`, `@noDeadlock`, `@refines`) at module scope, inside any function (closures, factories, or React `useState` components), or in a dedicated `*.tla.ts` spec, then run `slopzero`. Its parallel Rust BFS and Tarjan-SCC model checker explores up to 1,000,000 reachable states directly on TypeScript (including `async`/`await`, `Promise`, and `setTimeout` interleavings) and prints the shortest counterexample trace.
 
 ```ts
-// bank.tla.ts
+// Inside any .ts module (or a standalone *.tla.ts spec)
 let balances = { alice: 2, bob: 2 };
 
-export const transfer = (from: "alice" | "bob", to: "alice" | "bob", amount: 1 | 2) => {
+export function transfer(from: "alice" | "bob", to: "alice" | "bob", amount: 1 | 2) {
   balances[from] -= amount;
   balances[to] += amount;
-};
+}
 
-export const noOverdraft = () => balances.alice >= 0 && balances.bob >= 0;
+/** @invariant */
+function noOverdraft() {
+  return balances.alice >= 0 && balances.bob >= 0;
+}
 ```
 
 ## How slopzero compares
@@ -64,7 +67,7 @@ export const noOverdraft = () => balances.alice >= 0 && balances.bob >= 0;
 | Built-in TypeScript 7.1 type checker | Yes | Plugin | Partial | Plugin | TS | No |
 | Cross-file null, taint, and offline bug proofs | Yes | No | No | No | No | Manual spec |
 | In-memory verified multi-file patches | Yes | No | No | No | No | No |
-| `*.tla.ts` invariant and liveness model checking | Yes | No | No | No | No | Yes |
+| Inline `@invariant` and `*.tla.ts` model checking | Yes | No | No | No | No | `*.tla.ts` only |
 | Unused files, exports, and module cycles | Yes | Plugin | Partial | Partial | Yes | No |
 | Offline HTML report and `.patch` export | Yes | No | No | No | No | No |
 | Code formatting | No | No | Yes | No | No | No |

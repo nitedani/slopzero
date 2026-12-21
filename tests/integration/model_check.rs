@@ -492,3 +492,67 @@ function channelsMutuallyExclusive() {
     assert!(inv[0].message.contains("channelsMutuallyExclusive"), "{}", inv[0].message);
     assert!(inv[0].message.contains("setChannelError"), "{}", inv[0].message);
 }
+
+#[test]
+fn inline_invariant_inside_nested_closure_factory_and_react_use_state() {
+    // 1. Closure factory with local `let` state, default param, returned object methods, and nested `@invariant`.
+    let factory = r#"
+export function createPool(max = 2) {
+  let active = 0;
+
+  /** @invariant */
+  function withinBounds() {
+    return active >= 0 && active <= max;
+  }
+
+  return {
+    acquire() {
+      if (active < max) active += 1;
+    },
+    release() {
+      active -= 1;
+    },
+  };
+}
+"#;
+    let factory_hits = run_rules(&[("src/pool.ts", factory)], &["spec-invariant-violation", "unused-binding"]);
+    assert_eq!(factory_hits.len(), 1, "expected release underflow in closure factory: {factory_hits:?}");
+    assert!(factory_hits[0].message.contains("withinBounds"), "{}", factory_hits[0].message);
+    assert!(factory_hits[0].message.contains("release()"), "{}", factory_hits[0].message);
+
+    // Guarding release makes the nested closure invariant pass with zero findings.
+    let fixed_factory = factory.replace("active -= 1;", "if (active > 0) active -= 1;");
+    let clean_factory = run_rules(&[("src/pool.ts", &fixed_factory)], &["spec-invariant-violation", "unused-binding"]);
+    assert!(clean_factory.is_empty(), "guarded closure factory should pass: {clean_factory:?}");
+
+    // 2. React component with `useState` direct + functional updater and nested `@invariant`.
+    let component = r#"
+declare function useState<T>(init: T): [T, (next: T | ((prev: T) => T)) => void];
+
+export function Counter() {
+  const [count, setCount] = useState(0);
+
+  function increment() {
+    if (count < 2) setCount((prev) => prev + 1);
+  }
+  function decrement() {
+    setCount((prev) => prev - 1);
+  }
+
+  /** @invariant */
+  function neverNegative() {
+    return count >= 0;
+  }
+
+  return { increment, decrement };
+}
+"#;
+    let react_hits = run_rules(&[("src/Counter.tsx", component)], &["spec-invariant-violation", "unused-binding"]);
+    assert_eq!(react_hits.len(), 1, "expected decrement underflow in React component: {react_hits:?}");
+    assert!(react_hits[0].message.contains("neverNegative"), "{}", react_hits[0].message);
+    assert!(react_hits[0].message.contains("decrement()"), "{}", react_hits[0].message);
+
+    let fixed_component = component.replace("setCount((prev) => prev - 1);", "if (count > 0) setCount((prev) => prev - 1);");
+    let clean_react = run_rules(&[("src/Counter.tsx", &fixed_component)], &["spec-invariant-violation", "unused-binding"]);
+    assert!(clean_react.is_empty(), "guarded React component should pass: {clean_react:?}");
+}

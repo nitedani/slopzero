@@ -90,48 +90,49 @@ fn check_program(program: &Program, out: &mut Vec<Finding>, want_safety: bool) {
             continue;
         }
         let mut visited_files = BTreeSet::new();
-        let Some(module) = extract_spec_from_program(program, file_id, &mut visited_files) else { continue };
-        if module.vars.is_empty() || (module.actions.is_empty() && module.properties.is_empty()) {
-            continue;
-        }
-        let report = check_spec(&module);
-        for v in report.violations {
-            let is_safety = matches!(
-                v.kind,
-                ViolationKind::Invariant
-                    | ViolationKind::CheckRuntimeError
-                    | ViolationKind::ActionProperty
-                    | ViolationKind::ActionRuntimeError
-                    | ViolationKind::Refinement
-            );
-            if is_safety != want_safety {
+        for module in extract_specs_from_program(program, file_id, &mut visited_files) {
+            if module.vars.is_empty() || (module.actions.is_empty() && module.properties.is_empty()) {
                 continue;
             }
-            let rule = if is_safety { &INVARIANT_RULE } else { &LIVENESS_RULE };
-            let steps_preview = v
-                .trace
-                .iter()
-                .enumerate()
-                .map(|(i, s)| format!("{}. {}: {}", i + 1, s.action, s.state_summary))
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            let cycle_note = v.cycle_start.map_or_else(String::new, |c| format!(" (cycle repeats from step {})", c + 1));
-            let msg = format!(
-                "{} (explored {} state(s), {} transition(s)): {steps_preview}{cycle_note}",
-                v.detail, report.states_explored, report.transitions
-            );
-            let mut finding = Finding::new(rule, &facts.path, v.span, &v.property, &v.property, msg);
-            finding.witness = v
-                .trace
-                .iter()
-                .enumerate()
-                .map(|(i, step)| Witness {
-                    path: facts.path.clone(),
-                    span: v.span,
-                    note: format!("State {} <{}>: {}", i + 1, step.action, step.state_summary),
-                })
-                .collect();
-            out.push(finding);
+            let report = check_spec(&module);
+            for v in report.violations {
+                let is_safety = matches!(
+                    v.kind,
+                    ViolationKind::Invariant
+                        | ViolationKind::CheckRuntimeError
+                        | ViolationKind::ActionProperty
+                        | ViolationKind::ActionRuntimeError
+                        | ViolationKind::Refinement
+                );
+                if is_safety != want_safety {
+                    continue;
+                }
+                let rule = if is_safety { &INVARIANT_RULE } else { &LIVENESS_RULE };
+                let steps_preview = v
+                    .trace
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{}. {}: {}", i + 1, s.action, s.state_summary))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                let cycle_note = v.cycle_start.map_or_else(String::new, |c| format!(" (cycle repeats from step {})", c + 1));
+                let msg = format!(
+                    "{} (explored {} state(s), {} transition(s)): {steps_preview}{cycle_note}",
+                    v.detail, report.states_explored, report.transitions
+                );
+                let mut finding = Finding::new(rule, &facts.path, v.span, &v.property, &v.property, msg);
+                finding.witness = v
+                    .trace
+                    .iter()
+                    .enumerate()
+                    .map(|(i, step)| Witness {
+                        path: facts.path.clone(),
+                        span: v.span,
+                        note: format!("State {} <{}>: {}", i + 1, step.action, step.state_summary),
+                    })
+                    .collect();
+                out.push(finding);
+            }
         }
     }
 }
@@ -446,16 +447,22 @@ fn collect_unit_decls(
 }
 
 fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut BTreeSet<FileId>) -> Option<SpecModule> {
+    extract_specs_from_program(program, file_id, visited).into_iter().next()
+}
+
+fn extract_specs_from_program(program: &Program, file_id: FileId, visited: &mut BTreeSet<FileId>) -> Vec<SpecModule> {
     if !visited.insert(file_id) {
-        return None;
+        return Vec::new();
     }
     let path = &program.files[file_id].path;
-    let text = program.snapshot.text(path)?;
+    let Some(text) = program.snapshot.text(path) else {
+        return Vec::new();
+    };
     let alloc = Allocator::default();
     let stype = SourceType::from_path(path.as_str()).unwrap_or_default();
     let parsed = Parser::new(&alloc, text, stype).parse();
     if !parsed.diagnostics.is_empty() {
-        return None;
+        return Vec::new();
     }
     let lines = LineIndex::new(text);
     let imported = extract_imported_units(program, file_id, &parsed.program.body, 0);
@@ -613,6 +620,7 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
     let mut properties = Vec::new();
     let mut refines_target_spec: Option<Box<SpecModule>> = None;
 
+    let no_setters = BTreeSet::new();
     for (func, tags, refines_path, returns_bool) in raw_exports {
         if tags.contains("@refines") {
             if let Some(target_rel) = &refines_path
@@ -634,7 +642,7 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
             properties.push(PropertySpec { kind: PropKind::Eventually, func, target: None });
         } else if tags.contains("@invariant") {
             properties.push(PropertySpec { kind: PropKind::Invariant, func, target: None });
-        } else if tags.contains("@fair") || stmts_mutate_any(&func.body, &var_names) {
+        } else if tags.contains("@fair") || stmts_mutate_any(&func.body, &var_names, &no_setters) {
             actions.push(ActionSpec { fair: tags.contains("@fair"), func });
         } else if func.params.is_empty() && is_tla_file {
             let kind = if returns_bool || body_looks_boolean(&func.body) { PropKind::Invariant } else { PropKind::Check };
@@ -644,19 +652,339 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
         }
     }
 
-    Some(SpecModule {
-        vars,
-        consts,
-        classes,
-        helpers,
-        actions,
-        properties,
-        symmetric_groups,
-        check_deadlock,
+    let allow_external = !is_tla_file && !strict_throws;
+    let mut modules = Vec::new();
+    if !vars.is_empty() && (!actions.is_empty() || !properties.is_empty()) {
+        modules.push(SpecModule {
+            vars,
+            consts: consts.clone(),
+            classes: classes.clone(),
+            helpers: helpers.clone(),
+            actions,
+            properties,
+            symmetric_groups: symmetric_groups.clone(),
+            check_deadlock,
+            strict_throws,
+            allow_external,
+            refines_target: refines_target_spec,
+        });
+    }
+
+    let scope_ctx = NestedScopeCtx {
+        program,
+        file_id,
+        text,
+        lines: &lines,
+        type_aliases: &type_aliases,
+        consts: &consts,
+        classes: &classes,
+        helpers: &helpers,
+        symmetric_groups: &symmetric_groups,
         strict_throws,
-        allow_external: !is_tla_file && !strict_throws,
-        refines_target: refines_target_spec,
-    })
+        allow_external,
+    };
+    collect_nested_specs_in_stmts(&scope_ctx, &parsed.program.body, visited, &mut modules);
+    modules
+}
+
+struct NestedScopeCtx<'a> {
+    program: &'a Program,
+    file_id: FileId,
+    text: &'a str,
+    lines: &'a LineIndex<'a>,
+    type_aliases: &'a BTreeMap<String, Domain>,
+    consts: &'a [(String, Expr)],
+    classes: &'a [ClassSpec],
+    helpers: &'a [FnSpec],
+    symmetric_groups: &'a [Vec<String>],
+    strict_throws: bool,
+    allow_external: bool,
+}
+
+fn collect_nested_specs_in_stmts(
+    ctx: &NestedScopeCtx<'_>,
+    stmts: &[Statement<'_>],
+    visited: &mut BTreeSet<FileId>,
+    out: &mut Vec<SpecModule>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(body) = &f.body {
+                    extract_scoped_fn_spec(ctx, &f.params, &body.statements, visited, out);
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(body) = &f.body {
+                        extract_scoped_fn_spec(ctx, &f.params, &body.statements, visited, out);
+                    }
+                }
+                Declaration::VariableDeclaration(vd) => collect_nested_specs_in_var_decl(ctx, vd, visited, out),
+                Declaration::ClassDeclaration(c) => collect_nested_specs_in_class(ctx, c, visited, out),
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(body) = &f.body {
+                        extract_scoped_fn_spec(ctx, &f.params, &body.statements, visited, out);
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => collect_nested_specs_in_class(ctx, c, visited, out),
+                _ => {
+                    if let Some(expr) = exp.declaration.as_expression() {
+                        collect_nested_specs_in_expr(ctx, expr, visited, out);
+                    }
+                }
+            },
+            Statement::VariableDeclaration(vd) => collect_nested_specs_in_var_decl(ctx, vd, visited, out),
+            Statement::ClassDeclaration(c) => collect_nested_specs_in_class(ctx, c, visited, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_nested_specs_in_var_decl(
+    ctx: &NestedScopeCtx<'_>,
+    vd: &oxc_ast::ast::VariableDeclaration<'_>,
+    visited: &mut BTreeSet<FileId>,
+    out: &mut Vec<SpecModule>,
+) {
+    for decl in &vd.declarations {
+        if let Some(init) = &decl.init {
+            collect_nested_specs_in_expr(ctx, init, visited, out);
+        }
+    }
+}
+
+fn collect_nested_specs_in_class(ctx: &NestedScopeCtx<'_>, c: &Class<'_>, visited: &mut BTreeSet<FileId>, out: &mut Vec<SpecModule>) {
+    for elem in &c.body.body {
+        if let ClassElement::MethodDefinition(m) = elem
+            && let Some(body) = &m.value.body
+        {
+            extract_scoped_fn_spec(ctx, &m.value.params, &body.statements, visited, out);
+        }
+    }
+}
+
+fn collect_nested_specs_in_expr(
+    ctx: &NestedScopeCtx<'_>,
+    expr: &Expression<'_>,
+    visited: &mut BTreeSet<FileId>,
+    out: &mut Vec<SpecModule>,
+) {
+    match expr.get_inner_expression() {
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+                extract_scoped_fn_spec(ctx, &arrow.params, &body.statements, visited, out);
+            }
+        }
+        Expression::FunctionExpression(f) => {
+            if let Some(body) = &f.body {
+                extract_scoped_fn_spec(ctx, &f.params, &body.statements, visited, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_use_state(
+    lines: &LineIndex,
+    decl: &oxc_ast::ast::VariableDeclarator<'_>,
+    aliases: &BTreeMap<String, Domain>,
+) -> Option<(StateVar, FnSpec)> {
+    let BindingPattern::ArrayPattern(pair) = &decl.id else { return None };
+    let state_id = pair.elements.first()?.as_binding_pattern()?.get_binding_identifier()?;
+    let setter_id = pair.elements.get(1)?.as_binding_pattern()?.get_binding_identifier()?;
+    let Expression::CallExpression(call) = decl.init.as_ref()?.get_inner_expression() else { return None };
+    let is_use_state = match call.callee.get_inner_expression() {
+        Expression::Identifier(id) => id.name == "useState",
+        Expression::StaticMemberExpression(m) => m.property.name == "useState",
+        _ => false,
+    };
+    if !is_use_state {
+        return None;
+    }
+    let init = call.arguments.first().and_then(|a| a.as_expression()).and_then(lower_expr);
+    let domain = call.type_arguments.as_ref().and_then(|ta| ta.params.first()).and_then(|t| lower_type(t, aliases));
+    let state_name = state_id.name.to_string();
+    let setter_name = setter_id.name.to_string();
+    let var = StateVar { name: state_name.clone(), span: span_of(lines, decl.span), init, domain };
+    let setter = FnSpec {
+        name: setter_name,
+        span: span_of(lines, setter_id.span),
+        params: vec![("__next".to_owned(), None)],
+        body: vec![Stmt::Assign { target: LValue::Var(state_name), op: AssignOp::Set, value: Expr::Var("__next".to_owned()) }],
+        is_async: false,
+    };
+    Some((var, setter))
+}
+
+fn extract_scoped_fn_spec(
+    ctx: &NestedScopeCtx<'_>,
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    stmts: &[Statement<'_>],
+    visited: &mut BTreeSet<FileId>,
+    out: &mut Vec<SpecModule>,
+) {
+    // Recurse into any deeper nested functions first so arbitrarily nested scopes work too.
+    collect_nested_specs_in_stmts(ctx, stmts, visited, out);
+
+    let has_direct_spec_tag = stmts.iter().any(|stmt| {
+        let (tags, _) = leading_tags(ctx.text, stmt.span().start);
+        SPEC_PROPERTY_TAGS.iter().any(|t| tags.contains(t)) || tags.contains("@fair")
+    });
+    if !has_direct_spec_tag {
+        return;
+    }
+
+    let mut vars: Vec<StateVar> = Vec::new();
+    let mut var_names: BTreeSet<String> = BTreeSet::new();
+    let mut setter_names: BTreeSet<String> = BTreeSet::new();
+    let mut consts: Vec<(String, Expr)> = ctx.consts.to_vec();
+    let mut helpers: Vec<FnSpec> = ctx.helpers.to_vec();
+    let mut raw_exports: Vec<(FnSpec, BTreeSet<&'static str>, Option<String>, bool)> = Vec::new();
+    let mut check_deadlock = false;
+    let mut strict_throws = ctx.strict_throws;
+    let empty_exports = BTreeSet::new();
+
+    for param in &params.items {
+        if let BindingPattern::BindingIdentifier(id) = &param.pattern
+            && let Some(default) = &param.initializer
+            && let Some(expr) = lower_expr(default)
+        {
+            consts.push((id.name.to_string(), expr));
+        }
+    }
+
+    for stmt in stmts {
+        let (tags, refines_path) = leading_tags(ctx.text, stmt.span().start);
+        if tags.contains("@noDeadlock") {
+            check_deadlock = true;
+        }
+        if tags.contains("@strictThrows") {
+            strict_throws = true;
+        }
+        let has_tag = SPEC_PROPERTY_TAGS.iter().any(|t| tags.contains(t)) || tags.contains("@fair");
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                let mut handled_use_state = false;
+                for decl in &vd.declarations {
+                    if let Some((var, setter)) = extract_use_state(ctx.lines, decl, ctx.type_aliases) {
+                        var_names.insert(var.name.clone());
+                        vars.push(var);
+                        setter_names.insert(setter.name.clone());
+                        helpers.push(setter);
+                        handled_use_state = true;
+                    }
+                }
+                if !handled_use_state {
+                    collect_var_decl(
+                        ctx.lines,
+                        vd.as_ref(),
+                        true,
+                        &empty_exports,
+                        has_tag,
+                        &tags,
+                        &refines_path,
+                        ctx.type_aliases,
+                        &mut vars,
+                        &mut var_names,
+                        &mut consts,
+                        &mut helpers,
+                        &mut raw_exports,
+                    );
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some((spec, returns_bool)) = lower_function(ctx.lines, f.as_ref(), ctx.type_aliases) {
+                    if !has_tag {
+                        helpers.push(spec.clone());
+                    }
+                    raw_exports.push((spec, tags, refines_path, returns_bool));
+                }
+            }
+            Statement::ReturnStatement(ret) => {
+                if let Some(Expression::ObjectExpression(obj)) = ret.argument.as_ref().map(Expression::get_inner_expression) {
+                    for prop in &obj.properties {
+                        match prop {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                let Some(name) = prop_key_name(&p.key) else { continue };
+                                let lowered = match p.value.get_inner_expression() {
+                                    Expression::ArrowFunctionExpression(a) => lower_arrow_fn(ctx.lines, &name, p.span, a, ctx.type_aliases),
+                                    Expression::FunctionExpression(f) => {
+                                        lower_function(ctx.lines, f, ctx.type_aliases).map(|(mut s, rb)| {
+                                            s.name = name;
+                                            (s, rb)
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((spec, rb)) = lowered {
+                                    raw_exports.push((spec, BTreeSet::new(), None, rb));
+                                }
+                            }
+                            ObjectPropertyKind::MethodProperty(m) => {
+                                let Some(name) = prop_key_name(&m.key) else { continue };
+                                if let Some((mut spec, rb)) = lower_function(ctx.lines, &m.value, ctx.type_aliases) {
+                                    spec.name = name;
+                                    raw_exports.push((spec, BTreeSet::new(), None, rb));
+                                }
+                            }
+                            ObjectPropertyKind::SpreadProperty(_) => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut actions = Vec::new();
+    let mut properties = Vec::new();
+    let mut refines_target_spec: Option<Box<SpecModule>> = None;
+
+    for (func, tags, refines_path, _returns_bool) in raw_exports {
+        if tags.contains("@refines") {
+            if let Some(target_rel) = &refines_path
+                && let Some(target_fid) = resolve_relative_file(ctx.program, ctx.file_id, target_rel)
+                && let Some(abs_mod) = extract_spec_from_program(ctx.program, target_fid, visited)
+            {
+                refines_target_spec = Some(Box::new(abs_mod));
+            }
+            properties.push(PropertySpec { kind: PropKind::Refines, func, target: refines_path });
+        } else if tags.contains("@view") {
+            properties.push(PropertySpec { kind: PropKind::View, func, target: None });
+        } else if tags.contains("@constraint") {
+            properties.push(PropertySpec { kind: PropKind::Constraint, func, target: None });
+        } else if tags.contains("@actionConstraint") {
+            properties.push(PropertySpec { kind: PropKind::ActionConstraint, func, target: None });
+        } else if tags.contains("@always") {
+            properties.push(PropertySpec { kind: PropKind::Always, func, target: None });
+        } else if tags.contains("@eventually") {
+            properties.push(PropertySpec { kind: PropKind::Eventually, func, target: None });
+        } else if tags.contains("@invariant") {
+            properties.push(PropertySpec { kind: PropKind::Invariant, func, target: None });
+        } else if tags.contains("@fair") || stmts_mutate_any(&func.body, &var_names, &setter_names) {
+            actions.push(ActionSpec { fair: tags.contains("@fair"), func });
+        }
+    }
+
+    if !vars.is_empty() && (!actions.is_empty() || !properties.is_empty()) {
+        out.push(SpecModule {
+            vars,
+            consts,
+            classes: ctx.classes.to_vec(),
+            helpers,
+            actions,
+            properties,
+            symmetric_groups: ctx.symmetric_groups.to_vec(),
+            check_deadlock,
+            strict_throws,
+            allow_external: ctx.allow_external && !strict_throws,
+            refines_target: refines_target_spec,
+        });
+    }
 }
 
 fn lower_class(lines: &LineIndex, c: &Class, aliases: &BTreeMap<String, Domain>) -> Option<ClassSpec> {
@@ -1264,22 +1592,28 @@ fn lower_type(ty: &TSType, aliases: &BTreeMap<String, Domain>) -> Option<Domain>
     }
 }
 
-fn stmts_mutate_any(stmts: &[Stmt], vars: &BTreeSet<String>) -> bool {
-    stmts.iter().any(|s| stmt_mutates_any(s, vars))
+fn stmts_mutate_any(stmts: &[Stmt], vars: &BTreeSet<String>, setters: &BTreeSet<String>) -> bool {
+    stmts.iter().any(|s| stmt_mutates_any(s, vars, setters))
 }
 
-fn stmt_mutates_any(stmt: &Stmt, vars: &BTreeSet<String>) -> bool {
+fn stmt_mutates_any(stmt: &Stmt, vars: &BTreeSet<String>, setters: &BTreeSet<String>) -> bool {
     match stmt {
         Stmt::Assign { target, .. } | Stmt::Delete(target) => lvalue_root(target).is_some_and(|n| vars.contains(n)),
         Stmt::Expr(Expr::Method { obj, .. }) => expr_root_var(obj).is_some_and(|n| vars.contains(n)),
-        Stmt::Expr(Expr::Call { callee, .. }) if matches!(callee.as_str(), "setTimeout" | "clearTimeout" | "queueMicrotask") => true,
-        Stmt::Expr(Expr::Await(_)) | Stmt::Let { init: Expr::Await(_), .. } => true,
-        Stmt::If { cons, alt, .. } => stmts_mutate_any(cons, vars) || stmts_mutate_any(alt, vars),
-        Stmt::Switch { cases, .. } => cases.iter().any(|(_, b)| stmts_mutate_any(b, vars)),
-        Stmt::Try { body, catch_body, finally_body, .. } => {
-            stmts_mutate_any(body, vars) || stmts_mutate_any(catch_body, vars) || stmts_mutate_any(finally_body, vars)
+        Stmt::Expr(Expr::Call { callee, .. })
+            if setters.contains(callee) || matches!(callee.as_str(), "setTimeout" | "clearTimeout" | "queueMicrotask") =>
+        {
+            true
         }
-        Stmt::For { body, .. } | Stmt::ForOf { body, .. } | Stmt::While { body, .. } => stmts_mutate_any(body, vars),
+        Stmt::Expr(Expr::Await(_)) | Stmt::Let { init: Expr::Await(_), .. } => true,
+        Stmt::If { cons, alt, .. } => stmts_mutate_any(cons, vars, setters) || stmts_mutate_any(alt, vars, setters),
+        Stmt::Switch { cases, .. } => cases.iter().any(|(_, b)| stmts_mutate_any(b, vars, setters)),
+        Stmt::Try { body, catch_body, finally_body, .. } => {
+            stmts_mutate_any(body, vars, setters)
+                || stmts_mutate_any(catch_body, vars, setters)
+                || stmts_mutate_any(finally_body, vars, setters)
+        }
+        Stmt::For { body, .. } | Stmt::ForOf { body, .. } | Stmt::While { body, .. } => stmts_mutate_any(body, vars, setters),
         _ => false,
     }
 }

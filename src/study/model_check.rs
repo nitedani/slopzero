@@ -1322,6 +1322,15 @@ impl<'a> Env<'a> {
                     }
                     return Err(EvalFlow::RuntimeTrap(format!("ReferenceError: {callee} is not defined")));
                 };
+                if let [Stmt::Assign { target: LValue::Var(state_var), op: AssignOp::Set, value: Expr::Var(p) }] = helper.body.as_slice()
+                    && helper.params.first().is_some_and(|(param, _)| param == p)
+                    && let Some(updater @ Expr::Arrow { .. }) = args.first()
+                {
+                    let cur = self.lookup(state_var).unwrap_or(Val::Undefined);
+                    let next = self.eval_arrow(updater, &[cur])?;
+                    self.set_var(state_var, next)?;
+                    return Ok(Val::Undefined);
+                }
                 self.call_fn(helper, &evaluated)
             }
             Expr::Method { obj, name, args, optional } => self.eval_method(obj, name, args, *optional),
