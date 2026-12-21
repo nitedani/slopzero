@@ -72,15 +72,13 @@ fn install_pair(root: &Path) -> Result<(), String> {
     for (idx, (rel, content)) in FILES.iter().enumerate() {
         let tmp = workflows_dir.join(format!(".slopzero-init-{pid}-{idx}.tmp"));
         let dest = root.join(rel);
-        let write_res = fs::File::create_new(&tmp)
-            .and_then(|mut out| {
-                out.write_all(content.as_bytes())?;
-                out.flush()
-            })
-            .map_err(|e| format!("cannot write {}: {e}", dest.display()));
-        staged.push((tmp, dest));
-        if let Err(err) = write_res {
-            return Err(rollback(&staged, &installed, err));
+        let mut out = match fs::File::create_new(&tmp) {
+            Ok(file) => file,
+            Err(e) => return Err(rollback(&staged, &installed, format!("cannot stage {}: {e}", dest.display()))),
+        };
+        staged.push((tmp, dest.clone()));
+        if let Err(e) = out.write_all(content.as_bytes()).and_then(|()| out.flush()) {
+            return Err(rollback(&staged, &installed, format!("cannot write {}: {e}", dest.display())));
         }
     }
 
@@ -95,8 +93,14 @@ fn install_pair(root: &Path) -> Result<(), String> {
         installed.push(dest.clone());
     }
 
+    let mut cleanup_errors = Vec::new();
     for (tmp, _) in &staged {
-        let _ = fs::remove_file(tmp);
+        if let Err(e) = fs::remove_file(tmp) {
+            cleanup_errors.push(format!("cleanup {}: {e}", tmp.display()));
+        }
+    }
+    if !cleanup_errors.is_empty() {
+        return Err(format!("installed workflows, but temporary cleanup failed: {}", cleanup_errors.join("; ")));
     }
     Ok(())
 }

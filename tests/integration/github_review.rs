@@ -95,3 +95,30 @@ fn failed_second_write_rolls_back_and_allows_retry() {
     assert_eq!(fs::read_to_string(root.join(WORKFLOW)).unwrap(), include_str!("../../.github/workflows/slopzero.yml"));
     assert_eq!(fs::read_to_string(root.join(COMMENT_WORKFLOW)).unwrap(), include_str!("../../.github/workflows/slopzero-comment.yml"));
 }
+
+#[cfg(unix)]
+#[test]
+fn preexisting_staging_temp_file_survives_rollback() {
+    let td = repo(&[("a.ts", "")]);
+    let root = td.path();
+    let bin = std::env::var("CARGO_BIN_EXE_slopzero")
+        .unwrap_or_else(|_| std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("slopzero").display().to_string());
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    // Pre-create the second staging path using the shell PID before exec replaces it with slopzero.
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("printf 'keep-this' > \".github/workflows/.slopzero-init-$$-1.tmp\" && exec \"$1\" --init-github")
+        .arg("sh")
+        .arg(&bin)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&status.stderr));
+    assert!(!root.join(WORKFLOW).exists());
+    assert!(!root.join(COMMENT_WORKFLOW).exists());
+    let entries: Vec<String> =
+        fs::read_dir(root.join(".github/workflows")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(entries.len(), 1, "only pre-existing temp file should remain, found {entries:?}");
+    assert!(entries[0].ends_with("-1.tmp"));
+    assert_eq!(fs::read_to_string(root.join(".github/workflows").join(&entries[0])).unwrap(), "keep-this");
+}
