@@ -275,3 +275,60 @@ class TestComment(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 self.publish([[]], packet=dict(packet, **change))
+
+    def test_workflow_run_resolves_and_publishes_fork_pr(self):
+        fork_pr = {
+            "number": 42,
+            "draft": False,
+            "state": "open",
+            "base": {"sha": "b" * 40, "repo": {"full_name": REPO}},
+            "head": {"sha": SHA, "repo": {"full_name": "contributor/shop"}},
+        }
+        wf_event = {
+            "workflow_run": {
+                "event": "pull_request",
+                "head_sha": SHA,
+                "head_branch": "fix/foo#bar",
+                "head_repository": {"full_name": "contributor/shop", "owner": {"login": "contributor"}},
+            },
+            "repository": {"full_name": REPO},
+        }
+        target = {"repository": REPO, "number": 42, "base": "b" * 40, "head": SHA}
+        packet = report.report_packet(wf_event, scan(finding()), 99, target=target)
+        self.assertEqual((packet["number"], packet["head"]), (42, SHA))
+        calls = []
+
+        def api(path, method="GET", data=None):
+            if method == "GET":
+                if path == "/pulls?state=open&head=contributor%3Afix%2Ffoo%23bar&per_page=100&page=1":
+                    return [dict(fork_pr, number=41, head={"sha": "c" * 40, "repo": {"full_name": "contributor/shop"}}), fork_pr]
+                if path == "/issues/42/comments?per_page=100&page=1":
+                    return []
+                if path == "/pulls/42":
+                    return fork_pr
+                raise AssertionError(f"unexpected GET {path}")
+            calls.append((path, method, data["body"]))
+
+        with patch.dict(os.environ, GITHUB_REPOSITORY=REPO):
+            self.assertEqual(report.resolve_pr(wf_event, REPO, api)["number"], 42)
+            report.publish(wf_event, packet, api)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:2], ("/issues/42/comments", "POST"))
+            # Spoofed packet targeting another PR number is rejected.
+            with self.assertRaises(ValueError):
+                report.publish(wf_event, dict(packet, number=17), api)
+            # Draft or superseded fork PR skips without writing.
+            calls.clear()
+            report.publish(
+                wf_event,
+                packet,
+                lambda path, method="GET", data=None: [dict(fork_pr, draft=True)] if path.startswith("/pulls?") else [],
+            )
+        self.assertEqual(calls, [])
+
+    def test_workflow_run_ignores_non_pr_and_deleted_fork(self):
+        for bad in [
+            {"workflow_run": {"event": "push", "head_sha": SHA, "head_branch": "main", "head_repository": {"full_name": REPO, "owner": {"login": "example"}}}},
+            {"workflow_run": {"event": "pull_request", "head_sha": SHA, "head_branch": "x", "head_repository": None}},
+        ]:
+            self.assertIsNone(report.resolve_pr(bad, REPO, lambda *a: []))

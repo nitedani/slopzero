@@ -277,7 +277,81 @@ def comment(report, repo, run):
     return body + extra + f'<p><sub>{count}<a href="{url}">Full report</a></sub></p>'
 
 
-def report_packet(event, report, run):
+def is_sha(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{40}", value))
+
+
+def resolve_pr(event, repo, api=None):
+    if api is None:
+        api = github
+    if "pull_request" in event:
+        pr = event["pull_request"]
+        if (
+            not isinstance(pr, dict)
+            or pr.get("draft")
+            or pr.get("state") != "open"
+            or ((pr.get("base") or {}).get("repo") or {}).get("full_name") != repo
+            or not is_sha((pr.get("base") or {}).get("sha"))
+            or not is_sha((pr.get("head") or {}).get("sha"))
+            or type(pr.get("number")) is not int
+            or pr["number"] <= 0
+        ):
+            return None
+        return pr
+    if "workflow_run" not in event:
+        return None
+    run = event["workflow_run"] or {}
+    head_repo = run.get("head_repository") or {}
+    head_full = head_repo.get("full_name")
+    head_owner = (head_repo.get("owner") or {}).get("login")
+    head_branch = run.get("head_branch")
+    head_sha = run.get("head_sha")
+    if (
+        run.get("event") != "pull_request"
+        or not isinstance(head_full, str)
+        or not head_full
+        or not isinstance(head_owner, str)
+        or not head_owner
+        or not isinstance(head_branch, str)
+        or not head_branch
+        or not is_sha(head_sha)
+    ):
+        return None
+    head_ref = urllib.parse.quote(f"{head_owner}:{head_branch}", safe="")
+    page = 1
+    while True:
+        batch = api(f"/pulls?state=open&head={head_ref}&per_page=100&page={page}")
+        for pr in batch:
+            if (
+                isinstance(pr, dict)
+                and pr.get("state") == "open"
+                and not pr.get("draft")
+                and type(pr.get("number")) is int
+                and pr["number"] > 0
+                and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == repo
+                and ((pr.get("head") or {}).get("repo") or {}).get("full_name") == head_full
+                and (pr.get("head") or {}).get("sha") == head_sha
+                and is_sha((pr.get("base") or {}).get("sha"))
+            ):
+                return pr
+        if len(batch) < 100:
+            return None
+        page += 1
+
+
+def report_packet(event, report, run, target=None):
+    if target is not None:
+        repo, number, base, head = target["repository"], target["number"], target["base"], target["head"]
+        if (
+            type(number) is not int
+            or number <= 0
+            or report["head"] != head
+            or not is_sha(head)
+            or not is_sha(base)
+        ):
+            raise ValueError("the scan does not match the pull request")
+        body = comment(report, repo, run)
+        return {"repository": repo, "number": number, "base": base, "head": head, "body": body}
     pr = event["pull_request"]
     repo = event["repository"]["full_name"]
     number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
@@ -285,18 +359,42 @@ def report_packet(event, report, run):
         raise ValueError("the pull request is not ready")
     if (
         report["head"] != head
-        or not re.fullmatch("[0-9a-f]{40}", head)
-        or not re.fullmatch("[0-9a-f]{40}", base)
+        or not is_sha(head)
+        or not is_sha(base)
     ):
         raise ValueError("the scan does not match the pull request")
     body = comment(report, repo, run)
     return {"repository": repo, "number": number, "base": base, "head": head, "body": body}
 
 
+def resolve(event, api=None):
+    repo = os.environ["GITHUB_REPOSITORY"]
+    pr = resolve_pr(event, repo, api)
+    if pr is None:
+        print("Skipping: no open ready pull request matches this run.")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print("ready=false", file=out)
+        return
+    target = {
+        "repository": repo,
+        "number": pr["number"],
+        "base": pr["base"]["sha"],
+        "head": pr["head"]["sha"],
+    }
+    Path("target.json").write_text(json.dumps(target, ensure_ascii=False))
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print("ready=true", file=out)
+        print(f"number={target['number']}", file=out)
+        print(f"base={target['base']}", file=out)
+        print(f"head={target['head']}", file=out)
+        print(f"ref=refs/pull/{target['number']}/head", file=out)
+
+
 def prepare():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
     report = json.loads(Path("slopzero.json").read_bytes())
-    packet = report_packet(event, report, os.environ["GITHUB_RUN_ID"])
+    target = json.loads(Path("target.json").read_bytes()) if "pull_request" not in event else None
+    packet = report_packet(event, report, os.environ["GITHUB_RUN_ID"], target=target)
     encoded = base64.b64encode(json.dumps(packet, ensure_ascii=False).encode()).decode("ascii")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         print("review=" + encoded, file=out)
@@ -321,10 +419,16 @@ def github(path, method="GET", data=None):
 
 
 def publish(event, packet, api=github):
-    # Only GitHub's event supplies a write destination. The read-only job supplies text.
-    pr = event["pull_request"]
-    number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
+    # Only GitHub's event (and live API resolution for workflow_run) supplies a write destination.
     repo = os.environ["GITHUB_REPOSITORY"]
+    if "pull_request" in event:
+        pr = event["pull_request"]
+    else:
+        pr = resolve_pr(event, repo, api)
+        if pr is None:
+            print("Skipping an outdated review.")
+            return
+    number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     if (packet["repository"], packet["number"], packet["base"], packet["head"]) != (repo, number, base, head):
         raise ValueError("the review belongs to another pull request")
     body = packet["body"]
@@ -359,7 +463,9 @@ def publish(event, packet, api=github):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["prepare"]:
+    if sys.argv[1:] == ["resolve"]:
+        resolve(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()))
+    elif sys.argv[1:] == ["prepare"]:
         prepare()
     elif sys.argv[1:] == ["publish"]:
         publish(
@@ -367,4 +473,4 @@ if __name__ == "__main__":
             json.loads(base64.b64decode(os.environ["REVIEW"], validate=True)),
         )
     else:
-        sys.exit("expected prepare or publish")
+        sys.exit("expected resolve, prepare or publish")
