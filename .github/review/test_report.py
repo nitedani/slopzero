@@ -1,6 +1,10 @@
+import json
 import os
 import re
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import report
@@ -166,8 +170,10 @@ class TestComment(unittest.TestCase):
             self.assertTrue(url.startswith("https://github.com/"))
 
     def test_clean_and_incomplete(self):
-        body = report.report_packet(EVENT, scan(), 2)["body"]
+        base = "d" * 40
+        body = report.report_packet(EVENT, dict(scan(), base=base), 2)["body"]
         self.assertIn("No new or worsened findings", body)
+        self.assertIn(f"<code>{base[:7]}..{SHA[:7]}</code>", body)
         self.assertNotIn("<details", body)
         self.assertNotIn("Incomplete", body)
         for result in [
@@ -310,19 +316,20 @@ class TestComment(unittest.TestCase):
             calls.append((path, method, data["body"]))
 
         with patch.dict(os.environ, GITHUB_REPOSITORY=REPO):
-            self.assertEqual(report.resolve_pr(wf_event, REPO, api)["number"], 42)
-            report.publish(wf_event, packet, api)
+            self.assertEqual([pr["number"] for pr in report.resolve_prs(wf_event, REPO, api)], [42])
+            report.publish(wf_event, packet, api, target_number=42)
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][:2], ("/issues/42/comments", "POST"))
             # Spoofed packet targeting another PR number is rejected.
             with self.assertRaises(ValueError):
-                report.publish(wf_event, dict(packet, number=17), api)
+                report.publish(wf_event, dict(packet, number=17), api, target_number=42)
             # Draft or superseded fork PR skips without writing.
             calls.clear()
             report.publish(
                 wf_event,
                 packet,
-                lambda path, method="GET", data=None: [dict(fork_pr, draft=True)] if path.startswith("/pulls?") else [],
+                lambda path, method="GET", data=None: dict(fork_pr, draft=True) if path == "/pulls/42" else [],
+                target_number=42,
             )
         self.assertEqual(calls, [])
 
@@ -331,9 +338,9 @@ class TestComment(unittest.TestCase):
             {"workflow_run": {"event": "push", "head_sha": SHA, "head_branch": "main", "head_repository": {"full_name": REPO, "owner": {"login": "example"}}}},
             {"workflow_run": {"event": "pull_request", "head_sha": SHA, "head_branch": "x", "head_repository": None}},
         ]:
-            self.assertIsNone(report.resolve_pr(bad, REPO, lambda *a: []))
+            self.assertEqual(report.resolve_prs(bad, REPO, lambda *a: []), [])
 
-    def test_workflow_run_multiple_base_branches_reordered_and_second_page(self):
+    def test_workflow_run_multiple_bases_and_closing_sibling_does_not_block_other(self):
         pr_main = {
             "number": 42,
             "draft": False,
@@ -368,10 +375,10 @@ class TestComment(unittest.TestCase):
                     return [non_match] * 99 + [pr_v1]
                 if path == "/pulls?state=open&head=contributor%3Afix%2Fshared&per_page=100&page=2":
                     return [pr_main]
-                if path in ("/issues/42/comments?per_page=100&page=1", "/issues/43/comments?per_page=100&page=1"):
+                if path == "/issues/43/comments?per_page=100&page=1":
                     return []
                 if path == "/pulls/42":
-                    return pr_main
+                    return dict(pr_main, state="closed")
                 if path == "/pulls/43":
                     return pr_v1
                 raise AssertionError(f"unexpected GET {path}")
@@ -380,8 +387,61 @@ class TestComment(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_REPOSITORY=REPO):
             resolved = report.resolve_prs(wf_event, REPO, api)
             self.assertEqual([pr["number"] for pr in resolved], [42, 43])
-            report.publish(wf_event, {"packets": [packet_main, packet_v1]}, api)
-        self.assertEqual(calls, [("/issues/42/comments", "POST"), ("/issues/43/comments", "POST")])
+            # PR #42 closed between resolve and publish -> skips cleanly; PR #43 still publishes.
+            report.publish(wf_event, packet_main, api, target_number=42)
+            report.publish(wf_event, packet_v1, api, target_number=43)
+        self.assertEqual(calls, [("/issues/43/comments", "POST")])
+
+    def test_fetch_and_scan_refreshes_once_on_base_move_and_propagates_real_fetch_errors(self):
+        old_base, new_base = "b" * 40, "f" * 40
+        target = {"number": 42, "base": old_base, "head": SHA}
+        pr_after_scan = {
+            "number": 42,
+            "draft": False,
+            "state": "open",
+            "base": {"sha": new_base, "repo": {"full_name": REPO}},
+            "head": {"sha": SHA, "repo": {"full_name": "contributor/shop"}},
+        }
+        scanned_ranges = []
+
+        def fake_run(cmd, cwd=None, check=False, capture_output=False, text=False):
+            if cmd[:2] == ["git", "init"] or "update-ref" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "fetch" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "rev-parse" in cmd:
+                ref = cmd[-1]
+                out = (new_base if scanned_ranges else old_base) if ref.endswith("base") else SHA
+                return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
+            if cmd[0] == "../slopzero":
+                scanned_ranges.append(cmd[2])
+                base_used = cmd[2].split("...")[0]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(dict(scan(), base=base_used)).encode(), b"")
+            raise AssertionError(f"unexpected cmd {cmd}")
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, AUTH="dG9rZW4=", GITHUB_REPOSITORY=REPO):
+            prev = os.getcwd()
+            os.chdir(td)
+            try:
+                packet = report.fetch_and_scan(target, REPO, 77, api=lambda p: pr_after_scan, run_cmd=fake_run)
+                self.assertEqual(scanned_ranges, [f"{old_base}...{SHA}", f"{new_base}...{SHA}"])
+                self.assertEqual(packet["base"], new_base)
+                self.assertIn(f"<code>{new_base[:7]}..{SHA[:7]}</code>", packet["body"])
+
+                # Real fetch failure on a still-open PR must raise instead of silently skipping.
+                def failing_fetch(cmd, **kw):
+                    if "fetch" in cmd:
+                        return subprocess.CompletedProcess(cmd, 128, "", "fatal: network error")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with self.assertRaises(RuntimeError):
+                    report.fetch_and_scan(target, REPO, 77, api=lambda p: dict(pr_after_scan, base={"sha": old_base}), run_cmd=failing_fetch)
+
+                # Fetch failure on a closed PR skips cleanly.
+                skipped = report.fetch_and_scan(target, REPO, 77, api=lambda p: dict(pr_after_scan, state="closed"), run_cmd=failing_fetch)
+                self.assertTrue(skipped["skip"])
+            finally:
+                os.chdir(prev)
 
     def test_workflow_run_skips_cleanly_when_only_base_sha_moved(self):
         fork_pr_moved_base = {
@@ -404,11 +464,11 @@ class TestComment(unittest.TestCase):
         calls = []
 
         def api(path, method="GET", data=None):
-            if method == "GET" and path.startswith("/pulls?"):
-                return [fork_pr_moved_base]
+            if method == "GET" and path == "/pulls/42":
+                return fork_pr_moved_base
             calls.append((path, method))
             return []
 
         with patch.dict(os.environ, GITHUB_REPOSITORY=REPO):
-            report.publish(wf_event, packet, api)
+            report.publish(wf_event, packet, api, target_number=42)
         self.assertEqual(calls, [])

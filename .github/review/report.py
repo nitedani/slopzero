@@ -5,6 +5,7 @@ import html
 import json
 import os
 import re
+import subprocess
 import sys
 import unicodedata
 import urllib.parse
@@ -260,7 +261,10 @@ def comment(report, repo, run):
         body += f"<p><strong>Incomplete scan</strong> · {gaps}</p>\n"
     if not items:
         label = "Full report" if gaps else "No new or worsened findings"
-        return body + f'<p><a href="{url}">{label}</a></p>'
+        base = report.get("base") or ""
+        head = report.get("head") or ""
+        rev = f" · {code(base[:7] + '..' + head[:7])}" if is_sha(base) and is_sha(head) else ""
+        return body + f'<p><a href="{url}">{label}</a>{rev}</p>'
 
     groups = {priority: [] for priority in ("P1", "P2", "P3", "P4")}
     for item in items:
@@ -349,13 +353,8 @@ def resolve_prs(event, repo, api=None):
     if associated:
         narrowed = [pr for pr in matches if pr["number"] in associated]
         if narrowed:
-            return narrowed
+            return sorted(narrowed, key=lambda pr: pr["number"])
     return sorted(matches, key=lambda pr: pr["number"])
-
-
-def resolve_pr(event, repo, api=None):
-    matches = resolve_prs(event, repo, api)
-    return matches[0] if matches else None
 
 
 def report_packet(event, report, run, target=None):
@@ -389,60 +388,109 @@ def report_packet(event, report, run, target=None):
 def resolve(event, api=None):
     repo = os.environ["GITHUB_REPOSITORY"]
     prs = resolve_prs(event, repo, api)
-    if not prs:
-        print("Skipping: no open ready pull request matches this run.")
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print("ready=false", file=out)
-        return
     targets = [
         {
-            "repository": repo,
             "number": pr["number"],
             "base": pr["base"]["sha"],
             "head": pr["head"]["sha"],
         }
         for pr in prs
     ]
-    Path("targets.json").write_text(json.dumps(targets, ensure_ascii=False))
-    first = targets[0]
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        print("ready=true", file=out)
-        print(f"number={first['number']}", file=out)
-        print(f"base={first['base']}", file=out)
-        print(f"head={first['head']}", file=out)
-        print(f"ref=refs/pull/{first['number']}/head", file=out)
+        print(f"has_targets={'true' if targets else 'false'}", file=out)
         print("targets=" + json.dumps(targets, separators=(",", ":")), file=out)
+    if not targets:
+        print("Skipping: no open ready pull request matches this run.")
 
 
-def prepare():
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-    run_id = os.environ["GITHUB_RUN_ID"]
-    targets_path = Path("targets.json")
-    if targets_path.exists():
-        targets = json.loads(targets_path.read_bytes())
-        packets = []
-        for target in targets:
-            report_path = Path(f"slopzero-{target['number']}.json")
-            if not report_path.exists() and len(targets) == 1:
-                report_path = Path("slopzero.json")
-            if not report_path.exists():
-                continue
-            report = json.loads(report_path.read_bytes())
-            packets.append(report_packet(event, report, run_id, target=target))
-        if not packets:
-            raise ValueError("no scan reports available")
-        payload = packets[0] if len(packets) == 1 else {"packets": packets}
-    else:
-        report = json.loads(Path("slopzero.json").read_bytes())
-        packet = report_packet(event, report, run_id)
-        packets = [packet]
-        payload = packet
-    encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode()).decode("ascii")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        print("review=" + encoded, file=out)
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        for packet in packets:
+def fetch_and_scan(target, repo, run_id, api=None, run_cmd=subprocess.run):
+    if api is None:
+        api = github
+    number, base, head = target["number"], target["base"], target["head"]
+    if type(number) is not int or number <= 0 or not is_sha(base) or not is_sha(head):
+        raise ValueError("invalid pull request target")
+    url = f"https://github.com/{repo}.git"
+    auth = os.environ["AUTH"]
+    run_cmd(["git", "init", "-q", "--template=", "repo"], check=True)
+
+    def fetch_pair(base_sha):
+        return run_cmd(
+            [
+                "git", "-C", "repo", "-c", f"http.extraheader=AUTHORIZATION: basic {auth}",
+                "fetch", "--no-tags", "--no-recurse-submodules", url,
+                f"{base_sha}:refs/slopzero/base", f"refs/pull/{number}/head:refs/slopzero/head",
+            ],
+            check=False,
+        )
+
+    def rev_parse(ref):
+        return run_cmd(["git", "-C", "repo", "rev-parse", ref], check=True, capture_output=True, text=True).stdout.strip()
+
+    def scan_diff(base_sha):
+        run_cmd(["git", "-C", "repo", "update-ref", "--no-deref", "HEAD", head], check=True)
+        res = run_cmd(
+            ["../slopzero", "--diff", f"{base_sha}...{head}", "--format", "json", "--fail-on", "none"],
+            cwd="repo", check=True, capture_output=True,
+        )
+        return res.stdout
+
+    def skip_packet(reason):
+        print(reason)
+        return {"skip": True, "repository": repo, "number": number, "base": base, "head": head}
+
+    res = fetch_pair(base)
+    if res.returncode != 0:
+        current = api(f"/pulls/{number}")
+        if current["draft"] or current["state"] != "open" or current["head"]["sha"] != head:
+            return skip_packet(f"Skipping PR #{number}: no longer open and ready on {head[:7]}.")
+        if current["base"]["sha"] != base and is_sha(current["base"]["sha"]):
+            base = current["base"]["sha"]
+            res = fetch_pair(base)
+        if res.returncode != 0:
+            raise RuntimeError(f"git fetch failed for PR #{number} (exit {res.returncode})")
+
+    if rev_parse("refs/slopzero/base") != base or rev_parse("refs/slopzero/head") != head:
+        return skip_packet(f"Pull request #{number} commits moved before fetch; skipping.")
+
+    raw = scan_diff(base)
+    # If the base branch advanced while scanning the same open head, refresh once against the new base.
+    current = api(f"/pulls/{number}")
+    if current["draft"] or current["state"] != "open" or current["head"]["sha"] != head:
+        return skip_packet(f"Skipping PR #{number}: changed state or head during scan.")
+    if current["base"]["sha"] != base and is_sha(current["base"]["sha"]):
+        base = current["base"]["sha"]
+        res = fetch_pair(base)
+        if res.returncode != 0:
+            raise RuntimeError(f"git fetch failed refreshing base for PR #{number} (exit {res.returncode})")
+        if rev_parse("refs/slopzero/base") != base or rev_parse("refs/slopzero/head") != head:
+            return skip_packet(f"Pull request #{number} moved during base refresh; skipping.")
+        raw = scan_diff(base)
+
+    Path("slopzero.json").write_bytes(raw)
+    report_data = json.loads(raw)
+    packet = report_packet(
+        None,
+        report_data,
+        run_id,
+        target={"repository": repo, "number": number, "base": base, "head": head},
+    )
+    return packet
+
+
+def scan_main():
+    repo = os.environ["GITHUB_REPOSITORY"]
+    target = {
+        "number": int(os.environ["PR_NUMBER"]),
+        "base": os.environ["BASE_SHA"],
+        "head": os.environ["HEAD_SHA"],
+    }
+    packet = fetch_and_scan(target, repo, os.environ["GITHUB_RUN_ID"])
+    Path("review.json").write_text(json.dumps(packet, ensure_ascii=False))
+    if not packet.get("skip"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
             print(packet["body"], file=out)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"ready={'false' if packet.get('skip') else 'true'}", file=out)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -461,18 +509,62 @@ def github(path, method="GET", data=None):
         return json.load(result)
 
 
-def publish_one(repo, pr, packet, api):
-    number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
-    if (packet["repository"], packet["number"], packet["head"]) != (repo, number, head):
-        raise ValueError("the review belongs to another pull request")
-    body = packet["body"]
-    if not isinstance(body, str) or not body.startswith(MARKER + "\n") or len(body.encode()) > 65536:
-        raise ValueError("invalid review comment")
-    if packet["base"] != base:
-        if "base" not in packet or not is_sha(packet["base"]):
-            raise ValueError("the review belongs to another pull request")
+def publish(event, packet, api=github, target_number=None):
+    # Only GitHub's event (and live API verification) supplies a write destination.
+    repo = os.environ["GITHUB_REPOSITORY"]
+    if isinstance(packet, dict) and packet.get("skip"):
         print("Skipping an outdated review.")
         return
+    if "pull_request" in event:
+        pr = event["pull_request"]
+        number, expected_base, expected_head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
+        expected_head_repo = None
+    elif "workflow_run" in event:
+        run = event["workflow_run"] or {}
+        if run.get("event") != "pull_request":
+            raise ValueError("unexpected workflow_run event")
+        expected_head = run.get("head_sha")
+        expected_head_repo = (run.get("head_repository") or {}).get("full_name")
+        if not is_sha(expected_head) or not isinstance(expected_head_repo, str) or not expected_head_repo:
+            print("Skipping an outdated review.")
+            return
+        number = target_number if target_number is not None else packet.get("number")
+        if type(number) is not int or number <= 0:
+            raise ValueError("the review belongs to another pull request")
+        expected_base = None
+    else:
+        raise ValueError("unsupported event")
+
+    if (
+        packet.get("repository") != repo
+        or packet.get("number") != number
+        or packet.get("head") != expected_head
+        or not is_sha(packet.get("base"))
+    ):
+        raise ValueError("the review belongs to another pull request")
+    if expected_base is not None and packet.get("base") != expected_base:
+        current_check = api(f"/pulls/{number}")
+        if current_check["base"]["sha"] != packet["base"]:
+            raise ValueError("the review belongs to another pull request")
+    body = packet.get("body")
+    if not isinstance(body, str) or not body.startswith(MARKER + "\n") or len(body.encode()) > 65536:
+        raise ValueError("invalid review comment")
+
+    current = api(f"/pulls/{number}")
+    base_repo = ((current.get("base") or {}).get("repo") or {}).get("full_name")
+    if base_repo is not None and base_repo != repo:
+        raise ValueError("the review belongs to another pull request")
+    if expected_head_repo is not None and ((current.get("head") or {}).get("repo") or {}).get("full_name") != expected_head_repo:
+        raise ValueError("the review belongs to another pull request")
+    if (
+        current["draft"]
+        or current["state"] != "open"
+        or current["base"]["sha"] != packet["base"]
+        or current["head"]["sha"] != expected_head
+    ):
+        print("Skipping an outdated review.")
+        return
+
     comments = f"/issues/{number}/comments"
 
     def own_review(comment):
@@ -491,8 +583,8 @@ def publish_one(repo, pr, packet, api):
     if (
         current["draft"]
         or current["state"] != "open"
-        or current["base"]["sha"] != base
-        or current["head"]["sha"] != head
+        or current["base"]["sha"] != packet["base"]
+        or current["head"]["sha"] != expected_head
     ):
         print("Skipping an outdated review.")
     elif existing is None:
@@ -501,42 +593,17 @@ def publish_one(repo, pr, packet, api):
         api(f"/issues/comments/{existing['id']}", "PATCH", {"body": body})
 
 
-def publish(event, packet, api=github):
-    # Only GitHub's event (and live API resolution for workflow_run) supplies a write destination.
-    repo = os.environ["GITHUB_REPOSITORY"]
-    packets = packet["packets"] if isinstance(packet, dict) and isinstance(packet.get("packets"), list) else [packet]
-    if "pull_request" in event:
-        pr = event["pull_request"]
-        for item in packets:
-            if (item["repository"], item["number"], item["base"], item["head"]) != (
-                repo,
-                pr["number"],
-                pr["base"]["sha"],
-                pr["head"]["sha"],
-            ):
-                raise ValueError("the review belongs to another pull request")
-            publish_one(repo, pr, item, api)
-        return
-    prs = {pr["number"]: pr for pr in resolve_prs(event, repo, api)}
-    if not prs:
-        print("Skipping an outdated review.")
-        return
-    for item in packets:
-        pr = prs.get(item.get("number"))
-        if pr is None:
-            raise ValueError("the review belongs to another pull request")
-        publish_one(repo, pr, item, api)
-
-
 if __name__ == "__main__":
     if sys.argv[1:] == ["resolve"]:
         resolve(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()))
-    elif sys.argv[1:] == ["prepare"]:
-        prepare()
+    elif sys.argv[1:] == ["scan"]:
+        scan_main()
     elif sys.argv[1:] == ["publish"]:
+        target_num = int(os.environ["PR_NUMBER"]) if os.environ.get("PR_NUMBER") else None
         publish(
             json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
-            json.loads(base64.b64decode(os.environ["REVIEW"], validate=True)),
+            json.loads(Path("review.json").read_bytes()),
+            target_number=target_num,
         )
     else:
-        sys.exit("expected resolve, prepare or publish")
+        sys.exit("expected resolve, scan or publish")
