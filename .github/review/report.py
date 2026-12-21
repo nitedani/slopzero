@@ -281,7 +281,7 @@ def is_sha(value):
     return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{40}", value))
 
 
-def resolve_pr(event, repo, api=None):
+def resolve_prs(event, repo, api=None):
     if api is None:
         api = github
     if "pull_request" in event:
@@ -296,10 +296,10 @@ def resolve_pr(event, repo, api=None):
             or type(pr.get("number")) is not int
             or pr["number"] <= 0
         ):
-            return None
-        return pr
+            return []
+        return [pr]
     if "workflow_run" not in event:
-        return None
+        return []
     run = event["workflow_run"] or {}
     head_repo = run.get("head_repository") or {}
     head_full = head_repo.get("full_name")
@@ -316,8 +316,15 @@ def resolve_pr(event, repo, api=None):
         or not head_branch
         or not is_sha(head_sha)
     ):
-        return None
+        return []
+    associated = {
+        item["number"]
+        for item in (run.get("pull_requests") or ())
+        if isinstance(item, dict) and type(item.get("number")) is int and item["number"] > 0
+    }
     head_ref = urllib.parse.quote(f"{head_owner}:{head_branch}", safe="")
+    matches = []
+    seen = set()
     page = 1
     while True:
         batch = api(f"/pulls?state=open&head={head_ref}&per_page=100&page={page}")
@@ -328,15 +335,27 @@ def resolve_pr(event, repo, api=None):
                 and not pr.get("draft")
                 and type(pr.get("number")) is int
                 and pr["number"] > 0
+                and pr["number"] not in seen
                 and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == repo
                 and ((pr.get("head") or {}).get("repo") or {}).get("full_name") == head_full
                 and (pr.get("head") or {}).get("sha") == head_sha
                 and is_sha((pr.get("base") or {}).get("sha"))
             ):
-                return pr
+                seen.add(pr["number"])
+                matches.append(pr)
         if len(batch) < 100:
-            return None
+            break
         page += 1
+    if associated:
+        narrowed = [pr for pr in matches if pr["number"] in associated]
+        if narrowed:
+            return narrowed
+    return sorted(matches, key=lambda pr: pr["number"])
+
+
+def resolve_pr(event, repo, api=None):
+    matches = resolve_prs(event, repo, api)
+    return matches[0] if matches else None
 
 
 def report_packet(event, report, run, target=None):
@@ -369,37 +388,61 @@ def report_packet(event, report, run, target=None):
 
 def resolve(event, api=None):
     repo = os.environ["GITHUB_REPOSITORY"]
-    pr = resolve_pr(event, repo, api)
-    if pr is None:
+    prs = resolve_prs(event, repo, api)
+    if not prs:
         print("Skipping: no open ready pull request matches this run.")
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print("ready=false", file=out)
         return
-    target = {
-        "repository": repo,
-        "number": pr["number"],
-        "base": pr["base"]["sha"],
-        "head": pr["head"]["sha"],
-    }
-    Path("target.json").write_text(json.dumps(target, ensure_ascii=False))
+    targets = [
+        {
+            "repository": repo,
+            "number": pr["number"],
+            "base": pr["base"]["sha"],
+            "head": pr["head"]["sha"],
+        }
+        for pr in prs
+    ]
+    Path("targets.json").write_text(json.dumps(targets, ensure_ascii=False))
+    first = targets[0]
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         print("ready=true", file=out)
-        print(f"number={target['number']}", file=out)
-        print(f"base={target['base']}", file=out)
-        print(f"head={target['head']}", file=out)
-        print(f"ref=refs/pull/{target['number']}/head", file=out)
+        print(f"number={first['number']}", file=out)
+        print(f"base={first['base']}", file=out)
+        print(f"head={first['head']}", file=out)
+        print(f"ref=refs/pull/{first['number']}/head", file=out)
+        print("targets=" + json.dumps(targets, separators=(",", ":")), file=out)
 
 
 def prepare():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-    report = json.loads(Path("slopzero.json").read_bytes())
-    target = json.loads(Path("target.json").read_bytes()) if "pull_request" not in event else None
-    packet = report_packet(event, report, os.environ["GITHUB_RUN_ID"], target=target)
-    encoded = base64.b64encode(json.dumps(packet, ensure_ascii=False).encode()).decode("ascii")
+    run_id = os.environ["GITHUB_RUN_ID"]
+    targets_path = Path("targets.json")
+    if targets_path.exists():
+        targets = json.loads(targets_path.read_bytes())
+        packets = []
+        for target in targets:
+            report_path = Path(f"slopzero-{target['number']}.json")
+            if not report_path.exists() and len(targets) == 1:
+                report_path = Path("slopzero.json")
+            if not report_path.exists():
+                continue
+            report = json.loads(report_path.read_bytes())
+            packets.append(report_packet(event, report, run_id, target=target))
+        if not packets:
+            raise ValueError("no scan reports available")
+        payload = packets[0] if len(packets) == 1 else {"packets": packets}
+    else:
+        report = json.loads(Path("slopzero.json").read_bytes())
+        packet = report_packet(event, report, run_id)
+        packets = [packet]
+        payload = packet
+    encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode()).decode("ascii")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         print("review=" + encoded, file=out)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        print(packet["body"], file=out)
+        for packet in packets:
+            print(packet["body"], file=out)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -418,22 +461,18 @@ def github(path, method="GET", data=None):
         return json.load(result)
 
 
-def publish(event, packet, api=github):
-    # Only GitHub's event (and live API resolution for workflow_run) supplies a write destination.
-    repo = os.environ["GITHUB_REPOSITORY"]
-    if "pull_request" in event:
-        pr = event["pull_request"]
-    else:
-        pr = resolve_pr(event, repo, api)
-        if pr is None:
-            print("Skipping an outdated review.")
-            return
+def publish_one(repo, pr, packet, api):
     number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
-    if (packet["repository"], packet["number"], packet["base"], packet["head"]) != (repo, number, base, head):
+    if (packet["repository"], packet["number"], packet["head"]) != (repo, number, head):
         raise ValueError("the review belongs to another pull request")
     body = packet["body"]
     if not isinstance(body, str) or not body.startswith(MARKER + "\n") or len(body.encode()) > 65536:
         raise ValueError("invalid review comment")
+    if packet["base"] != base:
+        if "base" not in packet or not is_sha(packet["base"]):
+            raise ValueError("the review belongs to another pull request")
+        print("Skipping an outdated review.")
+        return
     comments = f"/issues/{number}/comments"
 
     def own_review(comment):
@@ -460,6 +499,33 @@ def publish(event, packet, api=github):
         api(comments, "POST", {"body": body})
     elif existing["body"] != body:
         api(f"/issues/comments/{existing['id']}", "PATCH", {"body": body})
+
+
+def publish(event, packet, api=github):
+    # Only GitHub's event (and live API resolution for workflow_run) supplies a write destination.
+    repo = os.environ["GITHUB_REPOSITORY"]
+    packets = packet["packets"] if isinstance(packet, dict) and isinstance(packet.get("packets"), list) else [packet]
+    if "pull_request" in event:
+        pr = event["pull_request"]
+        for item in packets:
+            if (item["repository"], item["number"], item["base"], item["head"]) != (
+                repo,
+                pr["number"],
+                pr["base"]["sha"],
+                pr["head"]["sha"],
+            ):
+                raise ValueError("the review belongs to another pull request")
+            publish_one(repo, pr, item, api)
+        return
+    prs = {pr["number"]: pr for pr in resolve_prs(event, repo, api)}
+    if not prs:
+        print("Skipping an outdated review.")
+        return
+    for item in packets:
+        pr = prs.get(item.get("number"))
+        if pr is None:
+            raise ValueError("the review belongs to another pull request")
+        publish_one(repo, pr, item, api)
 
 
 if __name__ == "__main__":

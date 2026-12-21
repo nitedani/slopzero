@@ -332,3 +332,83 @@ class TestComment(unittest.TestCase):
             {"workflow_run": {"event": "pull_request", "head_sha": SHA, "head_branch": "x", "head_repository": None}},
         ]:
             self.assertIsNone(report.resolve_pr(bad, REPO, lambda *a: []))
+
+    def test_workflow_run_multiple_base_branches_reordered_and_second_page(self):
+        pr_main = {
+            "number": 42,
+            "draft": False,
+            "state": "open",
+            "base": {"sha": "b" * 40, "repo": {"full_name": REPO}},
+            "head": {"sha": SHA, "repo": {"full_name": "contributor/shop"}},
+        }
+        pr_v1 = {
+            "number": 43,
+            "draft": False,
+            "state": "open",
+            "base": {"sha": "e" * 40, "repo": {"full_name": REPO}},
+            "head": {"sha": SHA, "repo": {"full_name": "contributor/shop"}},
+        }
+        non_match = dict(pr_main, number=10, head={"sha": "c" * 40, "repo": {"full_name": "contributor/shop"}})
+        wf_event = {
+            "workflow_run": {
+                "event": "pull_request",
+                "head_sha": SHA,
+                "head_branch": "fix/shared",
+                "head_repository": {"full_name": "contributor/shop", "owner": {"login": "contributor"}},
+            },
+            "repository": {"full_name": REPO},
+        }
+        packet_main = report.report_packet(wf_event, scan(finding()), 99, target={"repository": REPO, "number": 42, "base": "b" * 40, "head": SHA})
+        packet_v1 = report.report_packet(wf_event, scan(), 99, target={"repository": REPO, "number": 43, "base": "e" * 40, "head": SHA})
+        calls = []
+
+        def api(path, method="GET", data=None):
+            if method == "GET":
+                if path == "/pulls?state=open&head=contributor%3Afix%2Fshared&per_page=100&page=1":
+                    return [non_match] * 99 + [pr_v1]
+                if path == "/pulls?state=open&head=contributor%3Afix%2Fshared&per_page=100&page=2":
+                    return [pr_main]
+                if path in ("/issues/42/comments?per_page=100&page=1", "/issues/43/comments?per_page=100&page=1"):
+                    return []
+                if path == "/pulls/42":
+                    return pr_main
+                if path == "/pulls/43":
+                    return pr_v1
+                raise AssertionError(f"unexpected GET {path}")
+            calls.append((path, method))
+
+        with patch.dict(os.environ, GITHUB_REPOSITORY=REPO):
+            resolved = report.resolve_prs(wf_event, REPO, api)
+            self.assertEqual([pr["number"] for pr in resolved], [42, 43])
+            report.publish(wf_event, {"packets": [packet_main, packet_v1]}, api)
+        self.assertEqual(calls, [("/issues/42/comments", "POST"), ("/issues/43/comments", "POST")])
+
+    def test_workflow_run_skips_cleanly_when_only_base_sha_moved(self):
+        fork_pr_moved_base = {
+            "number": 42,
+            "draft": False,
+            "state": "open",
+            "base": {"sha": "f" * 40, "repo": {"full_name": REPO}},
+            "head": {"sha": SHA, "repo": {"full_name": "contributor/shop"}},
+        }
+        wf_event = {
+            "workflow_run": {
+                "event": "pull_request",
+                "head_sha": SHA,
+                "head_branch": "fix/base-move",
+                "head_repository": {"full_name": "contributor/shop", "owner": {"login": "contributor"}},
+            },
+            "repository": {"full_name": REPO},
+        }
+        packet = report.report_packet(wf_event, scan(), 99, target={"repository": REPO, "number": 42, "base": "b" * 40, "head": SHA})
+        calls = []
+
+        def api(path, method="GET", data=None):
+            if method == "GET" and path.startswith("/pulls?"):
+                return [fork_pr_moved_base]
+            calls.append((path, method))
+            return []
+
+        with patch.dict(os.environ, GITHUB_REPOSITORY=REPO):
+            report.publish(wf_event, packet, api)
+        self.assertEqual(calls, [])
