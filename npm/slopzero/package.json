@@ -1,6 +1,6 @@
 {
   "name": "slopzero",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "A TypeScript and JavaScript linter that traces bugs across files and checks proposed refactors.",
   "keywords": [
     "typescript",
@@ -37,10 +37,10 @@
     "url": "git+https://github.com/nitedani/slopzero.git"
   },
   "optionalDependencies": {
-    "@nitedani/slopzero-linux-x64": "0.0.5",
-    "@nitedani/slopzero-linux-arm64": "0.0.5",
-    "@nitedani/slopzero-darwin-arm64": "0.0.5",
-    "@nitedani/slopzero-darwin-x64": "0.0.5",
-    "@nitedani/slopzero-win32-x64": "0.0.5"
+    "@nitedani/slopzero-linux-x64": "0.0.6",
+    "@nitedani/slopzero-linux-arm64": "0.0.6",
+    "@nitedani/slopzero-darwin-arm64": "0.0.6",
+    "@nitedani/slopzero-darwin-x64": "0.0.6",
+    "@nitedani/slopzero-win32-x64": "0.0.6"
   }
 }
