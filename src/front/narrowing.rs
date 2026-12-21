@@ -5,7 +5,7 @@ use crate::flow::interp::{Cx, Target, resolve};
 use crate::flow::query::clobbered_between;
 use crate::model::{Effects, FileId, Key, Local, Op, Program, Slot, Term};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Expression, IdentifierReference, MethodDefinitionKind};
+use oxc_ast::ast::{BinaryOperator, BindingPattern, Expression, IdentifierReference, LogicalOperator, MethodDefinitionKind, UnaryOperator};
 use oxc_semantic::{NodeId, Semantic};
 use oxc_span::GetSpan;
 
@@ -16,13 +16,65 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
     let variable = |r: &IdentifierReference| {
         let scoping = semantic.scoping();
         let Some(symbol) = r.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
-            return portable(r);
+            return false;
         };
-        let mutable = narrowed && scoping.get_resolved_references(symbol).any(|r| r.is_write());
-        let declaration = semantic.nodes().kind(scoping.symbol_declaration(symbol)).span();
-        let Some(cx) = context(program, file, r.span) else { return mutable };
-        let Some(local) = cx.body.locals.iter().position(|l| l.span.start == declaration.start && l.span.end == declaration.end) else {
-            return mutable;
+        let nodes = semantic.nodes();
+        let declared = scoping.symbol_declaration(symbol);
+        let declaration = scoping.symbol_span(symbol);
+        let owner =
+            |id| nodes.ancestor_ids(id).find(|&id| matches!(nodes.kind(id), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)));
+        let written = |reference: &oxc_semantic::Reference| {
+            let at = nodes.kind(reference.node_id()).span();
+            reference.is_write() && declaration.end <= at.start && at.end <= r.span.start
+        };
+        if scoping.get_resolved_references(symbol).any(|reference| written(reference) && owner(reference.node_id()) != owner(declared)) {
+            return true;
+        }
+        if let AstKind::VariableDeclarator(d) = nodes.kind(declared)
+            && let Some(init) = d.init.as_ref().map(Expression::get_inner_expression)
+        {
+            let source = match (&d.id, init) {
+                (BindingPattern::ArrayPattern(pattern), Expression::ArrayExpression(array)) => pattern
+                    .elements
+                    .iter()
+                    .position(|e| e.span() == declaration)
+                    .and_then(|i| array.elements.get(i)?.as_expression())
+                    .map(Expression::get_inner_expression),
+                _ => Some(init),
+            };
+            if let Some(Expression::ComputedMemberExpression(m)) = source
+                && program.files[file]
+                    .oracle_types
+                    .get(&(m.object.span().start, m.object.span().end))
+                    .is_some_and(|ty| ty.index_element_nullable)
+                && !scoping.get_resolved_references(symbol).any(written)
+            {
+                return true;
+            }
+        }
+        if let AstKind::LogicalExpression(logical) = nodes.parent_kind(node)
+            && logical.operator == LogicalOperator::And
+            && logical.right.get_inner_expression().span() == r.span
+            && let Expression::BinaryExpression(test) = logical.left.get_inner_expression()
+            && matches!(test.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality)
+            && let Expression::StringLiteral(kind) = test.right.get_inner_expression()
+            && kind.value == "object"
+            && let Expression::UnaryExpression(typeof_test) = test.left.get_inner_expression()
+            && typeof_test.operator == UnaryOperator::Typeof
+            && let Expression::Identifier(other) = typeof_test.argument.get_inner_expression()
+            && other.reference_id.get().and_then(|id| scoping.get_reference(id).symbol_id()) == Some(symbol)
+        {
+            return true;
+        }
+        let mutable = narrowed && scoping.get_resolved_references(symbol).any(written);
+        let Some(cx) = context(program, file, r.span) else { return false };
+        let binding = nodes.kind(declared).span();
+        let Some(local) = cx.body.locals.iter().position(|l| {
+            l.span.start == binding.start
+                && l.span.end == binding.end
+                && l.name.is_some_and(|name| cx.atom(name) == scoping.symbol_name(symbol))
+        }) else {
+            return false;
         };
         if let Some(version) = unchecked_cast(&cx, local as Local, r.span.start)
             && !cx.body.blocks.iter().any(|b| {
@@ -31,16 +83,6 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
                     && b.span.end <= r.span.start
                     && matches!(b.term,Term::Branch{on,test:Test::Truthy|Test::Null|Test::Nullish,..} if on==local as Local)
             })
-        {
-            return true;
-        }
-        if narrowed
-            && let AstKind::VariableDeclarator(d) = semantic.nodes().kind(scoping.symbol_declaration(symbol))
-            && let Some(Expression::ComputedMemberExpression(m)) = d.init.as_ref().map(Expression::get_inner_expression)
-            && program.files[file]
-                .oracle_types
-                .get(&(m.object.span().start, m.object.span().end))
-                .is_some_and(|ty| ty.index_element_nullable)
         {
             return true;
         }
@@ -76,8 +118,7 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
                     }
             })
     };
-    let member =
-        |object: &Expression, read| on_portable_global(semantic, object) || narrowed && unstable_member(program, file, semantic, read);
+    let member = |_: &Expression, read| narrowed && unstable_member(program, file, semantic, read);
     let subject = |e: &Expression| {
         let mut e = e.get_inner_expression();
         if let Expression::UnaryExpression(unary) = e {
@@ -196,13 +237,11 @@ fn distinct_checks(cx: &Cx, earlier: Local, read: Local) -> bool {
             return true;
         }
         let object = |a| cx.atom(a) == "object";
-        if null_check {
-            return matches!(branch(earlier),Some(Test::TypeOf(a)) if object(*a))
-                || cx.body.ops.iter().any(|op| {
-                    matches!(op, Op::Unary{to,op:UnOp::TypeOf,a} if *a==earlier &&
+        return matches!(branch(earlier),Some(Test::TypeOf(a)) if object(*a))
+            || cx.body.ops.iter().any(|op| {
+                matches!(op, Op::Unary{to,op:UnOp::TypeOf,a} if *a==earlier &&
                 matches!(checked_against(*to),Some(Const::String(s)) if object(*s)))
-                });
-        }
+            });
     }
     false
 }
@@ -263,42 +302,9 @@ fn unstable_member(program: &Program, file: FileId, semantic: &Semantic, read: o
     })
 }
 
-/// Host objects differ across runtimes. ECMAScript intrinsics are present in every selected realm.
-fn portable(r: &IdentifierReference) -> bool {
-    !matches!(
-        r.name.as_str(),
-        "undefined"
-            | "NaN"
-            | "Infinity"
-            | "Object"
-            | "Array"
-            | "String"
-            | "Boolean"
-            | "Number"
-            | "Math"
-            | "JSON"
-            | "Date"
-            | "RegExp"
-            | "Function"
-            | "Error"
-            | "Promise"
-            | "Map"
-            | "Set"
-            | "Symbol"
-    )
-}
-
 fn object_of<'e, 'a>(e: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
     match e {
         Expression::ChainExpression(chain) => chain.expression.as_member_expression().map(|m| m.object()),
         e => e.as_member_expression().map(|m| m.object()),
     }
-}
-
-fn on_portable_global(semantic: &Semantic, e: &Expression) -> bool {
-    let mut e = e.get_inner_expression();
-    while let Some(object) = object_of(e) {
-        e = object.get_inner_expression();
-    }
-    matches!(e, Expression::Identifier(r) if portable(r) && r.reference_id.get().is_none_or(|id| semantic.scoping().get_reference(id).symbol_id().is_none()))
 }

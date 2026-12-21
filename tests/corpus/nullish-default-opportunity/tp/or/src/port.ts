@@ -1,2 +1,2 @@
-export const port = (raw?: string) => raw || '80'
+export const options = (raw?: { port: number }) => raw || { port: 80 }
 // ^ nullish-default-opportunity
