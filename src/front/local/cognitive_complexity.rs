@@ -6,7 +6,7 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Expression, Statement};
+use oxc_ast::ast::{BinaryOperator, Expression, LogicalExpression, LogicalOperator, Statement};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 
@@ -83,8 +83,16 @@ pub fn score(cx: &Cx, function: NodeId) -> u32 {
             AstKind::BreakStatement(s) => u32::from(s.label.is_some()),
             AstKind::ContinueStatement(s) => u32::from(s.label.is_some()),
             AstKind::LogicalExpression(e) if !e.operator.is_coalesce() => {
+                if let Some((top, spine)) = dispatch_chain(cx, id) {
+                    if spine.contains(&id) {
+                        if top == id { nested() } else { 0 }
+                    } else {
+                        0
+                    }
+                } else {
                 let continues = matches!(cx.parent(id).1, AstKind::LogicalExpression(p) if p.operator == e.operator);
                 u32::from(!continues)
+                }
             }
             AstKind::CallExpression(call) => {
                 u32::from(matches!(&call.callee, Expression::Identifier(id) if Some(id.name.as_str()) == own_name))
@@ -123,4 +131,61 @@ fn nesting(cx: &Cx, node: NodeId, function: NodeId) -> u32 {
         child = kind.span();
     }
     level
+}
+
+/// The outermost logical expression above `id` when it is a flat dispatch on one subject, with the nodes that make it up:
+/// `kind === 'a' && x || kind === 'b' && y` reads like a `switch`, so it scores like one.
+fn dispatch_chain(cx: &Cx, id: NodeId) -> Option<(NodeId, Vec<NodeId>)> {
+    let mut top = id;
+    loop {
+        let (parent, kind) = cx.parent(top);
+        if matches!(kind, AstKind::LogicalExpression(p) if !p.operator.is_coalesce()) {
+            top = parent;
+        } else {
+            break;
+        }
+    }
+    let AstKind::LogicalExpression(root) = cx.semantic.nodes().kind(top) else { return None };
+    if root.operator != LogicalOperator::Or {
+        return None;
+    }
+    let mut spine = Vec::new();
+    let mut subjects = Vec::new();
+    or_arms(cx, root, &mut spine, &mut subjects);
+    let first = subjects.first()?.as_ref()?;
+    (subjects.len() >= 2 && subjects.iter().all(|s| s.as_ref() == Some(first))).then_some((top, spine))
+}
+
+fn or_arms<'a>(cx: &Cx<'_, 'a>, e: &LogicalExpression<'a>, spine: &mut Vec<NodeId>, subjects: &mut Vec<Option<&'a str>>) {
+    spine.push(e.node_id.get());
+    for side in [&e.left, &e.right] {
+        match side.get_inner_expression() {
+            Expression::LogicalExpression(inner) if inner.operator == LogicalOperator::Or => or_arms(cx, inner, spine, subjects),
+            arm => subjects.push(arm_subject(cx, arm, spine)),
+        }
+    }
+}
+
+/// The subject an arm compares: `kind` in `kind === 'a'` and in `kind === 'a' && other`.
+fn arm_subject<'a>(cx: &Cx<'_, 'a>, arm: &Expression<'a>, spine: &mut Vec<NodeId>) -> Option<&'a str> {
+    match arm.get_inner_expression() {
+        Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+            spine.push(l.node_id.get());
+            arm_subject(cx, &l.left, spine)
+        }
+        Expression::BinaryExpression(b) if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality) => {
+            let literal = |e: &Expression| {
+                matches!(e.get_inner_expression(), Expression::StringLiteral(_) | Expression::NumericLiteral(_) | Expression::BooleanLiteral(_))
+            };
+            let subject = if literal(&b.right) {
+                &b.left
+            } else if literal(&b.left) {
+                &b.right
+            } else {
+                return None;
+            };
+            Some(subject.span().source_text(cx.text()))
+        }
+        _ => None,
+    }
 }
