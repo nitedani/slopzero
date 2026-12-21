@@ -158,7 +158,7 @@ struct Cli {
     #[arg(help_heading = "Reference and setup", long)]
     init: bool,
 
-    /// Add a GitHub Actions review workflow (file), or print an editor link (link)
+    /// Add GitHub Actions review workflows (file), or print editor links (link)
     #[arg(help_heading = "Reference and setup", long, value_name = "MODE", num_args=0..=1, default_missing_value="file", require_equals=true, value_enum, conflicts_with = "init")]
     init_github: Option<github::Setup>,
 

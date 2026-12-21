@@ -24,11 +24,11 @@ The base supplies the configuration and allowlist (`--allow` cannot be combined 
 
 ## GitHub Actions
 
-Copy [slopzero.yml](../.github/workflows/slopzero.yml) and [slopzero-comment.yml](../.github/workflows/slopzero-comment.yml) into `.github/workflows/` on your default branch, or run `slopzero --init-github` to write both files locally (`slopzero --init-github=link` prints prefilled GitHub editor links).
+Copy [slopzero.yml](../.github/workflows/slopzero.yml) and [slopzero-comment.yml](../.github/workflows/slopzero-comment.yml) into `.github/workflows/` on your default branch. Existing single-file installations should replace `slopzero.yml` with the updated caller and add `slopzero-comment.yml`. Releases after `v0.0.6` (and builds from `main`) also install both files via `slopzero --init-github` (`slopzero --init-github=link` prints prefilled GitHub editor links).
 
-When a pull request is ready, `github-actions[bot]` updates one comment and links to the scanned lines. New commits trigger another review. The workflow saves the full JSON report as an artifact. Findings alone do not fail the job.
+When a pull request is ready, `github-actions[bot]` updates one comment and links to the scanned lines. New commits or base-branch retargets trigger another review. The workflow saves the full JSON report as an artifact. Findings alone do not fail the job.
 
-Same-repo pull requests scan and comment directly on `pull_request`. Fork pull requests run a read-only handoff step on `pull_request` (respecting GitHub's fork approval button) and then trigger `slopzero-comment.yml` via `workflow_run` on the default branch, which performs the single scan, uploads the report artifact, and updates the comment without checking out fork code. Both workflows use only the built-in repository token and need no `pull_request_target` policy override.
+Same-repo pull requests scan and comment directly on `pull_request`. After any required fork approval, fork pull requests run a read-only handoff step on `pull_request` and trigger `slopzero-comment.yml` via `workflow_run` on the default branch, which performs the scan, uploads the report artifact, and updates the comment without checking out fork code or reading fork artifacts. Both workflows use only the built-in repository token and need no `pull_request_target` policy override.
 
 ## Output
 
