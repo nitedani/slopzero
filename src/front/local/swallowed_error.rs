@@ -77,13 +77,20 @@ fn receiver_also_observed(cx: &Cx, receiver: &Expression, catch_span: oxc_span::
         }
         matches!(
             cx.parent(r.node_id()).1,
-            AstKind::ReturnStatement(_) | AstKind::ObjectProperty(_) | AstKind::AwaitExpression(_) | AstKind::CallExpression(_)
+            AstKind::ReturnStatement(_)
+                | AstKind::ObjectProperty(_)
+                | AstKind::AwaitExpression(_)
+                | AstKind::CallExpression(_)
+                | AstKind::AssignmentExpression(_)
+                | AstKind::VariableDeclarator(_)
+                | AstKind::ArrayExpression(_)
+                | AstKind::NewExpression(_)
         )
     })
 }
 
-/// Words a comment needs to say why, beyond a bare `// ignore`.
-const REASON_WORDS: usize = 4;
+/// Words, not symbols, a comment needs to say why beyond a bare `// ignore`.
+const REASON_WORDS: usize = 2;
 /// Leading words of tool directives, which explain nothing.
 const DIRECTIVES: &[&str] = &["eslint", "biome-ignore", "@ts-", "istanbul", "c8", "prettier", "slopzero-ignore"];
 /// Leading words of calls that release or stop something, whose failure leaves nothing to handle.
@@ -126,7 +133,8 @@ fn commented_above(cx: &Cx, span: oxc_span::Span) -> bool {
 
 fn is_reason(body: &str) -> bool {
     let body = body.trim();
-    body.split_whitespace().count() >= REASON_WORDS && !DIRECTIVES.iter().any(|d| body.starts_with(d))
+    body.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count() >= REASON_WORDS
+        && !DIRECTIVES.iter().any(|d| body.starts_with(d))
 }
 
 /// The `try` this clause belongs to only releases or stops things: `try { socket.close() } catch {}`.
@@ -162,7 +170,7 @@ fn catch_message(cx: &Cx, clause: &CatchClause) -> Option<String> {
         Some(BindingPattern::BindingIdentifier(id)) => Some(id),
         Some(_) => return None,
     };
-    if rethrows(cx, clause) || binding.is_none() && expected_failure(clause, cx) {
+    if rethrows(cx, clause) || probe_fallback(cx, clause) || binding.is_none() && expected_failure(clause, cx) {
         return None;
     }
     if !leaves_without_using(cx, clause, binding.and_then(|b| b.symbol_id.get())) {
@@ -301,6 +309,68 @@ fn expected_failure(clause: &CatchClause, cx: &Cx) -> bool {
     clause.body.body.last().is_some_and(returns_error)
         || matches!(cx.parent(clause.node_id.get()).1, AstKind::TryStatement(t)
             if matches!(t.block.body.as_slice(), [statement] if parses(statement)))
+}
+
+/// `try { return JSON.parse(text) } catch { return undefined }`: a probe of one call that has no other
+/// way to say "nothing there", answered with an absent value.
+fn probe_fallback(cx: &Cx, clause: &CatchClause) -> bool {
+    let AstKind::TryStatement(t) = cx.parent(clause.node_id.get()).1 else { return false };
+    let [single] = t.block.body.as_slice() else { return false };
+    let [Statement::ReturnStatement(r)] = clause.body.body.as_slice() else { return false };
+    let absent = match r.argument.as_ref().map(Expression::get_inner_expression) {
+        None => true,
+        Some(Expression::NullLiteral(_)) => true,
+        Some(Expression::BooleanLiteral(b)) => !b.value,
+        Some(Expression::Identifier(id)) => id.name == "undefined",
+        _ => false,
+    };
+    absent && (parses(single) || probes_environment(single))
+}
+
+/// Storage and file-system lookups that throw where the environment lacks the thing asked for.
+fn probes_environment(statement: &Statement) -> bool {
+    let expression = match statement {
+        Statement::ExpressionStatement(s) => Some(&s.expression),
+        Statement::ReturnStatement(s) => s.argument.as_ref(),
+        Statement::VariableDeclaration(d) => match d.declarations.as_slice() {
+            [d] => d.init.as_ref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut current = expression.map(Expression::get_inner_expression);
+    // `statSync(path).isDirectory()`: any call along the chain may be the probe.
+    while let Some(e) = current {
+        current = match e {
+            Expression::CallExpression(c) => {
+                if probe_callee(&c.callee) {
+                    return true;
+                }
+                match c.callee.get_inner_expression() {
+                    Expression::StaticMemberExpression(m) => Some(m.object.get_inner_expression()),
+                    _ => None,
+                }
+            }
+            Expression::StaticMemberExpression(m) => Some(m.object.get_inner_expression()),
+            _ => None,
+        };
+    }
+    false
+}
+
+fn probe_callee(callee: &Expression) -> bool {
+    const FS: &[&str] = &["statSync", "lstatSync", "accessSync", "realpathSync", "readlinkSync"];
+    match callee.get_inner_expression() {
+        Expression::Identifier(id) => FS.contains(&id.name.as_str()),
+        Expression::StaticMemberExpression(m) => match m.object.get_inner_expression() {
+            Expression::Identifier(object) if matches!(object.name.as_str(), "localStorage" | "sessionStorage") => {
+                matches!(m.property.name.as_str(), "getItem" | "setItem" | "removeItem")
+            }
+            Expression::Identifier(object) if matches!(object.name.as_str(), "fs" | "fsp") => FS.contains(&m.property.name.as_str()),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn returns_error(statement: &Statement) -> bool {

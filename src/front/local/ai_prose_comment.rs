@@ -113,7 +113,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if !cx.stands_alone(comment) || protected(&text) {
             continue;
         }
-        let Some((at, clause)) = markdown::clauses(&text).next() else { continue };
+        let Some((at, clause)) = only_phrase(&text) else { continue };
         if !english(clause) || constraint(clause) {
             continue;
         }
@@ -174,6 +174,20 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.text_finding(&RULE, start, start + phrase.len() as u32, phrase, format!("remove `{phrase}`: {reason}")));
         }
     }
+}
+
+/// The comment's one phrase when it says nothing else: no second sentence, parenthetical or
+/// `, …` clause that adds a constraint to what the code already shows. A `.` inside a name
+/// (`package.json`) does not end it.
+fn only_phrase(text: &str) -> Option<(usize, &str)> {
+    let phrase = text.trim_matches(|c: char| c.is_whitespace() || c == '*' || c == '/');
+    let at = phrase.as_ptr() as usize - text.as_ptr() as usize;
+    let phrase = phrase.strip_suffix('.').unwrap_or(phrase);
+    let sentence_end = phrase
+        .char_indices()
+        .any(|(i, c)| matches!(c, ';' | '!' | '?' | '\n') || c == '.' && phrase[i + 1..].starts_with(char::is_whitespace));
+    let continues = phrase.contains(['(', ',', ':', '\u{2014}']) || phrase.contains(" - ");
+    (!sentence_end && !continues && !phrase.is_empty()).then_some((at, phrase))
 }
 
 fn action(kind: AstKind<'_>, source: &str) -> Option<(&'static str, Vec<String>)> {
