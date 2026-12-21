@@ -2937,9 +2937,7 @@ fn fallback_endstate(
     start: &Position,
     verified_batches: &[Vec<usize>],
 ) -> Option<endstate::EndState> {
-    if !cx.budget.expired()
-        && let Some(end) = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
-    {
+    if let Some(end) = compose_mixed_endstate(plan, cx, trials, start, verified_batches) {
         return Some(end);
     }
     best_cached_verified_batch(plan, cx, trials, start, verified_batches)
@@ -2961,7 +2959,7 @@ fn compose_mixed_endstate(
     if selected.is_empty() {
         return None;
     }
-    for _attempt in 0..4 {
+    for _attempt in 0..6 {
         if selected.is_empty() {
             return None;
         }
@@ -3001,22 +2999,35 @@ fn compose_mixed_endstate(
                 regressions: checked.regressions,
             })
         } else {
-            // Trim a non-scoped-cone move so the remaining structural + fast set certifies cheaply.
-            let pos = selected.iter().rposition(|&id| {
-                !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
-                    && !trials.judge.is_scoped_cone_move(&plan.moves[id], &plan.patches[id], cx.reported)
+            // Drop all non-fast / non-scoped-cone moves in one pass so the remaining set certifies
+            // cheaply via scoped-cone or fast judge without exhausting the attempt cap.
+            let before = selected.len();
+            selected.retain(|&id| {
+                trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
+                    || trials.judge.is_scoped_cone_move(&plan.moves[id], &plan.patches[id], cx.reported)
             });
-            match pos {
-                Some(idx) => {
-                    selected.remove(idx);
-                    continue;
-                }
-                None => {
-                    // Trim tail structural file if combined structural files exceeded cone cap.
-                    selected.pop();
-                    continue;
+            if selected.len() == before {
+                // Combined structural files exceeded SCOPED_CONE_MAX_TOUCHED: keep up to the cone cap
+                // of highest-priority structural moves alongside all fast moves.
+                let mut structural_files: BTreeSet<&RepoPath> = BTreeSet::new();
+                let before_cap = selected.len();
+                selected.retain(|&id| {
+                    if trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported) {
+                        return true;
+                    }
+                    let extra = plan.patches[id].files.iter().filter(|f| !structural_files.contains(&f.path)).count();
+                    if structural_files.len() + extra <= recheck::SCOPED_CONE_MAX_TOUCHED {
+                        structural_files.extend(plan.patches[id].files.iter().map(|f| &f.path));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if selected.len() == before_cap {
+                    selected.retain(|&id| trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported));
                 }
             }
+            continue;
         };
         match judged {
             Ok(checked) if checked.regressions.is_empty() => {

@@ -29,7 +29,8 @@ const PRINTER_MODULES: &[&str] = &["log", "summary", "debug", "assert"];
 const PRINTERS: &[&str] = &["log", "debug", "print"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    let console_program = cx.text().starts_with("#!")
+    let console_program = cx.is_bin()
+        || cx.text().starts_with("#!")
         || cx.path().as_str().contains(".github/workflows/")
         || cx.path().as_str().split('/').rev().skip(1).any(|d| CONSOLE_DIRS.contains(&d));
     if cx.kind != FileKind::Source || console_program {

@@ -1056,7 +1056,11 @@ fn filter_tsrs_with_checker(context: &mut RuleContext, visited: P<Node>, start: 
                     let expr = unsafe_operand(context.rule_name, site, &frame.message.id);
                     let source = utils::get_constrained_type_at_location(checker, expr);
                     recovery_type(checker, source)
-                        || source.flags().intersects(TypeFlags::Any) && missing_context(checker, expr)
+                        || source.flags().intersects(TypeFlags::Any)
+                            && (missing_context(checker, expr) || stdlib_object_collection_any(project, checker, expr))
+                        || (context.rule_name == "no-unsafe-assignment"
+                            && site.kind() == Kind::JsxAttribute
+                            && checker.get_jsx_intrinsic_tag_names_at(site).is_empty())
                         || (context.rule_name == "no-unsafe-type-assertion"
                             && (is_error(checker.get_type_at_location(site))
                                 || guarded_unknown_record_cast(checker, site, source, bindings)))
@@ -1144,6 +1148,56 @@ fn recovery_type(checker: &mut Checker, ty: P<Type>) -> bool {
     }
     let args = checker.get_type_arguments(ty);
     args.iter().any(|&a| is_error(a)) && !args.iter().any(|&a| a.flags().intersects(TypeFlags::Any) && !is_error(a))
+}
+
+/// `Object.values(obj)` / `Object.entries(obj)` on a non-`any` object return `any[]` / `[string, any][]`
+/// in TypeScript's default library (`lib.es2017.object.d.ts`). Follow chains (`.filter(...).pop()`)
+/// and one local `const` binding back to that default-lib call.
+fn stdlib_object_collection_any(project: &tsrs_compiler::Program, checker: &mut Checker, expr: P<Node>) -> bool {
+    let mut cur = tsrs_ast::skip_parentheses(expr);
+    for _ in 0..8 {
+        if tsrs_ast::is_call_expression(cur) {
+            if let Some(callee) = cur.expression().map(tsrs_ast::skip_parentheses) {
+                if callee.name().is_some_and(|n| matches!(n.text(), "values" | "entries"))
+                    && builtin(project, checker, callee)
+                    && cur.arguments().first().is_some_and(|&arg| {
+                        let arg_ty = utils::get_constrained_type_at_location(checker, arg);
+                        !arg_ty.flags().intersects(TypeFlags::Any)
+                    })
+                {
+                    return true;
+                }
+                if tsrs_ast::is_access_expression(callee)
+                    && let Some(recv) = callee.expression()
+                {
+                    cur = tsrs_ast::skip_parentheses(recv);
+                    continue;
+                }
+            }
+            return false;
+        }
+        if tsrs_ast::is_access_expression(cur) {
+            if let Some(recv) = cur.expression() {
+                cur = tsrs_ast::skip_parentheses(recv);
+                continue;
+            }
+            return false;
+        }
+        if tsrs_ast::is_identifier(cur) {
+            let Some(decl) = checker.get_symbol_at_location_exported(cur).and_then(|s| s.value_declaration()) else {
+                return false;
+            };
+            if tsrs_ast::is_variable_declaration(decl)
+                && let Some(init) = decl.initializer()
+            {
+                cur = tsrs_ast::skip_parentheses(init);
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    false
 }
 
 /// A missing callback signature gives its unannotated parameters ordinary
@@ -1540,10 +1594,22 @@ fn async_contract(checker: &mut Checker, function: P<Node>) -> bool {
         return true;
     }
     let Some(file) = tsrs_ast::get_source_file_of_node(function) else { return false };
-    ancestors(function)
+    let server_file =
+        server(file.statements().nodes()) || file.file_name().rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".telefunc"));
+    if !server_file {
+        return false;
+    }
+    if ancestors(function)
         .take_while(|&n| n == function || !tsrs_ast::is_function_like(n))
         .any(|n| n.modifier_nodes().iter().any(|m| m.kind() == Kind::ExportKeyword))
-        && (server(file.statements().nodes()) || file.file_name().rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".telefunc")))
+    {
+        return true;
+    }
+    // Telefunc and `"use server"` modules often export functions via `export { fn }` at the top.
+    let Some(module) = file.symbol() else { return false };
+    let target = function.symbol().or_else(|| function.parent().filter(|&p| tsrs_ast::is_variable_declaration(p)).and_then(|p| p.symbol()));
+    let Some(target) = target else { return false };
+    checker.get_exports_of_module_exported(module).iter().any(|&exp| checker.skip_alias(exp) == target)
 }
 
 fn inside_runtime_assert(checker: &mut Checker, subject: P<Node>) -> bool {

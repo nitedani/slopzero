@@ -25,6 +25,15 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if !cx.is_test() {
         return;
     }
+    let name = cx.path().file_name();
+    let is_spec_file = [".test.", ".spec.", ".testRun."].iter().any(|i| name.contains(i))
+        || ["test-", "testRun.", "e2e-test."].iter().any(|p| name.starts_with(p))
+        || cx
+            .of_kind(AstType::CallExpression)
+            .any(|n| matches!(n.kind(), AstKind::CallExpression(c) if is_test_call(c) || callee_chain(&c.callee).contains(&"describe")));
+    if !is_spec_file {
+        return;
+    }
     let faked: Vec<Span> = cx
         .nodes()
         .filter(|n| matches!(n.kind(), AstKind::CallExpression(c) if super::callee_name(&c.callee).is_some_and(|f| lexicon::FAKE_TIMERS.contains(&f))))

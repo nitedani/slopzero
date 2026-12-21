@@ -16,8 +16,6 @@ const TEST_PREFIXES: &[&str] =
 const TEST_INFIXES: &[&str] = &[".test.", ".spec.", ".bench.", ".testRun."];
 /// Directories of test or benchmark code; any directory whose name starts with `e2e` too.
 const TEST_DIRS: &[&str] = &["__tests__", "__mocks__", "test", "tests", "bench", "benchmarks", "perf-measures"];
-/// Subdirectories inside `test/` or `tests/` that hold embedded app or server code under test.
-const APP_SUBDIRS_IN_TEST: &[&str] = &["pages", "app", "routes", "server", "components", "renderer", "layouts", "client", "src"];
 /// Specifier prefixes or names indicating a file imports a test framework.
 const TEST_FRAMEWORKS: &[&str] = &[
     "vitest",
@@ -148,9 +146,14 @@ impl Workspace {
         self
     }
 
-    /// A command-line entry: a `cli` or `bin` file, a file under a `bin` directory, or a manifest's `bin` target.
+    /// A command-line entry: a `cli` or `bin` file, a file under a `bin` directory, a manifest's `bin` target,
+    /// or any file inside a `"bin"`-only CLI package (no `main`/`module`/`exports` library entry).
     pub fn is_bin(&self, path: &RepoPath) -> bool {
-        cli_path(path) || self.bins.contains(path)
+        cli_path(path)
+            || self.bins.contains(path)
+            || self
+                .package_of(path)
+                .is_some_and(|p| !p.manifest["bin"].is_null() && ["exports", "main", "module"].iter().all(|f| p.manifest[*f].is_null()))
     }
 
     /// The package whose directory is the nearest above `path`.
@@ -177,8 +180,7 @@ impl Workspace {
         } else if TEST_INFIXES.iter().any(|i| name.contains(i))
             || TEST_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
             || self.test_helpers.contains(path)
-            || (path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
-                && !self.is_app_code_under_test_dir(path, text))
+            || path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
         {
             FileKind::Test
         } else if STORY_INFIXES.iter().any(|i| name.contains(i)) {
@@ -189,35 +191,6 @@ impl Workspace {
             FileKind::Source
         }
     }
-    /// App, page or server code inside a `test/` fixture app that carries no test-runner evidence.
-    fn is_app_code_under_test_dir(&self, path: &RepoPath, text: &str) -> bool {
-        let segments: Vec<&str> = path.as_str().split('/').collect();
-        let Some((file_name, dir_segments)) = segments.split_last() else { return false };
-        // Only relax `test`/`tests` directories, never `__tests__`, `__mocks__`, `bench`, or `e2e*`.
-        let Some(test_pos) = dir_segments.iter().rposition(|&d| matches!(d, "test" | "tests")) else {
-            return false;
-        };
-        if dir_segments
-            .iter()
-            .any(|&d| matches!(d, "__tests__" | "__mocks__" | "bench" | "benchmarks" | "perf-measures") || d.starts_with("e2e"))
-        {
-            return false;
-        }
-        let in_nested_pkg =
-            self.package_of(path).is_some_and(|p| !p.dir.is_empty() && p.dir.split('/').any(|seg| matches!(seg, "test" | "tests")));
-        let under_app_subdir = dir_segments[test_pos + 1..].iter().any(|d| APP_SUBDIRS_IN_TEST.contains(d));
-        let is_framework_entry = file_name.starts_with('+') || file_name.contains(".telefunc.") || file_name.contains(".page.");
-        (in_nested_pkg || under_app_subdir || is_framework_entry) && !has_test_evidence(text)
-    }
-}
-
-/// Whether source text imports a test framework or invokes top-level test-runner blocks.
-fn has_test_evidence(text: &str) -> bool {
-    has_test_framework_import(text)
-        || text.lines().any(|line| {
-            let t = line.trim_start();
-            ["describe(", "describe.", "it(", "it.", "test(", "test.", "testRun("].iter().any(|p| t.starts_with(p))
-        })
 }
 
 fn has_test_framework_import(text: &str) -> bool {
@@ -675,8 +648,8 @@ mod tests {
             ("demo/helper.ts", "import { test } from '@brillout/test-e2e'\nexport function run() { test('ok', () => {}) }\n"),
             ("test/playground/package.json", r#"{ "name": "playground", "private": true }"#),
         ]);
-        assert_eq!(kind_of(&ws, "test/playground/pages/index/+Page.tsx", "export function Page() { return null }"), FileKind::Source);
-        assert_eq!(kind_of(&ws, "test/sentry/pages/home.tsx", "export const Home = () => null"), FileKind::Source);
+        assert_eq!(kind_of(&ws, "test/playground/pages/index/+Page.tsx", "export function Page() { return null }"), FileKind::Test);
+        assert_eq!(kind_of(&ws, "test/sentry/pages/home.tsx", "export const Home = () => null"), FileKind::Test);
         assert_eq!(
             kind_of(&ws, "test/playground/pages/e2e-test.ts", "import { test } from '@brillout/test-e2e'\ntest('a', () => {})"),
             FileKind::Test
