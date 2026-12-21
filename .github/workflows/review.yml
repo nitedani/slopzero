@@ -6,40 +6,69 @@ on:
 permissions: {}
 
 concurrency:
-  group: slopzero-review-${{ github.event.pull_request.number }}
+  group: slopzero-review-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
   cancel-in-progress: true
 
 # Both jobs use the same trusted formatter. Neither job checks out the pull request.
 env:
-  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/1befbb06af9402aef9c189dc69619f87df99efba/.github/review/report.py
-  FORMATTER_SHA256: 3372a50b40e08c75de6bf1f7e7e4b8164e10b680db85df62b64bd7e9f8d84f6b
+  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/e1f4438acedaeffc8e6a3b6bc6b683b7d0af68ba/.github/review/report.py
+  FORMATTER_SHA256: b8a7204c1ea963b5a544e8bdac8bdfcd1a3ede5efb094f04e2bf786c61509785
 
 jobs:
   scan:
-    if: (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.state == 'open' && !github.event.pull_request.draft
+    if: >-
+      (
+        (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+        && github.event.pull_request.state == 'open'
+        && !github.event.pull_request.draft
+      )
+      || (
+        github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'pull_request'
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     outputs:
+      ready: ${{ steps.fetch.outputs.ready }}
       review: ${{ steps.format.outputs.review }}
     steps:
-      - name: Fetch both commit histories without materializing the proposed tree
+      - name: Verify the review helper and resolve the pull request
+        id: target
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          curl -fsSL --retry 3 "$FORMATTER" -o report.py
+          echo "$FORMATTER_SHA256  report.py" | sha256sum --check
+          python3 -I report.py resolve
+      - name: Fetch both commit histories without materializing the proposed tree
+        id: fetch
+        if: steps.target.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.target.outputs.base }}
+          HEAD_SHA: ${{ steps.target.outputs.head }}
+          HEAD_REF: ${{ steps.target.outputs.ref }}
         run: |
           git init -q --template= repo
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           git -C repo -c "http.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --no-recurse-submodules \
-            "https://github.com/$GITHUB_REPOSITORY.git" "$BASE" "$HEAD_SHA"
+            "https://github.com/$GITHUB_REPOSITORY.git" "$BASE:refs/slopzero/base" "$HEAD_REF:refs/slopzero/head"
+          if [ "$(git -C repo rev-parse refs/slopzero/base)" != "$BASE" ] || [ "$(git -C repo rev-parse refs/slopzero/head)" != "$HEAD_SHA" ]; then
+            echo "Pull request commits moved before fetch; skipping."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git -C repo update-ref --no-deref HEAD "$HEAD_SHA"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Verify the Linux release and compare the PR to its merge base
+        if: steps.fetch.outputs.ready == 'true'
         env:
           SLOPZERO_NO_UPDATE: '1'
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ steps.target.outputs.base }}
+          HEAD_SHA: ${{ steps.target.outputs.head }}
         run: |
           release=https://github.com/nitedani/slopzero/releases/latest/download
           archive=slopzero-x86_64-unknown-linux-musl.tar.gz
@@ -50,20 +79,25 @@ jobs:
           ./slopzero --version
           (cd repo && ../slopzero --diff "$BASE...$HEAD_SHA" --format json --fail-on none) > slopzero.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.fetch.outputs.ready == 'true'
         with:
-          name: slopzero-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          name: slopzero-${{ steps.target.outputs.number }}-${{ github.run_attempt }}
           path: slopzero.json
           if-no-files-found: error
       - name: Prepare the review and job summary
         id: format
-        run: |
-          curl -fsSL --retry 3 "$FORMATTER" -o report.py
-          echo "$FORMATTER_SHA256  report.py" | sha256sum --check
-          python3 -I report.py prepare
+        if: steps.fetch.outputs.ready == 'true'
+        run: python3 -I report.py prepare
 
   comment:
     needs: scan
-    if: github.event_name == 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      needs.scan.outputs.ready == 'true'
+      && (
+        github.event_name == 'pull_request_target'
+        || github.event_name == 'workflow_run'
+        || github.event.pull_request.head.repo.full_name == github.repository
+      )
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
