@@ -21,7 +21,7 @@ use super::is_function;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for (comment, body) in cx.comments() {
-        if !comment.is_jsdoc() {
+        if !comment.is_jsdoc() || !body.contains("@param") {
             continue;
         }
         let Some(documented) = cx.commented_node(comment) else { continue };
@@ -53,5 +53,5 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 /// A node and the nodes inside it: the node a JSDoc block sits on may hold the function, `export const f = () => …`.
 fn descendants<'s, 'a>(cx: &'s Cx<'s, 'a>, node: oxc_semantic::NodeId) -> impl Iterator<Item = (oxc_semantic::NodeId, AstKind<'a>)> + 's {
     let span = oxc_span::GetSpan::span(&cx.semantic.nodes().kind(node));
-    cx.nodes().filter(move |n| span.contains_inclusive(oxc_span::GetSpan::span(&n.kind()))).map(|n| (n.id(), n.kind()))
+    cx.in_span(span).map(|n| (n.id(), n.kind()))
 }

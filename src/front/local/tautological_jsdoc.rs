@@ -25,14 +25,14 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if !comment.is_jsdoc() {
             continue;
         }
-        let function = cx.commented_node(comment).and_then(|n| documented_name(cx, n));
+        let function = || documented_name(cx, cx.commented_node(comment)?);
         let tags: Vec<String> = comment_lines(body)
             .into_iter()
             .filter_map(|line| {
                 let (tag, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
                 let (name, description) = match tag {
                     "@param" | "@arg" | "@argument" => param(rest)?,
-                    "@returns" | "@return" => (function?, strip_type(rest)),
+                    "@returns" | "@return" => (function()?, strip_type(rest)),
                     _ => return None,
                 };
                 repeats(name, description).then(|| tag.to_string())

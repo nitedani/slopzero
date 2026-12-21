@@ -1013,7 +1013,15 @@ fn descriptors(checker: &mut Checker, file: P<SourceFile>, files: &SourcePositio
                 else {
                     continue;
                 };
-                (*receiver, *key, getter.initializer().unwrap_or(getter))
+                let getter = match getter.kind() {
+                    tsrs_ast::Kind::MethodDeclaration | tsrs_ast::Kind::GetAccessor => getter,
+                    tsrs_ast::Kind::PropertyAssignment => {
+                        let Some(value) = getter.initializer() else { continue };
+                        value
+                    }
+                    _ => continue,
+                };
+                (*receiver, *key, getter)
             }
             _ => continue,
         };
@@ -1309,6 +1317,18 @@ fn tag(checker: &mut Checker, t: P<Type>) -> TyTag {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn descriptor_methods_and_function_properties_resolve_to_the_getter() {
+        for getter in ["get() { return 1 }", "get: function() { return 1 }", "get get() { return 1 }"] {
+            let source = format!("const obj = {{}}; Object.defineProperty(obj, 'x', {{ {getter} }}); console.log(obj.x)");
+            let program = crate::flow::interp::tests::program(&source);
+            let start = source.find("obj.x").unwrap() as u32;
+            let answers = evidence(&program, &Queries::from([(0, vec![(start, start + 5)])])).unwrap();
+            let function = &program.files[0].functions[0];
+            assert_eq!(answers[&0][&(start, start + 5)].callee, Some((0, function.span.start)), "{getter}");
+        }
+    }
+
     #[test]
     fn constraints_keep_their_declaration_and_reason() {
         let source = "export function read(x:string|null,row:[1,2?],opaque:any){if(!x)return;return [x,row,opaque]}";

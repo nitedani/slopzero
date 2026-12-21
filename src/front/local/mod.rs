@@ -254,6 +254,7 @@ pub struct Cx<'s, 'a> {
     policy: &'s FilePolicy<'s>,
     tables: OnceCell<Tables>,
     dispatch: OnceCell<Dispatch>,
+    longer: OnceCell<Vec<Option<NodeId>>>,
 }
 
 impl<'s, 'a> Cx<'s, 'a> {
@@ -264,7 +265,17 @@ impl<'s, 'a> Cx<'s, 'a> {
         kind: FileKind,
         policy: &'s FilePolicy<'s>,
     ) -> Self {
-        Cx { semantic, path, lines, kind, jsx: policy.jsx, policy, tables: OnceCell::new(), dispatch: OnceCell::new() }
+        Cx {
+            semantic,
+            path,
+            lines,
+            kind,
+            jsx: policy.jsx,
+            policy,
+            tables: OnceCell::new(),
+            dispatch: OnceCell::new(),
+            longer: OnceCell::new(),
+        }
     }
 
     /// The file's shared lookups, built on first use and once per file.
@@ -305,12 +316,17 @@ impl<'s, 'a> Cx<'s, 'a> {
         self.in_span(span).find(|node| node.span() == span).map(AstNode::id)
     }
 
-    fn in_span(&self, span: oxc_span::Span) -> impl Iterator<Item = &'s AstNode<'a>> {
+    fn starting_between(&self, start: u32, end: u32) -> std::ops::Range<usize> {
         let starts = &self.dispatch().starts;
-        let first = starts.partition_point(|s| s.prefix_max < span.start);
-        let end = starts.partition_point(|s| s.suffix_min <= span.end);
+        let first = starts.partition_point(|s| s.prefix_max < start);
+        first..starts.partition_point(|s| s.suffix_min <= end)
+    }
+
+    fn in_span(&self, span: oxc_span::Span) -> impl Iterator<Item = &'s AstNode<'a>> {
         let nodes = self.semantic.nodes();
-        (first..end).map(move |i| nodes.get_node(NodeId::from_usize(i))).filter(move |n| span.contains_inclusive(n.span()))
+        self.starting_between(span.start, span.end)
+            .map(move |i| nodes.get_node(NodeId::from_usize(i)))
+            .filter(move |n| span.contains_inclusive(n.span()))
     }
 
     pub fn path(&self) -> &'s RepoPath {
@@ -361,17 +377,39 @@ impl<'s, 'a> Cx<'s, 'a> {
         self.ancestors(node).find(|(_, kind)| is_function(kind)).map(|(id, _)| id)
     }
 
+    fn enclosing_span(&self, start: u32, end: u32) -> Option<NodeId> {
+        let nodes = self.semantic.nodes();
+        // Each link skips earlier nodes that end no later, including equal-span parents.
+        let longer = self.longer.get_or_init(|| {
+            let mut links = Vec::with_capacity(nodes.len());
+            let mut stack: Vec<NodeId> = Vec::new();
+            for node in nodes.iter() {
+                while stack.last().is_some_and(|&id| nodes.kind(id).span().end <= node.span().end) {
+                    stack.pop();
+                }
+                links.push(stack.last().copied());
+                stack.push(node.id());
+            }
+            links
+        });
+        let mut i = self.starting_between(0, start).next_back()?;
+        loop {
+            let id = NodeId::from_usize(i);
+            let span = nodes.kind(id).span();
+            if span.end < end {
+                i = longer[i]?.index();
+            } else if span.start > start {
+                i = i.checked_sub(1)?;
+            } else {
+                return Some(id);
+            }
+        }
+    }
+
     /// A finding about a span of text that is no node, such as a comment: anchored at the
     /// innermost declaration around it, keyed by `subject`.
     pub fn text_finding(&self, rule: &'static Rule, start: u32, end: u32, subject: &str, message: String) -> Finding {
-        let around = self
-            .nodes()
-            .filter(|n| {
-                let span = n.kind().span();
-                span.start <= start && end <= span.end
-            })
-            .last()
-            .map(|n| n.id());
+        let around = self.enclosing_span(start, end);
         let anchor = around.map_or_else(|| crate::finding::MODULE_ANCHOR.to_string(), |n| fingerprint::anchor(self.semantic, n));
         Finding::new(rule, self.path, self.span(start, end), &anchor, subject, message)
     }
@@ -681,7 +719,8 @@ impl<'s, 'a> Cx<'s, 'a> {
 
     /// The node a comment documents: the outermost node starting at the first token after it.
     pub fn commented_node(&self, comment: &Comment) -> Option<NodeId> {
-        self.nodes()
+        self.starting_between(comment.attached_to, comment.attached_to)
+            .map(|i| self.semantic.nodes().get_node(NodeId::from_usize(i)))
             .filter(|n| !matches!(n.kind(), AstKind::Program(_)) && n.kind().span().start == comment.attached_to)
             .max_by_key(|n| (n.kind().span().end, std::cmp::Reverse(n.id())))
             .map(|n| n.id())
@@ -914,6 +953,24 @@ mod tests {
             assert_eq!(call.arguments.len(), cases.len());
             for (arg, (expr, pure)) in call.arguments.iter().zip(cases) {
                 assert_eq!(is_pure(cx, arg.as_expression().unwrap()), pure, "{expr}");
+            }
+        });
+    }
+
+    #[test]
+    fn comment_lookups_match_preorder_with_shared_starts_and_nested_spans() {
+        with_source("/** doc */ export const f = (x: number) => { /* inner */ return { x } }; // tail", |cx| {
+            for (comment, _) in cx.comments() {
+                let attached = cx
+                    .nodes()
+                    .filter(|n| n.id().index() != 0 && n.span().start == comment.attached_to)
+                    .max_by_key(|n| (n.span().end, std::cmp::Reverse(n.id())))
+                    .map(AstNode::id);
+                assert_eq!(cx.commented_node(comment), attached);
+            }
+            for span in cx.nodes().map(AstNode::span).chain(cx.comments().map(|(c, _)| c.span)) {
+                let expected = cx.nodes().filter(|n| n.span().contains_inclusive(span)).last().map(AstNode::id);
+                assert_eq!(cx.enclosing_span(span.start, span.end), expected);
             }
         });
     }

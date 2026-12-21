@@ -241,9 +241,10 @@ pub fn synthesize_file(file: &FileRewriteCx<'_>, ctx: &ExprFileContext, findings
         let top_spans: Vec<(u32, u32)> = program.body.iter().map(|s| (s.span().start, s.span().end)).collect();
         let scx = SynthCx { file, ctx, program, semantic, top_spans, used_idents_cache: std::cell::OnceCell::new() };
         let mut out = Vec::new();
+        let mut hoisted = BTreeSet::new();
         for f in findings {
             let Some(category) = category_of(f.rule) else { continue };
-            let cands = scx.synthesize_one(f);
+            let cands = scx.synthesize_one(f, &mut hoisted);
             for candidate in cands {
                 out.push(SynthesizedMove { category, aims: vec![f.aim], candidate });
             }
@@ -1755,11 +1756,11 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     }
 
     /// Dispatch one finding to its semantic synthesizer.
-    fn synthesize_one(&self, f: &ExprFinding<'_>) -> Vec<RewriteCandidate> {
+    fn synthesize_one(&self, f: &ExprFinding<'_>, hoisted: &mut BTreeSet<String>) -> Vec<RewriteCandidate> {
         match f.rule {
             // --- Part A.1: High-frequency Vike + Telefunc hits ---
-            "hoist-regex" => self.fix_hoist_regex(f).into_iter().collect(),
-            "hoistable-inner-function" => self.fix_hoistable_inner_function(f).into_iter().collect(),
+            "hoist-regex" => self.fix_hoist_regex(f, hoisted).into_iter().collect(),
+            "hoistable-inner-function" => self.fix_hoistable_inner_function(f, hoisted).into_iter().collect(),
             "optional-chain-opportunity" => self.fix_optional_chain_opportunity(f).into_iter().collect(),
             "nullish-default-opportunity" => self.fix_nullish_default_opportunity(f).into_iter().collect(),
             "redundant-boolean-comparison" => self.fix_redundant_boolean_comparison(f).into_iter().collect(),
@@ -1870,7 +1871,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     // ========================================================================
 
     /// `hoist-regex`: hoist stateless regex literal or `new RegExp(...)` to module-scope `const`.
-    fn fix_hoist_regex(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
+    fn fix_hoist_regex(&self, f: &ExprFinding<'_>, hoisted: &mut BTreeSet<String>) -> Option<RewriteCandidate> {
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::RegExpLiteral(_) | AstKind::NewExpression(_)))?;
         let span = self.semantic.nodes().kind(node).span();
         if let AstKind::RegExpLiteral(re) = self.semantic.nodes().kind(node) {
@@ -1881,7 +1882,10 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         }
         let raw = self.slice(span).trim();
         let base = derive_regex_const_name(raw);
-        let name = fresh_ident(self.used_idents(), self.text(), &base);
+        let name = fresh_ident(hoisted, self.text(), &base);
+        if !hoisted.insert(name.clone()) || self.used_idents().contains(&name) {
+            return None;
+        }
         let insert = header_insert_offset(self.text()) as u32;
         let nl = self.nl();
         let semi = if self.text().contains(";\n") { ";" } else { "" };
@@ -1891,7 +1895,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     }
 
     /// `hoistable-inner-function`: hoist zero-capture inner function declaration to module scope.
-    fn fix_hoistable_inner_function(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
+    fn fix_hoistable_inner_function(&self, f: &ExprFinding<'_>, hoisted: &mut BTreeSet<String>) -> Option<RewriteCandidate> {
         let fn_node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::Function(_)))?;
         let AstKind::Function(func) = self.semantic.nodes().kind(fn_node) else { return None };
         let id = func.id.as_ref()?;
@@ -1924,7 +1928,11 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let top_collision = scoping
             .symbol_ids()
             .any(|s| s != sym && scoping.symbol_scope_id(s) == scoping.root_scope_id() && scoping.symbol_name(s) == old_name);
-        let new_name = if top_collision { fresh_ident(self.used_idents(), self.text(), old_name) } else { old_name.to_string() };
+        let new_name =
+            if top_collision || hoisted.contains(old_name) { fresh_ident(hoisted, self.text(), old_name) } else { old_name.to_string() };
+        if !hoisted.insert(new_name.clone()) {
+            return None;
+        }
         let fn_raw = dedent_block(self.slice(func.span), line_indent(self.text(), func.span.start as usize));
         let hoisted_body = if new_name != old_name {
             let rel_start = (id.span.start - func.span.start) as usize;
@@ -1942,9 +1950,10 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         if new_name != old_name {
             for r in scoping.get_resolved_references(sym) {
                 let sp = self.semantic.nodes().kind(r.node_id()).span();
-                if sp.end <= ds as u32 || sp.start >= de as u32 {
-                    edits.push((sp.start, sp.end, new_name.clone()));
+                if func.span.contains_inclusive(sp) {
+                    return None;
                 }
+                edits.push((sp.start, sp.end, new_name.clone()));
             }
         }
         let step = format!("hoist zero-capture inner function `{old_name}` to module scope");

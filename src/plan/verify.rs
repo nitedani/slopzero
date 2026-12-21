@@ -90,10 +90,30 @@ pub(super) fn together(base: &Program, patches: &[Patch], ids: &[usize]) -> Resu
 }
 
 fn intersect(a: &Patch, b: &Patch) -> bool {
+    intersect_except(a, b, None)
+}
+
+fn hoist_offset(mv: &Scored) -> Option<usize> {
+    if matches!(mv.mv.proof, super::Proof::Semantic { strategy: "hoist-regex" | "hoist-inner-function", .. })
+        && let Some(Edit::Rewrite { span, .. }) = mv.mv.edits.first()
+        && span.start == span.end
+    {
+        return Some(span.start as usize);
+    }
+    None
+}
+
+pub(super) fn conflicts(left: &Scored, a: &Patch, right: &Scored, b: &Patch) -> bool {
+    // The file synthesizer reserves hoist names together. Patch applies equal offsets in order.
+    let shared = hoist_offset(left).filter(|&offset| hoist_offset(right) == Some(offset));
+    intersect_except(a, b, shared)
+}
+
+fn intersect_except(a: &Patch, b: &Patch, header: Option<usize>) -> bool {
     a.ops.iter().any(|op| {
         b.ops.iter().any(|other| match (op, other) {
             (FileOp::Replace(p, r, _), FileOp::Replace(q, s, _)) => {
-                p == q && ((r.start < s.end && s.start < r.end) || (r.start == s.start && r.end == s.end))
+                p == q && ((r.start < s.end && s.start < r.end) || (r == s && !(r.is_empty() && header == Some(r.start))))
             }
             (FileOp::Create(p, _), FileOp::Create(q, _)) => p.as_str().eq_ignore_ascii_case(q.as_str()),
             (FileOp::Remove(p), _) => b.preimage.contains_key(p),
@@ -145,9 +165,12 @@ impl Trials<'_> {
         {
             return result.clone().map(|obs| (obs, None));
         }
+        if !self.escrow.admits_full() {
+            return Err(Blocker::Unsupported("not included in combined patch (time limit reached)".into()));
+        }
         let started = Instant::now();
         let judged = if self.enforce_pr_size { self.judge.judge(patch) } else { self.judge.judge_batch(patch) };
-        self.escrow.record_judge(started.elapsed());
+        self.escrow.record_judge_kind(started.elapsed(), true);
         let result = judged.and_then(|checked| {
             if let Some((_, why)) = checked.regressions.first() {
                 self.last_regressions = checked.regressions.clone();
@@ -275,16 +298,11 @@ fn build_metas(
     cx: &PlanCx,
     judge: &Judge<'_>,
     dag: &dag::RefactorDag,
+    importers_of: &[Vec<usize>],
     origin: &[usize],
     proposals: &[Scored],
     patches: &[Patch],
 ) -> Vec<CandidateMeta> {
-    let mut importers_of: Vec<Vec<usize>> = vec![Vec::new(); cx.program.files.len()];
-    for from in 0..cx.program.files.len() {
-        for (_, to, _) in cx.program.imports.of(from) {
-            importers_of[to].push(from);
-        }
-    }
     origin
         .iter()
         .enumerate()
@@ -495,6 +513,7 @@ fn pack_next_batch(
 
 struct PoolState {
     remaining: Vec<usize>,
+    alternatives: Vec<usize>,
     bisect_queue: VecDeque<Vec<usize>>,
     seen: BTreeMap<Revision, Result<Observation, Blocker>>,
     verified: BTreeMap<usize, (Vec<usize>, i32)>,
@@ -524,6 +543,32 @@ struct BatchOutcome {
 }
 
 impl PoolState {
+    fn commit_independent(&mut self, view: &PoolView, id: usize, outcome: Result<recheck::FastChecked, Blocker>) {
+        let PoolView { cx, patches, proposals, .. } = *view;
+        let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+        let observed = outcome.and_then(|checked| {
+            if let Some((_, why)) = checked.regressions.first() {
+                return Err(Blocker::Regression(why.clone()));
+            }
+            Ok(Observation { closed: checked.closed, cycles: checked.cycles_delta })
+        });
+        self.seen.insert(rev, observed.clone());
+        match observed {
+            Ok(obs) => {
+                let (gain, cycles) = obs.marginal(&Observation::default(), cx, &proposals[id]);
+                if !gain.is_empty() || cycles < 0 {
+                    self.verified.insert(id, (gain, cycles));
+                    self.verified_batches.push(vec![id]);
+                } else {
+                    self.failed.insert(id, Blocker::NoBenefit);
+                }
+            }
+            Err(why) => {
+                self.failed.insert(id, why);
+            }
+        }
+    }
+
     fn commit_outcome(&mut self, view: &PoolView<'_>, outcome: BatchOutcome) {
         let PoolView { cx, proposals, patches, metas } = *view;
         let BatchOutcome { ids, observed, reg_paths, partial_obs } = outcome;
@@ -727,6 +772,215 @@ impl PoolState {
     }
 }
 
+type ProofCheck = fn(&Program, &Patch) -> bool;
+
+fn proof_check(mv: &Scored) -> Option<(&'static str, ProofCheck, &'static str)> {
+    use crate::front::rewrite;
+    let super::Proof::Semantic { strategy, .. } = mv.mv.proof else { return None };
+    let (check, reason): (ProofCheck, _) = match strategy {
+        "consolidate-constructor-projection" => (
+            rewrite::constructor_projection::verify_composed_patch,
+            "constructor projection slot-destination proof failed on composed patch",
+        ),
+        "consolidate-regexp-language" => {
+            (rewrite::regexp_language::verify_composed_patch, "regexp language DFA equivalence proof failed on composed patch")
+        }
+        "consolidate-index-policy" => {
+            (rewrite::index_policy::verify_composed_patch, "index policy 46-state symbolic DFA equivalence proof failed on composed patch")
+        }
+        "consolidate-import-emission" => {
+            (rewrite::import_emission::verify_composed_patch, "import emission symbolic emitter oracle proof failed on composed patch")
+        }
+        "consolidate-response-encoding" => (
+            rewrite::response_encoding::verify_composed_patch,
+            "response encoding symbolic trace-equivalence proof failed on composed patch",
+        ),
+        "consolidate-generated-encoder" => (
+            rewrite::generated_encoder::verify_composed_patch,
+            "generated encoder symbolic trace-equivalence proof failed on composed patch",
+        ),
+        "consolidate-retry-snapshot" => {
+            (rewrite::retry_snapshot::verify_composed_patch, "retry snapshot 800-trace symbolic equivalence proof failed on composed patch")
+        }
+        "consolidate-issue-path" => {
+            (rewrite::issue_path::verify_composed_patch, "issue path symbolic and concrete equivalence proof failed on composed patch")
+        }
+        "consolidate-length-unit" => (
+            rewrite::length_unit::verify_composed_patch,
+            "schema length-unit 2,376-trace symbolic equivalence proof failed on composed patch",
+        ),
+        _ => return None,
+    };
+    Some((strategy, check, reason))
+}
+
+fn failed_proof(program: &Program, moves: &[Scored], ids: &[usize], patch: &Patch) -> Option<(&'static str, Blocker)> {
+    let mut checked = BTreeSet::new();
+    for &id in ids {
+        if let Some((strategy, check, reason)) = proof_check(&moves[id])
+            && checked.insert(strategy)
+            && !check(program, patch)
+        {
+            return Some((strategy, Blocker::Regression(reason.into())));
+        }
+    }
+    None
+}
+
+fn proj_key_of<'a>(project_keys: &'a BTreeMap<RepoPath, String>, path: &'a RepoPath) -> &'a str {
+    project_keys.get(path).map(String::as_str).unwrap_or_else(|| package_key(path))
+}
+
+fn judge_waves(st: &mut PoolState, view: &PoolView, judge: &Judge, waves: &[Vec<usize>], lane: JudgeLane) {
+    let cx = view.cx;
+    let workers = rayon::current_num_threads().div_ceil(2).clamp(4, 16);
+    let width = if cx.budget.is_limited() { workers.min(6) } else { waves.len().max(1) };
+    for group in waves.chunks(width) {
+        if !st.escrow.admits_wave(group.len(), st.verified.len(), true) {
+            st.deferred_not_reached.extend(group.iter().flatten().copied());
+            continue;
+        }
+        let started = Instant::now();
+        let outcomes = run_scoped_pool(group.len(), workers, |idx| {
+            let items: Vec<_> = group[idx].iter().map(|&id| (id, &view.proposals[id], &view.patches[id])).collect();
+            match lane {
+                JudgeLane::Fast => judge.judge_fast_independent(&items, cx.reported),
+                JudgeLane::ScopedCone => judge.judge_scoped_cone_independent(&items, cx.reported),
+                JudgeLane::Full => unreachable!(),
+            }
+        });
+        st.escrow.record_wave(started.elapsed(), group.len() as u32);
+        for (id, result) in outcomes.into_iter().flatten() {
+            match result {
+                Some(outcome) => st.commit_independent(view, id, outcome),
+                None => st.remaining.push(id),
+            }
+        }
+    }
+}
+
+fn independent_waves(st: &mut PoolState, view: &PoolView, judge_ref: &Judge, project_keys: &BTreeMap<RepoPath, String>) {
+    let PoolView { cx, patches, proposals, metas } = *view;
+    let has_custom_proof = |id: usize| proof_check(&proposals[id]).is_some();
+    let (tier1_ids, rest_after_t1): (Vec<usize>, Vec<usize>) =
+        st.remaining.drain(..).partition(|&id| metas[id].fast_eligible && patches[id].files.len() == 1 && !has_custom_proof(id));
+    st.remaining = rest_after_t1;
+    if !tier1_ids.is_empty() {
+        let mut by_pkg: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for id in tier1_ids {
+            by_pkg.entry(proj_key_of(project_keys, &patches[id].files[0].path)).or_default().push(id);
+        }
+        let mut waves: Vec<Vec<usize>> = Vec::new();
+        for (_, pkg_ids) in by_pkg {
+            let mut pending = pkg_ids;
+            while !pending.is_empty() {
+                let mut wave = Vec::new();
+                let mut wave_files: BTreeSet<&RepoPath> = BTreeSet::new();
+                let mut next = Vec::new();
+                for id in pending {
+                    let p = &patches[id].files[0].path;
+                    if wave.len() < 128 && wave_files.insert(p) {
+                        wave.push(id);
+                    } else {
+                        next.push(id);
+                    }
+                }
+                waves.push(wave);
+                pending = next;
+            }
+        }
+        if cx.budget.is_limited() {
+            waves.sort_by_key(|wave| wave[0]);
+        } else {
+            waves.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        }
+        judge_waves(st, view, judge_ref, &waves, JudgeLane::Fast);
+    }
+    if !st.escrow.admits_wave(2, st.verified.len(), true) {
+        st.deferred_not_reached.append(&mut st.remaining);
+        return;
+    }
+    let mut tier2_mod_candidates: Vec<usize> = Vec::new();
+    let mut tier2_create_delete: Vec<usize> = Vec::new();
+    let mut rest_after_t2 = Vec::with_capacity(st.remaining.len());
+    for id in st.remaining.drain(..) {
+        let scoped = !has_custom_proof(id)
+            && (metas[id].scoped_cone_eligible || judge_ref.is_scoped_cone_move(&proposals[id], &patches[id], cx.reported));
+        if scoped && patches[id].files.iter().all(|f| f.after.is_some()) {
+            tier2_mod_candidates.push(id);
+        } else if scoped {
+            tier2_create_delete.push(id);
+        } else {
+            rest_after_t2.push(id);
+        }
+    }
+    let exact_cones: Vec<(usize, Option<BTreeSet<crate::model::FileId>>)> =
+        tier2_mod_candidates.into_par_iter().map(|id| (id, judge_ref.exact_cone_files(&patches[id]))).collect();
+    let mut tier2_items: Vec<(usize, BTreeSet<crate::model::FileId>)> = Vec::new();
+    for (id, cone) in exact_cones {
+        if let Some(cone) = cone {
+            tier2_items.push((id, cone));
+        } else {
+            rest_after_t2.push(id);
+        }
+    }
+    st.remaining = rest_after_t2;
+    if !tier2_items.is_empty() {
+        let mut by_pkg: BTreeMap<&str, Vec<(usize, BTreeSet<crate::model::FileId>)>> = BTreeMap::new();
+        for (id, cone) in tier2_items {
+            by_pkg.entry(proj_key_of(project_keys, &patches[id].files[0].path)).or_default().push((id, cone));
+        }
+        let mut cone_waves: Vec<Vec<usize>> = Vec::new();
+        for (_, mut pkg_items) in by_pkg {
+            pkg_items.sort_by_key(|(id, cone)| (cone.len(), *id));
+            let mut pending = pkg_items;
+            while !pending.is_empty() {
+                let mut wave = Vec::new();
+                let mut used_cone: BTreeSet<crate::model::FileId> = BTreeSet::new();
+                let mut next = Vec::new();
+                for (id, cone) in pending {
+                    if wave.len() < 64 && cone.is_disjoint(&used_cone) {
+                        used_cone.extend(cone);
+                        wave.push(id);
+                    } else {
+                        next.push((id, cone));
+                    }
+                }
+                cone_waves.push(wave);
+                pending = next;
+            }
+        }
+        if cx.budget.is_limited() {
+            cone_waves.sort_by_key(|wave| wave[0]);
+        } else {
+            cone_waves.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        }
+        judge_waves(st, view, judge_ref, &cone_waves, JudgeLane::ScopedCone);
+    }
+    if cx.budget.is_limited() {
+        st.remaining.extend(tier2_create_delete);
+        return;
+    }
+    if !tier2_create_delete.is_empty() {
+        let ts_workers = rayon::current_num_threads().div_ceil(2).clamp(4, 16);
+        let t2b_outcomes: Vec<_> = run_scoped_pool(tier2_create_delete.len(), ts_workers, |idx| {
+            let id = tier2_create_delete[idx];
+            let started = Instant::now();
+            let res = judge_ref.try_judge_scoped_cone(&patches[id], &[&proposals[id]], cx.reported);
+            (id, started.elapsed(), res)
+        });
+        for (id, elapsed, maybe_res) in t2b_outcomes {
+            st.escrow.record_judge_kind(elapsed, false);
+            match maybe_res {
+                Some(res) => {
+                    st.commit_independent(view, id, res);
+                }
+                None => st.remaining.push(id),
+            }
+        }
+    }
+}
+
 pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Finding>, start: &Position) {
     if plan.moves.is_empty() {
         plan.endstate = endstate::compose(start, &mut plan.dag, &plan.moves, cx, &plan.links);
@@ -747,88 +1001,121 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     indexed_raw.sort_by(|a, b| {
         search::compare(&a.1.payoff, &b.1.payoff).then_with(|| a.1.mv.edits.cmp(&b.1.mv.edits)).then_with(|| a.0.cmp(&b.0))
     });
-    let mat_cap = if cx.budget.is_limited() {
-        let left_ms = cx.budget.left().map_or(0, |d| d.as_millis() as usize);
-        if left_ms < 5_000 { 256 } else { 640 }
-    } else {
-        usize::MAX
+    let mut first_choices = indexed_raw.len();
+    if cx.budget.is_limited() {
+        let mut covered = BTreeSet::new();
+        let (mut first, alternatives): (Vec<_>, Vec<_>) = indexed_raw.into_iter().partition(|(_, m)| {
+            let new = m.mv.aims.is_empty() || m.mv.aims.iter().any(|a| !covered.contains(a));
+            covered.extend(m.mv.aims.iter().copied());
+            new
+        });
+        first_choices = first.len();
+        first.extend(alternatives);
+        indexed_raw = first;
+    }
+    let mut trials = trials_for(cx, judge);
+    let mut st = PoolState {
+        remaining: Vec::new(),
+        alternatives: Vec::new(),
+        bisect_queue: VecDeque::new(),
+        seen: std::mem::take(&mut trials.seen),
+        verified: BTreeMap::new(),
+        failed: BTreeMap::new(),
+        verified_batches: Vec::new(),
+        escrow: trials.escrow,
+        target_batch: 4,
+        dispatched: 0,
+        in_flight: 0,
+        full_in_flight: 0,
+        deferred_not_reached: Vec::new(),
+        stopped: false,
     };
-    let tail_raw = if indexed_raw.len() > mat_cap {
-        // Never evict intricate multi-file structural refactors behind hundreds of leaf fixes.
-        let (mut structural, mut local): (Vec<_>, Vec<_>) =
-            indexed_raw.into_iter().partition(|(_, m)| endstate::is_structural_move(m.mv.kind));
-        let local_keep = mat_cap.saturating_sub(structural.len());
-        let tail = if local.len() > local_keep { local.split_off(local_keep) } else { Vec::new() };
-        structural.extend(local);
-        indexed_raw = structural;
-        tail
-    } else {
-        Vec::new()
-    };
-    for (_, m) in tail_raw {
+    let mut origin = Vec::new();
+    let mut proposals = Vec::new();
+    let mut patches = Vec::new();
+    let mut metas = Vec::new();
+    let mut importers_of: Vec<Vec<usize>> = vec![Vec::new(); cx.program.files.len()];
+    for from in 0..cx.program.files.len() {
+        for (_, to, _) in cx.program.imports.of(from) {
+            importers_of[to].push(from);
+        }
+    }
+    let project_keys = cx.program.checker.project_keys();
+    let mut pending = indexed_raw.into_iter();
+    let mut dependent_queue = Vec::new();
+    while pending.len() > 0 && st.escrow.admits_wave(2, st.verified.len(), true) {
+        let count = match cx.budget.left() {
+            None => pending.len(),
+            Some(left) if left <= super::budget::RENDER_RESERVE => 1,
+            Some(_) if first_choices > 0 => first_choices.min(128),
+            Some(_) => 128,
+        };
+        let chunk: Vec<_> = pending.by_ref().take(count).collect();
+        let results: Vec<_> = chunk
+            .into_par_iter()
+            .map(|(old, m)| {
+                let res = materialize_lazy(cx.program, &m.mv.edits).and_then(|p| {
+                    if p.files.len() == 1 && p.mapping.is_empty() {
+                        local_check(cx.program, cx, &p)?;
+                    }
+                    Ok(p)
+                });
+                (old, m, res)
+            })
+            .collect();
+        let first = origin.len();
+        let mut remaining = std::mem::take(&mut st.remaining);
+        for (old, m, result) in results {
+            match result {
+                Ok(p) => {
+                    let id = origin.len();
+                    if plan.dag.nodes[old].requirements.is_empty() {
+                        st.remaining.push(id);
+                    } else {
+                        dependent_queue.push(id);
+                    }
+                    origin.push(old);
+                    proposals.push(m);
+                    patches.push(p);
+                }
+                Err(e) => {
+                    reject(plan, &m.mv, e);
+                    rejected_count += 1;
+                }
+            }
+        }
+        metas.extend(build_metas(cx, &trials.judge, &plan.dag, &importers_of, &origin[first..], &proposals[first..], &patches[first..]));
+        let view = PoolView { cx, proposals: &proposals, patches: &patches, metas: &metas };
+        independent_waves(&mut st, &view, &trials.judge, &project_keys);
+        // The worker pool can reorder by lane and cost. Keep expensive siblings out
+        // of that queue until the first choice for every aim has been dispatched.
+        if first_choices == 0 {
+            st.alternatives.append(&mut st.remaining);
+        } else {
+            remaining.append(&mut st.remaining);
+            first_choices -= count;
+        }
+        st.remaining = remaining;
+        if cx.budget.expired() {
+            break;
+        }
+    }
+    for (_, m) in pending {
         let mut advice = search::advice(&m.mv, Unproven::NoGain);
         advice.classification = "not_reached";
         advice.reason = "budget reached before verification".into();
         plan.advice.push(advice);
         not_reached_count += 1;
     }
-    let mat_results: Vec<(usize, Scored, Result<Patch, Blocker>)> = indexed_raw
-        .into_par_iter()
-        .map(|(old, m)| {
-            let res = materialize_lazy(cx.program, &m.mv.edits).and_then(|p| {
-                // Fast parallel per-move syntax & local-rule pre-filter (~0.2ms/move) so local
-                // regressions never poison a multi-move Judge batch.
-                if p.files.len() == 1 && p.mapping.is_empty() {
-                    local_check(cx.program, cx, &p)?;
-                }
-                Ok(p)
-            });
-            (old, m, res)
-        })
-        .collect();
-    let mut materialized = Vec::with_capacity(mat_results.len());
-    for (old, m, res) in mat_results {
-        match res {
-            Ok(p) => materialized.push((old, m, p)),
-            Err(e) => {
-                reject(plan, &m.mv, e);
-                rejected_count += 1;
-            }
-        }
-    }
     #[cfg(feature = "profiling")]
     eprintln!(
-        "{{\"stage\":\"verify-materialize\",\"ms\":{},\"ok\":{},\"rejected\":{},\"deferred\":{}}}",
+        "{{\"stage\":\"verify-independent\",\"ms\":{},\"ok\":{},\"rejected\":{},\"deferred\":{}}}",
         t_mat.elapsed().as_millis(),
-        materialized.len(),
-        rejected_count,
+        st.verified.len(),
+        rejected_count as usize + st.failed.len(),
         not_reached_count
     );
-    let mut origin = Vec::with_capacity(materialized.len());
-    let mut proposals = Vec::with_capacity(materialized.len());
-    let mut patches = Vec::with_capacity(materialized.len());
-    for (old, m, p) in materialized {
-        origin.push(old);
-        proposals.push(m);
-        patches.push(p);
-    }
-
     let index: BTreeMap<_, _> = origin.iter().enumerate().map(|(i, &old)| (old, i)).collect();
-    let before = cyclic_files(cx.program);
-    let mut trials = Trials {
-        judge,
-        enforce_pr_size: cx.policy.enforce_pr_size_on_plan(),
-        review: false,
-        cycles: before,
-        seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]),
-        last_regressions: Vec::new(),
-        last_uncredited: Vec::new(),
-        escrow: Escrow::new(cx.budget),
-    };
-
-    let (standalone_queue, dependent_queue): (Vec<usize>, Vec<usize>) =
-        (0..proposals.len()).partition(|&i| plan.dag.nodes[origin[i]].requirements.is_empty());
-    let metas = build_metas(cx, &trials.judge, &plan.dag, &origin, &proposals, &patches);
 
     // Phase 1: Parallel Judge worker pool. Signature-stable local batches run through
     // `try_judge_fast` and bounded structural moves run through `try_judge_scoped_cone`,
@@ -842,111 +1129,25 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     } else {
         worker_ceiling.min(6)
     }
-    .min(standalone_queue.len().max(1));
+    .min(st.remaining.len().max(1));
     let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(6));
-    let initial_batch: usize = if tight_budget || standalone_queue.len() < 16 { 4 } else { 12 };
-    let pool_state = Mutex::new(PoolState {
-        remaining: standalone_queue,
-        bisect_queue: VecDeque::new(),
-        seen: std::mem::take(&mut trials.seen),
-        verified: BTreeMap::new(),
-        failed: BTreeMap::new(),
-        verified_batches: Vec::new(),
-        escrow: trials.escrow,
-        target_batch: initial_batch,
-        dispatched: 0,
-        in_flight: 0,
-        full_in_flight: 0,
-        deferred_not_reached: Vec::new(),
-        stopped: false,
-    });
+    if !tight_budget && st.remaining.len() >= 16 {
+        st.target_batch = 12;
+    }
+    let pool_state = Mutex::new(st);
     let pool_cvar = Condvar::new();
     let judge_ref = &trials.judge;
     let base_cycles = trials.cycles;
     let dag_ref = &plan.dag;
     let pool_view = PoolView { cx, proposals: &proposals, patches: &patches, metas: &metas };
     let max_full_judges = full_judge_limit(cx);
-    let run_judge = |ids: &[usize], patch: &Patch, allow_full: bool| {
-        let started = Instant::now();
+    let run_judge = |ids: &[usize], patch: &Patch, admit_full: &dyn Fn() -> bool| {
+        let mut started = Instant::now();
         let mut reg_paths: BTreeMap<RepoPath, String> = BTreeMap::new();
         let mut partial_obs = None;
         let batch_moves: Vec<&Scored> = ids.iter().map(|&i| &proposals[i]).collect();
-        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }))
-            && !crate::front::rewrite::index_policy::verify_composed_patch(cx.program, patch)
-        {
-            return Some((
-                started.elapsed(),
-                Err(Blocker::Regression("index policy 46-state symbolic DFA equivalence proof failed on candidate patch".into())),
-                reg_paths,
-                None,
-                false,
-            ));
-        }
-        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-import-emission", .. }))
-            && !crate::front::rewrite::import_emission::verify_composed_patch(cx.program, patch)
-        {
-            return Some((
-                started.elapsed(),
-                Err(Blocker::Regression("import emission symbolic emitter oracle proof failed on candidate patch".into())),
-                reg_paths,
-                None,
-                false,
-            ));
-        }
-        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-response-encoding", .. }))
-            && !crate::front::rewrite::response_encoding::verify_composed_patch(cx.program, patch)
-        {
-            return Some((
-                started.elapsed(),
-                Err(Blocker::Regression("response encoding symbolic trace-equivalence proof failed on candidate patch".into())),
-                reg_paths,
-                None,
-                false,
-            ));
-        }
-        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-generated-encoder", .. }))
-            && !crate::front::rewrite::generated_encoder::verify_composed_patch(cx.program, patch)
-        {
-            return Some((
-                started.elapsed(),
-                Err(Blocker::Regression("generated encoder symbolic trace-equivalence proof failed on candidate patch".into())),
-                reg_paths,
-                None,
-                false,
-            ));
-        }
-        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-retry-snapshot", .. }))
-            && !crate::front::rewrite::retry_snapshot::verify_composed_patch(cx.program, patch)
-        {
-            return Some((
-                started.elapsed(),
-                Err(Blocker::Regression("retry snapshot 800-trace symbolic equivalence proof failed on candidate patch".into())),
-                reg_paths,
-                None,
-                false,
-            ));
-        }
-        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }))
-            && !crate::front::rewrite::issue_path::verify_composed_patch(cx.program, patch)
-        {
-            return Some((
-                started.elapsed(),
-                Err(Blocker::Regression("issue path symbolic and concrete equivalence proof failed on candidate patch".into())),
-                reg_paths,
-                None,
-                false,
-            ));
-        }
-        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-length-unit", .. }))
-            && !crate::front::rewrite::length_unit::verify_composed_patch(cx.program, patch)
-        {
-            return Some((
-                started.elapsed(),
-                Err(Blocker::Regression("schema length-unit 2,376-trace symbolic equivalence proof failed on candidate patch".into())),
-                reg_paths,
-                None,
-                false,
-            ));
+        if let Some((_, error)) = failed_proof(cx.program, &proposals, ids, patch) {
+            return Some((started.elapsed(), Err(error), reg_paths, None, false));
         }
         let mut used_full_rebuild = false;
         let res = if let Some(fast_res) = judge_ref.try_judge_fast(patch, &batch_moves, cx.reported) {
@@ -973,9 +1174,21 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 }
                 Ok(obs)
             })
-        } else if !allow_full {
-            return None;
         } else {
+            if cx.budget.is_limited() {
+                if cx.budget.expired() {
+                    return None;
+                }
+                if let Ok((errors, _)) = judge_ref.prefilter_graph_batch(patch)
+                    && let Some(reason) = errors.values().next()
+                {
+                    return Some((started.elapsed(), Err(Blocker::Regression(reason.clone())), errors, None, false));
+                }
+            }
+            if !admit_full() {
+                return None;
+            }
+            started = Instant::now();
             used_full_rebuild = true;
             let has_study_aim = batch_moves
                 .iter()
@@ -1018,10 +1231,18 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         Some((elapsed, res, reg_paths, partial_obs, used_full_rebuild))
     };
 
-    let PoolState { remaining, bisect_queue, seen, mut verified, mut failed, verified_batches, escrow, deferred_not_reached, .. } = if !cx
-        .budget
-        .is_limited()
-    {
+    let PoolState {
+        remaining,
+        alternatives,
+        bisect_queue,
+        seen,
+        mut verified,
+        mut failed,
+        verified_batches,
+        escrow,
+        deferred_not_reached,
+        ..
+    } = if !cx.budget.is_limited() {
         // Unlimited mode runs a 3-tier deterministic parallel pipeline:
         //   Tier 1: 1-shot per-file independent batching for signature-stable single-file moves
         //           (one `tsrs` pass per package-wave, zero bisection).
@@ -1029,260 +1250,6 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         //           (one `tsrs` pass per package-wave, zero bisection).
         //   Tier 3: Bounded-concurrency waves for remaining true cross-program `Full` moves.
         let mut st = pool_state.into_inner().unwrap_or_else(|e| e.into_inner());
-        let has_custom_proof = |id: usize| {
-            matches!(
-                proposals[id].mv.proof,
-                super::Proof::Semantic {
-                    strategy: "consolidate-index-policy"
-                        | "consolidate-import-emission"
-                        | "consolidate-response-encoding"
-                        | "consolidate-generated-encoder"
-                        | "consolidate-retry-snapshot"
-                        | "consolidate-issue-path"
-                        | "consolidate-length-unit",
-                    ..
-                }
-            )
-        };
-        let commit_independent = |st: &mut PoolState, id: usize, outcome: Result<recheck::FastChecked, Blocker>| {
-            let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
-            let observed = outcome.and_then(|checked| {
-                if let Some((_, why)) = checked.regressions.first() {
-                    return Err(Blocker::Regression(why.clone()));
-                }
-                Ok(Observation { closed: checked.closed, cycles: checked.cycles_delta })
-            });
-            st.seen.insert(rev, observed.clone());
-            match observed {
-                Ok(obs) => {
-                    let (gain, cycles) = obs.marginal(&Observation::default(), cx, &proposals[id]);
-                    if !gain.is_empty() || cycles < 0 {
-                        st.verified.insert(id, (gain, cycles));
-                        st.verified_batches.push(vec![id]);
-                    } else {
-                        st.failed.insert(id, Blocker::NoBenefit);
-                    }
-                }
-                Err(why) => {
-                    st.failed.insert(id, why);
-                }
-            }
-        };
-
-        let project_keys = cx.program.checker.project_keys();
-        fn proj_key_of<'a>(project_keys: &'a BTreeMap<RepoPath, String>, path: &'a RepoPath) -> &'a str {
-            project_keys.get(path).map(String::as_str).unwrap_or_else(|| package_key(path))
-        }
-
-        // --- Tier 1: 1-shot per-file independent Fast batching ---
-        #[cfg(feature = "profiling")]
-        let t1_start = Instant::now();
-        let (tier1_ids, rest_after_t1): (Vec<usize>, Vec<usize>) =
-            st.remaining.drain(..).partition(|&id| metas[id].fast_eligible && patches[id].files.len() == 1 && !has_custom_proof(id));
-        st.remaining = rest_after_t1;
-        #[cfg(feature = "profiling")]
-        let t1_entered = tier1_ids.len();
-        #[cfg(feature = "profiling")]
-        let mut t1_waves_count = 0usize;
-        #[cfg(feature = "profiling")]
-        let mut t1_done = 0usize;
-        #[cfg(feature = "profiling")]
-        let mut t1_fallback = 0usize;
-        if !tier1_ids.is_empty() {
-            let mut by_pkg: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-            for id in tier1_ids {
-                by_pkg.entry(proj_key_of(&project_keys, &patches[id].files[0].path)).or_default().push(id);
-            }
-            let mut waves: Vec<Vec<usize>> = Vec::new();
-            for (_, pkg_ids) in by_pkg {
-                let mut pending = pkg_ids;
-                while !pending.is_empty() {
-                    let mut wave = Vec::new();
-                    let mut wave_files: BTreeSet<&RepoPath> = BTreeSet::new();
-                    let mut next = Vec::new();
-                    for id in pending {
-                        let p = &patches[id].files[0].path;
-                        if wave.len() < 128 && wave_files.insert(p) {
-                            wave.push(id);
-                        } else {
-                            next.push(id);
-                        }
-                    }
-                    waves.push(wave);
-                    pending = next;
-                }
-            }
-            // LPT scheduling: launch largest waves first so smaller waves backfill the tail.
-            waves.sort_by_key(|a| std::cmp::Reverse(a.len()));
-            #[cfg(feature = "profiling")]
-            {
-                t1_waves_count = waves.len();
-            }
-            let ts_workers = cores.div_ceil(2).clamp(4, 16);
-            let t1_outcomes: Vec<_> = run_scoped_pool(waves.len(), ts_workers, |idx| {
-                let wave = &waves[idx];
-                let started = Instant::now();
-                let items: Vec<(usize, &Scored, &Patch)> = wave.iter().map(|&id| (id, &proposals[id], &patches[id])).collect();
-                let res = judge_ref.judge_fast_independent(&items, cx.reported);
-                (started.elapsed(), res)
-            });
-            for (elapsed, wave_res) in t1_outcomes {
-                st.escrow.record_judge_kind(elapsed, false);
-                for (id, maybe_res) in wave_res {
-                    match maybe_res {
-                        Some(res) => {
-                            #[cfg(feature = "profiling")]
-                            {
-                                t1_done += 1;
-                            }
-                            commit_independent(&mut st, id, res);
-                        }
-                        None => {
-                            #[cfg(feature = "profiling")]
-                            {
-                                t1_fallback += 1;
-                            }
-                            st.remaining.push(id);
-                        }
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "profiling")]
-        eprintln!(
-            "{{\"stage\":\"tier1\",\"entered\":{t1_entered},\"waves\":{t1_waves_count},\"done\":{t1_done},\"fallback\":{t1_fallback},\"ms\":{}}}",
-            t1_start.elapsed().as_millis()
-        );
-
-        // --- Tier 2A: Per-cone independent ScopedCone batching (exact surface-aware cones) ---
-        #[cfg(feature = "profiling")]
-        let t2_start = Instant::now();
-        let mut tier2_mod_candidates: Vec<usize> = Vec::new();
-        let mut tier2_create_delete: Vec<usize> = Vec::new();
-        let mut rest_after_t2 = Vec::with_capacity(st.remaining.len());
-        for id in st.remaining.drain(..) {
-            let scoped = !has_custom_proof(id)
-                && (metas[id].scoped_cone_eligible || judge_ref.is_scoped_cone_move(&proposals[id], &patches[id], cx.reported));
-            if scoped && patches[id].files.iter().all(|f| f.after.is_some()) {
-                tier2_mod_candidates.push(id);
-            } else if scoped {
-                tier2_create_delete.push(id);
-            } else {
-                rest_after_t2.push(id);
-            }
-        }
-        let exact_cones: Vec<(usize, Option<BTreeSet<crate::model::FileId>>)> =
-            tier2_mod_candidates.into_par_iter().map(|id| (id, judge_ref.exact_cone_files(&patches[id]))).collect();
-        let mut tier2_items: Vec<(usize, BTreeSet<crate::model::FileId>)> = Vec::new();
-        for (id, cone) in exact_cones {
-            if let Some(cone) = cone {
-                tier2_items.push((id, cone));
-            } else {
-                rest_after_t2.push(id);
-            }
-        }
-        st.remaining = rest_after_t2;
-        #[cfg(feature = "profiling")]
-        let t2_entered = tier2_items.len();
-        #[cfg(feature = "profiling")]
-        let mut t2_waves_count = 0usize;
-        #[cfg(feature = "profiling")]
-        let mut t2_done = 0usize;
-        #[cfg(feature = "profiling")]
-        let mut t2_fallback = 0usize;
-        if !tier2_items.is_empty() {
-            let mut by_pkg: BTreeMap<&str, Vec<(usize, BTreeSet<crate::model::FileId>)>> = BTreeMap::new();
-            for (id, cone) in tier2_items {
-                by_pkg.entry(proj_key_of(&project_keys, &patches[id].files[0].path)).or_default().push((id, cone));
-            }
-            let mut cone_waves: Vec<Vec<usize>> = Vec::new();
-            for (_, mut pkg_items) in by_pkg {
-                pkg_items.sort_by_key(|(id, cone)| (cone.len(), *id));
-                let mut pending = pkg_items;
-                while !pending.is_empty() {
-                    let mut wave = Vec::new();
-                    let mut used_cone: BTreeSet<crate::model::FileId> = BTreeSet::new();
-                    let mut next = Vec::new();
-                    for (id, cone) in pending {
-                        if wave.len() < 64 && cone.is_disjoint(&used_cone) {
-                            used_cone.extend(cone);
-                            wave.push(id);
-                        } else {
-                            next.push((id, cone));
-                        }
-                    }
-                    cone_waves.push(wave);
-                    pending = next;
-                }
-            }
-            cone_waves.sort_by_key(|a| std::cmp::Reverse(a.len()));
-            #[cfg(feature = "profiling")]
-            {
-                t2_waves_count = cone_waves.len();
-            }
-            let ts_workers = cores.div_ceil(2).clamp(4, 16);
-            let t2_outcomes: Vec<_> = run_scoped_pool(cone_waves.len(), ts_workers, |idx| {
-                let wave = &cone_waves[idx];
-                let started = Instant::now();
-                let items: Vec<(usize, &Scored, &Patch)> = wave.iter().map(|&id| (id, &proposals[id], &patches[id])).collect();
-                let res = judge_ref.judge_scoped_cone_independent(&items, cx.reported);
-                (started.elapsed(), res)
-            });
-            for (elapsed, wave_res) in t2_outcomes {
-                st.escrow.record_judge_kind(elapsed, false);
-                for (id, maybe_res) in wave_res {
-                    match maybe_res {
-                        Some(res) => {
-                            #[cfg(feature = "profiling")]
-                            {
-                                t2_done += 1;
-                            }
-                            commit_independent(&mut st, id, res);
-                        }
-                        None => {
-                            #[cfg(feature = "profiling")]
-                            {
-                                t2_fallback += 1;
-                            }
-                            st.remaining.push(id);
-                        }
-                    }
-                }
-            }
-        }
-        // --- Tier 2B: Parallel ScopedCone for create/delete structural moves ---
-        #[cfg(feature = "profiling")]
-        let t2b_entered = tier2_create_delete.len();
-        #[cfg(feature = "profiling")]
-        let mut t2b_done = 0usize;
-        if !tier2_create_delete.is_empty() {
-            let ts_workers = cores.div_ceil(2).clamp(4, 16);
-            let t2b_outcomes: Vec<_> = run_scoped_pool(tier2_create_delete.len(), ts_workers, |idx| {
-                let id = tier2_create_delete[idx];
-                let started = Instant::now();
-                let res = judge_ref.try_judge_scoped_cone(&patches[id], &[&proposals[id]], cx.reported);
-                (id, started.elapsed(), res)
-            });
-            for (id, elapsed, maybe_res) in t2b_outcomes {
-                st.escrow.record_judge_kind(elapsed, false);
-                match maybe_res {
-                    Some(res) => {
-                        #[cfg(feature = "profiling")]
-                        {
-                            t2b_done += 1;
-                        }
-                        commit_independent(&mut st, id, res);
-                    }
-                    None => st.remaining.push(id),
-                }
-            }
-        }
-        #[cfg(feature = "profiling")]
-        eprintln!(
-            "{{\"stage\":\"tier2\",\"entered\":{t2_entered},\"waves\":{t2_waves_count},\"done\":{t2_done},\"fallback\":{t2_fallback},\"t2b_entered\":{t2b_entered},\"t2b_done\":{t2b_done},\"ms\":{}}}",
-            t2_start.elapsed().as_millis()
-        );
-
         // --- Tier 3A: Fast parallel parse/Delta + 1-hop touched/deps TS pre-filter ---
         #[cfg(feature = "profiling")]
         let t3a_start = Instant::now();
@@ -1294,7 +1261,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             let quick_pre: Vec<(usize, Option<Blocker>)> = st
                 .remaining
                 .par_iter()
-                .filter(|&&id| !has_custom_proof(id))
+                .filter(|&&id| proof_check(&proposals[id]).is_none())
                 .map(|&id| (id, judge_ref.prefilter_parse_and_delta(&patches[id])))
                 .collect();
             for (id, maybe_err) in quick_pre {
@@ -1318,7 +1285,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             // `duplicate-code`, `unused-export`, `deps-bag`, `unpassed-prop`, `dead-default`,
             // `layer-inversion`, `hotspot-function`, unresolved imports) and pure-graph `NoBenefit`
             // in ~3 seconds total instead of 60+ seconds of 1-by-1 rebuilds.
-            let mut graph_pending: Vec<usize> = st.remaining.iter().copied().filter(|&id| !has_custom_proof(id)).collect();
+            let mut graph_pending: Vec<usize> = st.remaining.iter().copied().filter(|&id| proof_check(&proposals[id]).is_none()).collect();
             let mut graph_waves: Vec<Vec<usize>> = Vec::new();
             while !graph_pending.is_empty() {
                 let mut wave = Vec::new();
@@ -1501,7 +1468,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             let mut mod_pre: Vec<ModPreItem> = Vec::new();
             let mut create_pre: Vec<usize> = Vec::new();
             for &id in &st.remaining {
-                if has_custom_proof(id) {
+                if proof_check(&proposals[id]).is_some() {
                     continue;
                 }
                 if patches[id].files.iter().all(|f| f.after.is_some() && cx.program.file(&f.path).is_some()) {
@@ -1615,10 +1582,9 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         // --- Tier 3B: Lightweight whole-program Judge for non-flow/non-machine/non-study moves ---
         // Keeps each batch inside a single `tsconfig` project (so incremental `tsrs` stays ~0.3s)
         // and skips `semantics::solve`, `MachineIndex`, `flow::report`, and 57 `study/*` engines.
-        let (mut tier3_light, mut tier3_full): (Vec<usize>, Vec<usize>) = st
-            .remaining
-            .drain(..)
-            .partition(|&id| !has_custom_proof(id) && judge_ref.is_light_program_move(&proposals[id], &patches[id], cx.reported));
+        let (mut tier3_light, mut tier3_full): (Vec<usize>, Vec<usize>) = st.remaining.drain(..).partition(|&id| {
+            proof_check(&proposals[id]).is_none() && judge_ref.is_light_program_move(&proposals[id], &patches[id], cx.reported)
+        });
         let sort_by_proj = |list: &mut Vec<usize>| {
             list.sort_by(|&a, &b| {
                 let pa = patches[a].files.first().map(|f| proj_key_of(&project_keys, &f.path)).unwrap_or("");
@@ -1907,7 +1873,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                             };
                             let Some((ids, rev, patch)) = task else { break };
                             let (elapsed, res, reg_paths, partial_obs, used_full_rebuild) =
-                                run_judge(&ids, &patch, true).expect("unlimited mode allows full rebuild");
+                                run_judge(&ids, &patch, &|| true).expect("unlimited mode allows full rebuild");
                             let mut guard = full_state.lock().unwrap_or_else(|e| e.into_inner());
                             guard.in_flight = guard.in_flight.saturating_sub(1);
                             guard.escrow.record_judge_kind(elapsed, used_full_rebuild);
@@ -1935,7 +1901,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 scope.spawn(|| {
                     let PoolView { proposals: proposals_ref, patches: patches_ref, metas: metas_ref, .. } = pool_view;
                     loop {
-                        let (ids, rev, patch, allow_full) = {
+                        let (ids, rev, patch) = {
                             let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 let reserve = st.escrow.endstate_escrow(st.verified.len(), !st.verified.is_empty());
@@ -1944,36 +1910,20 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 } else {
                                     st.escrow.ema_judge().max(Duration::from_millis(400))
                                 };
-                                let budget_ok =
-                                    st.dispatched == 0 || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(admit_margin));
+                                let budget_ok = cx.budget.admits(reserve.saturating_add(admit_margin));
                                 if st.stopped || !budget_ok {
                                     st.stopped = true;
                                     pool_cvar.notify_all();
                                     return;
                                 }
-                                let full_cost = st.escrow.ema_full_judge().max(Duration::from_millis(2500));
-                                let full_fits =
-                                    st.dispatched == 0 || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(full_cost));
-                                let bisect_pos = st.bisect_queue.iter().position(|half| {
-                                    let half_full = half.iter().any(|&id| metas_ref[id].needs_full_rebuild());
-                                    !half_full || (full_fits && st.full_in_flight < max_full_judges)
-                                });
-                                let ids = if let Some(pos) = bisect_pos {
-                                    st.bisect_queue.remove(pos).unwrap_or_default()
+                                if st.remaining.is_empty() {
+                                    st.remaining = std::mem::take(&mut st.alternatives);
+                                }
+                                let ids = if let Some(half) = st.bisect_queue.pop_front() {
+                                    half
                                 } else if !st.remaining.is_empty() {
-                                    // Schedule high-impact scoped-cone structural refactors and fast leaf batches
-                                    // early; only true full-rebuild candidates are gated by `full_fits`.
-                                    let must_quick = !full_fits || st.full_in_flight >= max_full_judges;
                                     let has_quick = st.remaining.iter().any(|&id| !metas_ref[id].needs_full_rebuild());
-                                    if must_quick && !has_quick {
-                                        if !full_fits {
-                                            st.stopped = true;
-                                            pool_cvar.notify_all();
-                                            return;
-                                        }
-                                        st = pool_cvar.wait_timeout(st, Duration::from_millis(150)).unwrap_or_else(|e| e.into_inner()).0;
-                                        continue;
-                                    }
+                                    let must_quick = has_quick && !st.escrow.admits_full();
                                     let has_structural = st
                                         .remaining
                                         .iter()
@@ -2009,7 +1959,6 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 if ids.is_empty() {
                                     continue;
                                 }
-                                let is_full = ids.iter().any(|&id| metas_ref[id].needs_full_rebuild());
                                 let built =
                                     if let [id] = ids[..] { Ok(patches_ref[id].clone()) } else { together(cx.program, patches_ref, &ids) };
                                 let patch = match built {
@@ -2032,22 +1981,29 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                     pool_cvar.notify_all();
                                     continue;
                                 }
-                                let allow_full = is_full || (full_fits && st.full_in_flight < max_full_judges);
                                 st.dispatched += 1;
                                 st.in_flight += 1;
-                                if allow_full {
-                                    st.full_in_flight += 1;
-                                }
-                                break (ids, rev, patch, allow_full);
+                                break (ids, rev, patch);
                             }
                         };
-                        let outcome = run_judge(&ids, &patch, allow_full);
+                        // Only a graph survivor needs a full slot. Recheck the estimate after waiting.
+                        let outcome = run_judge(&ids, &patch, &|| {
+                            let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.escrow.admits_refinement(st.verified.len(), true) {
+                                if st.full_in_flight < max_full_judges {
+                                    st.full_in_flight += 1;
+                                    return true;
+                                }
+                                st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            false
+                        });
                         let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight -= 1;
-                        if allow_full {
-                            st.full_in_flight -= 1;
-                        }
                         if let Some((elapsed, res, reg_paths, partial_obs, used_full_rebuild)) = outcome {
+                            if used_full_rebuild {
+                                st.full_in_flight -= 1;
+                            }
                             st.escrow.record_judge_kind(elapsed, used_full_rebuild);
                             st.seen.insert(rev, res.clone());
                             st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
@@ -2066,6 +2022,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut not_reached: BTreeSet<usize> = BTreeSet::new();
     not_reached.extend(bisect_queue.into_iter().flatten());
     not_reached.extend(remaining);
+    not_reached.extend(alternatives);
     not_reached.extend(deferred_not_reached);
 
     // Phase 2: Dependent moves proved with bounded `dag::prove_terms_bounded` in remaining budget.
@@ -2074,7 +2031,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         let old = origin[i];
         let verified_so_far = verified.len();
         let needs_compose = verified_so_far > 0;
-        if !trials.escrow.admits_trial(verified_so_far, needs_compose) {
+        if !trials.escrow.admits_refinement(verified_so_far, needs_compose) {
             not_reached.insert(i);
             continue;
         }
@@ -2135,6 +2092,10 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                             });
                             trials.seen.insert(rev, res.clone());
                             return res;
+                        }
+                        if !trials.escrow.admits_full() {
+                            hit_budget = true;
+                            return Err(Blocker::Unsupported("budget reached before verification".into()));
                         }
                         if let Some(light) = trials.judge.try_judge_light(&patch, &batch_moves, cx.reported) {
                             let res = light.and_then(|c| {
@@ -2270,7 +2231,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut dag = plan.dag.project(&order);
     for (i, a) in plan.patches.iter().enumerate() {
         for (j, b) in plan.patches.iter().enumerate().skip(i + 1) {
-            if intersect(a, b) && !dag.nodes[i].conflicts.contains(&j) {
+            if conflicts(&plan.moves[i], a, &plan.moves[j], b) && !dag.nodes[i].conflicts.contains(&j) {
                 dag.nodes[i].conflicts.push(j);
                 dag.nodes[j].conflicts.push(i);
             }
@@ -2317,6 +2278,9 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         plan.lines.push(super::Line { moves: vec![id], payoff: plan.moves[id].payoff.clone(), beats_next_on: None });
     }
     for a in &mut plan.advice {
+        if a.classification == "not_reached" {
+            continue;
+        }
         if let Some(index) = plan.moves.iter().position(|m| !a.aims.is_empty() && a.aims.iter().all(|i| m.clears.contains(i))) {
             a.classification = "alternative";
             a.reason = format!("covered by move {}", index + 1);
@@ -2473,22 +2437,23 @@ fn choose(
         // If a limited budget is already spent and this selection requires a slow full rebuild
         // (neither fast- nor scoped-cone-certifiable), compose mixed verified structural + fast
         // moves immediately instead of overshooting the wall-time budget.
-        let selection_needs_full = ids.iter().any(|&id| {
-            !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
-                && !trials.judge.is_scoped_cone_move(&plan.moves[id], &plan.patches[id], cx.reported)
-        }) || {
-            let structural_files: BTreeSet<&RepoPath> = ids
-                .iter()
-                .filter(|&&id| !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported))
-                .flat_map(|&id| plan.patches[id].files.iter().map(|f| &f.path))
-                .collect();
-            structural_files.len() > recheck::SCOPED_CONE_MAX_TOUCHED
+        let budget_tight = !trials.escrow.admits_refinement(plan.moves.len(), true);
+        let selection_needs_full = || {
+            ids.iter().any(|&id| {
+                !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
+                    && !trials.judge.is_scoped_cone_move(&plan.moves[id], &plan.patches[id], cx.reported)
+            }) || {
+                let structural_files: BTreeSet<&RepoPath> = ids
+                    .iter()
+                    .filter(|&&id| !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported))
+                    .flat_map(|&id| plan.patches[id].files.iter().map(|f| &f.path))
+                    .collect();
+                structural_files.len() > recheck::SCOPED_CONE_MAX_TOUCHED
+            }
         };
-        let budget_tight = cx.budget.is_limited() && (cx.budget.expired() || !trials.escrow.admits_refinement(plan.moves.len(), true));
         if budget_tight
-            && (selection_needs_full || choose_attempts > 6)
-            && let Some(fallback) = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
-                .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches))
+            && (cx.budget.expired() || choose_attempts > 6 || selection_needs_full())
+            && let Some(fallback) = fallback_endstate(plan, cx, trials, start, verified_batches)
         {
             exclusions.extend(
                 ids.iter()
@@ -2544,8 +2509,7 @@ fn choose(
                 {
                     // Conflict recovery cap or budget expired: compose verified
                     // structural + disjoint fast moves cleanly, else pick the best cached batch.
-                    let fallback = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
-                        .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches));
+                    let fallback = fallback_endstate(plan, cx, trials, start, verified_batches);
                     if let Some(fallback) = fallback {
                         exclusions.extend(ids.iter().filter(|id| !fallback.included.contains(id)).map(|&id| (id, why.clone())));
                         plan.endstate = fallback;
@@ -2700,6 +2664,12 @@ fn choose(
                         }
                     }
                     if !ts_jobs.is_empty() {
+                        let mut importers_of: Vec<Vec<usize>> = vec![Vec::new(); cx.program.files.len()];
+                        for from in 0..cx.program.files.len() {
+                            for (_, to, _) in cx.program.imports.of(from) {
+                                importers_of[to].push(from);
+                            }
+                        }
                         let project_keys = cx.program.checker.project_keys();
                         let mut seen_proj: BTreeSet<&str> = BTreeSet::new();
                         let mut dedup_jobs = Vec::with_capacity(ts_jobs.len().min(8));
@@ -2839,6 +2809,58 @@ fn choose(
     checked
 }
 
+fn trials_for<'a>(cx: &PlanCx, judge: Judge<'a>) -> Trials<'a> {
+    Trials {
+        judge,
+        enforce_pr_size: cx.policy.enforce_pr_size_on_plan(),
+        review: false,
+        cycles: cyclic_files(cx.program),
+        seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]),
+        last_regressions: Vec::new(),
+        last_uncredited: Vec::new(),
+        escrow: Escrow::new(cx.budget),
+    }
+}
+
+/// Keep a certified prefix while isolating failing additions in prerequisite order.
+pub(crate) fn certify_filtered(plan: &Plan, cx: &PlanCx, raw: Vec<crate::finding::Finding>, candidates: &[usize]) -> (Vec<usize>, Patch) {
+    if plan.endstate.verified_zero_regressions && candidates == plan.endstate.included {
+        return (candidates.to_vec(), plan.endstate.patch.clone());
+    }
+    let mut selected = Vec::new();
+    let mut patch = Patch::default();
+    let judge = Judge::at(cx.program, cx.policy, raw).with_delta_targets(cx.reported);
+    let mut trials = trials_for(cx, judge);
+    let mut pending = vec![candidates];
+    while let Some(group) = pending.pop() {
+        if group.is_empty() || !trials.escrow.admits_full() {
+            break;
+        }
+        let mut done: BTreeSet<_> = selected.iter().copied().collect();
+        let mut trial = selected.clone();
+        for &id in group {
+            if plan.dag.nodes[id].ready(&done) {
+                trial.push(id);
+                done.insert(id);
+            }
+        }
+        if trial.len() == selected.len() {
+            continue;
+        }
+        let ids: Vec<_> = trial.iter().map(|&id| plan.dag.nodes[id].move_index).collect();
+        if !plan.dag.forbidden.iter().any(|f| f.excludes(&done))
+            && let Ok((_, certified, _)) = check_selection(plan, cx, &mut trials, &ids, true)
+        {
+            selected = trial;
+            patch = certified;
+        } else if group.len() > 1 {
+            let (left, right) = group.split_at(group.len() / 2);
+            pending.extend([right, left]);
+        }
+    }
+    (selected, patch)
+}
+
 fn check_selection(
     plan: &Plan,
     cx: &PlanCx,
@@ -2848,52 +2870,8 @@ fn check_selection(
 ) -> Result<(Option<Checked>, Patch, Observation), Blocker> {
     trials.last_uncredited.clear();
     let patch = together(cx.program, &plan.patches, ids)?;
-    if ids
-        .iter()
-        .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-constructor-projection", .. }))
-        && !crate::front::rewrite::constructor_projection::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("constructor projection slot-destination proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-regexp-language", .. }))
-        && !crate::front::rewrite::regexp_language::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("regexp language DFA equivalence proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }))
-        && !crate::front::rewrite::index_policy::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("index policy 46-state symbolic DFA equivalence proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-import-emission", .. }))
-        && !crate::front::rewrite::import_emission::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("import emission symbolic emitter oracle proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-response-encoding", .. }))
-        && !crate::front::rewrite::response_encoding::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("response encoding symbolic trace-equivalence proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-generated-encoder", .. }))
-        && !crate::front::rewrite::generated_encoder::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("generated encoder symbolic trace-equivalence proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-retry-snapshot", .. }))
-        && !crate::front::rewrite::retry_snapshot::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("retry snapshot 800-trace symbolic equivalence proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }))
-        && !crate::front::rewrite::issue_path::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("issue path symbolic and concrete equivalence proof failed on composed patch".into()));
-    }
-    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-length-unit", .. }))
-        && !crate::front::rewrite::length_unit::verify_composed_patch(cx.program, &patch)
-    {
-        return Err(Blocker::Regression("schema length-unit 2,376-trace symbolic equivalence proof failed on composed patch".into()));
+    if let Some((_, error)) = failed_proof(cx.program, &plan.moves, ids, &patch) {
+        return Err(error);
     }
     if !need_program {
         let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
@@ -2952,6 +2930,21 @@ fn uncredited_moves(plan: &Plan, cx: &PlanCx, ids: &[usize], closed: &BTreeMap<K
     ids.iter().copied().filter(|&id| plan.moves[id].clears.iter().any(|c| missing_claims.contains(c))).collect()
 }
 
+fn fallback_endstate(
+    plan: &mut Plan,
+    cx: &PlanCx,
+    trials: &mut Trials,
+    start: &Position,
+    verified_batches: &[Vec<usize>],
+) -> Option<endstate::EndState> {
+    if !cx.budget.expired()
+        && let Some(end) = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
+    {
+        return Some(end);
+    }
+    best_cached_verified_batch(plan, cx, trials, start, verified_batches)
+}
+
 /// Composes verified structural refactors (prioritized by impact/leverage so architectural fixes
 /// win file overlaps over trivial leaf edits) together with disjoint verified fast/local moves
 /// into one conflict-free end-state, certifying via `try_judge_fast` / `try_judge_scoped_cone`
@@ -2992,67 +2985,8 @@ fn compose_mixed_endstate(
             selected.pop();
             continue;
         }
-        if ordered
-            .iter()
-            .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-regexp-language", .. }))
-            && !crate::front::rewrite::regexp_language::verify_composed_patch(cx.program, &patch)
-        {
-            selected
-                .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-regexp-language", .. }));
-            continue;
-        }
-        if ordered.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }))
-            && !crate::front::rewrite::index_policy::verify_composed_patch(cx.program, &patch)
-        {
-            selected.retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }));
-            continue;
-        }
-        if ordered
-            .iter()
-            .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-import-emission", .. }))
-            && !crate::front::rewrite::import_emission::verify_composed_patch(cx.program, &patch)
-        {
-            selected
-                .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-import-emission", .. }));
-            continue;
-        }
-        if ordered
-            .iter()
-            .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-response-encoding", .. }))
-            && !crate::front::rewrite::response_encoding::verify_composed_patch(cx.program, &patch)
-        {
-            selected
-                .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-response-encoding", .. }));
-            continue;
-        }
-        if ordered
-            .iter()
-            .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-generated-encoder", .. }))
-            && !crate::front::rewrite::generated_encoder::verify_composed_patch(cx.program, &patch)
-        {
-            selected
-                .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-generated-encoder", .. }));
-            continue;
-        }
-        if ordered
-            .iter()
-            .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-retry-snapshot", .. }))
-            && !crate::front::rewrite::retry_snapshot::verify_composed_patch(cx.program, &patch)
-        {
-            selected
-                .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-retry-snapshot", .. }));
-            continue;
-        }
-        if ordered.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }))
-            && !crate::front::rewrite::issue_path::verify_composed_patch(cx.program, &patch)
-        {
-            selected.retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }));
-            continue;
-        }
-        if ordered.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-length-unit", .. }))
-            && !crate::front::rewrite::length_unit::verify_composed_patch(cx.program, &patch)
-        {
-            selected.retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-length-unit", .. }));
+        if let Some((failed, _)) = failed_proof(cx.program, &plan.moves, &ordered, &patch) {
+            selected.retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy, .. } if strategy == failed));
             continue;
         }
         let selected_moves: Vec<&Scored> = ordered.iter().map(|&id| &plan.moves[id]).collect();
@@ -3060,7 +2994,7 @@ fn compose_mixed_endstate(
             res
         } else if let Some(res) = trials.judge.try_judge_scoped_cone(&patch, &selected_moves, cx.reported) {
             res
-        } else if !cx.budget.is_limited() || trials.escrow.admits_trial(ordered.len(), false) {
+        } else if trials.escrow.admits_full() {
             trials.judge.judge(&patch).map(|checked| recheck::FastChecked {
                 closed: checked.closed,
                 cycles_delta: cyclic_files(&checked.program) - trials.cycles,
@@ -3086,6 +3020,11 @@ fn compose_mixed_endstate(
         };
         match judged {
             Ok(checked) if checked.regressions.is_empty() => {
+                let missing = uncredited_moves(plan, cx, &ordered, &checked.closed);
+                if !missing.is_empty() {
+                    selected.retain(|id| !missing.contains(id));
+                    continue;
+                }
                 let findings_cured: usize = checked.closed.values().sum();
                 if findings_cured == 0 && checked.cycles_delta >= 0 {
                     return None;
@@ -3150,6 +3089,10 @@ fn best_cached_verified_batch(
             continue;
         }
         let Some(Ok(evidence)) = trials.cached(&patch) else { continue };
+        if !uncredited_moves(plan, cx, batch, &evidence.closed).is_empty() || failed_proof(cx.program, &plan.moves, batch, &patch).is_some()
+        {
+            continue;
+        }
         let waves = plan.dag.layers(batch);
         if waves.is_empty() {
             continue;
@@ -3219,6 +3162,9 @@ fn prerequisites(
         if let Some(cached) = trials.seen.get(&rev) {
             return cached.clone();
         }
+        if !trials.escrow.admits_full() {
+            return Err(Blocker::Unsupported("budget reached before verification".into()));
+        }
         let started = Instant::now();
         let judged = if !needs_study {
             trials.judge.judge_semantic(p, !trials.enforce_pr_size)
@@ -3227,7 +3173,7 @@ fn prerequisites(
         } else {
             trials.judge.judge_batch(p)
         };
-        trials.escrow.record_judge(started.elapsed());
+        trials.escrow.record_judge_kind(started.elapsed(), true);
         let res = judged.and_then(|checked| {
             if let Some((_, why)) = checked.regressions.first() {
                 return Err(Blocker::Regression(why.clone()));
@@ -3444,7 +3390,7 @@ fn run_scoped_pool<T: Send>(count: usize, max_workers: usize, work: impl Fn(usiz
 }
 
 fn full_judge_limit(cx: &PlanCx) -> usize {
-    if cx.budget.is_limited() { 2 } else { rayon::current_num_threads().div_ceil(5).clamp(2, 6) }
+    if cx.budget.is_limited() { 1 } else { rayon::current_num_threads().div_ceil(5).clamp(2, 6) }
 }
 
 type Attempt = (Vec<usize>, BTreeMap<RepoPath, u128>, Vec<Edit>);
@@ -3846,7 +3792,7 @@ fn discover(
     let slow_results = run_scoped_pool(remaining_indices.len(), full_judge_limit(cx), |pos| {
         let idx = remaining_indices[pos];
         let cand = &candidates[idx];
-        let res = if cx.budget.expired() {
+        let res = if !trials.escrow.admits_full() {
             JudgedCandidate { elapsed: None, cache_entry: None, clears: Vec::new() }
         } else if let Some(judge) = &follow_up {
             let started = Instant::now();
@@ -3862,6 +3808,8 @@ fn discover(
                     }
                     _ => Vec::new(),
                 }
+            } else if !trials.escrow.admits_full() {
+                Vec::new()
             } else if let Some(light) = judge.try_judge_light(&cand.patch, &[cand_scored], &reported) {
                 match light {
                     Ok(c) if c.regressions.is_empty() => {
@@ -3870,7 +3818,9 @@ fn discover(
                     _ => Vec::new(),
                 }
             } else {
-                let res = if !needs_study {
+                let res = if !trials.escrow.admits_full() {
+                    return (idx, JudgedCandidate { elapsed: None, cache_entry: None, clears: Vec::new() });
+                } else if !needs_study {
                     judge.judge_semantic(&cand.patch, !enforce_pr_size)
                 } else if enforce_pr_size {
                     judge.judge(&cand.patch)
@@ -4004,6 +3954,54 @@ mod tests {
     use crate::config::{Filters, Policy};
     use crate::plan::{MoveKind, Proof};
     use crate::snapshot::Snapshot;
+
+    #[test]
+    fn filtered_selection_rechecks_the_caller_and_keeps_only_the_clean_subset() {
+        let dispatch = "declare function send(): Promise<void>\nexport function dispatch() { send() }\n";
+        let persist = "declare function save(): Promise<void>\nexport async function persist() { save() }\n";
+        let snapshot = Snapshot::from_texts(&[
+            ("main.ts", "import { dispatch } from './dispatch'\ndispatch()\n"),
+            ("dispatch.ts", dispatch),
+            ("persist.ts", persist),
+        ]);
+        let policy =
+            Policy::load(&snapshot, &Filters { strict: false, only: &["floating-promise".into()], ignore: &[], allow: None }).unwrap();
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+        let reported = diff::full_scan(&program, crate::gate::gate(&program, raw.clone(), &policy), &policy);
+        let targets = targets::Targets { list: vec![], of: vec![None; reported.len()], health: None };
+        let mut cx =
+            PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
+        let mut plan = Plan::default();
+        for (path, src, prefix) in [("dispatch.ts", dispatch, "return "), ("persist.ts", persist, "await ")] {
+            let id = plan.moves.len();
+            let aim = reported.iter().position(|r| r.finding.path.as_str() == path).unwrap();
+            let offset = src.find("{ ").unwrap() + 2;
+            let op = FileOp::Replace(RepoPath::new(path), offset..offset, prefix.into());
+            plan.patches.push(Patch::from_ops(&snapshot, vec![op]).unwrap());
+            plan.dag.nodes.push(dag::DagNode { id, move_index: id, ..Default::default() });
+            plan.moves.push(Scored {
+                mv: Move {
+                    kind: MoveKind::RepairAsync,
+                    edits: vec![],
+                    aims: vec![aim],
+                    proof: Proof::Semantic { strategy: "async", cascading: false },
+                    steps: vec![],
+                    text: None,
+                },
+                clears: vec![aim],
+                payoff: Default::default(),
+                touches: vec![],
+                carries: vec![],
+                explanation: String::new(),
+            });
+        }
+        let (ids, patch) = certify_filtered(&plan, &cx, raw.clone(), &[0, 1]);
+        assert_eq!(ids, [1]);
+        assert_eq!(patch.files.len(), 1);
+        assert_eq!(patch.files[0].path.as_str(), "persist.ts");
+        cx.budget = crate::plan::Budget::of(Duration::ZERO, Instant::now());
+        assert!(certify_filtered(&plan, &cx, raw, &[1]).1.files.is_empty());
+    }
 
     #[test]
     fn preimage_conflict_keeps_alternate_writers_and_ignores_unrelated_files() {

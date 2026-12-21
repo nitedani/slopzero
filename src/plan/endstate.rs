@@ -486,8 +486,7 @@ pub(crate) fn is_structural_move(kind: super::MoveKind) -> bool {
 }
 
 /// Orders verified candidates so high-leverage structural refactors win file overlaps over
-/// lower-impact leaf edits, then packs every conflict-free, file-disjoint, aim-disjoint
-/// verified move into one mixed end-state selection.
+/// lower-impact leaf edits. Disjoint local replacements may share a file.
 pub(crate) fn select_mixed_disjoint(
     dag: &RefactorDag,
     moves: &[Scored],
@@ -518,7 +517,15 @@ pub(crate) fn select_mixed_disjoint(
 
     let mut selected: Vec<usize> = Vec::new();
     let mut selected_set: BTreeSet<usize> = BTreeSet::new();
-    let mut used_files: BTreeSet<&crate::model::RepoPath> = BTreeSet::new();
+    let mut writers = BTreeMap::<_, Vec<usize>>::new();
+    let local = |i: usize| {
+        let mv = &moves[i].mv;
+        !is_structural_move(mv.kind)
+            && matches!(mv.proof, super::Proof::Semantic { .. })
+            && patches[i].mapping.is_empty()
+            && patches[i].files.len() == 1
+            && patches[i].ops.iter().all(|op| matches!(op, super::patch::FileOp::Replace(..)))
+    };
     let mut used_aims: BTreeSet<usize> = BTreeSet::new();
     for id in ordered {
         let node = &dag.nodes[id];
@@ -526,8 +533,13 @@ pub(crate) fn select_mixed_disjoint(
             continue;
         }
         let patch = &patches[node.move_index];
-        let files: Vec<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).chain(patch.preimage.keys()).collect();
-        if files.iter().any(|p| used_files.contains(p)) {
+        let files: BTreeSet<_> = patch.files.iter().map(|f| &f.path).chain(patch.preimage.keys()).collect();
+        if files.iter().filter_map(|path| writers.get(path)).flatten().any(|&prior| {
+            !local(node.move_index)
+                || !local(prior)
+                || patch.files[0].before != patches[prior].files[0].before
+                || super::verify::conflicts(&moves[node.move_index], patch, &moves[prior], &patches[prior])
+        }) {
             continue;
         }
         let aims = &moves[node.move_index].clears;
@@ -540,7 +552,9 @@ pub(crate) fn select_mixed_disjoint(
             selected_set.remove(&id);
             continue;
         }
-        used_files.extend(files);
+        for path in files {
+            writers.entry(path).or_default().push(node.move_index);
+        }
         used_aims.extend(aims.iter().copied());
         selected.push(id);
     }

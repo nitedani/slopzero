@@ -42,6 +42,7 @@ mod syntax;
 mod transaction;
 mod types_fix;
 mod verify;
+pub(crate) use verify::certify_filtered;
 mod wire_identity;
 
 use crate::config::Policy;

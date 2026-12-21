@@ -474,6 +474,13 @@ pub(super) struct FastChecked {
     pub regressions: Vec<(crate::model::RepoPath, String)>,
 }
 
+// A changed call can move onto a different call's old offsets, even in a signature-stable file.
+fn needs_fresh_summaries(closed: &BTreeMap<Key, usize>, regressions: &[(crate::model::RepoPath, String)]) -> bool {
+    const RULES: [&str; 4] = ["floating-promise", "misused-promise", "unnecessary-condition", "filter-first"];
+    closed.keys().any(|key| key.as_str().split_once(':').is_some_and(|(rule, _)| RULES.contains(&rule)))
+        || regressions.iter().any(|(_, message)| RULES.iter().any(|rule| message.contains(rule)))
+}
+
 pub(super) type GraphBatchOutcome = (BTreeMap<crate::model::RepoPath, String>, BTreeMap<Key, usize>);
 
 /// Maximum number of surface-changing files handled by [`Judge::try_judge_scoped_cone`].
@@ -608,9 +615,9 @@ impl<'a> Judge<'a> {
     }
 
     /// Lightweight whole-program Judge for non-flow/non-machine/non-study Tier 3 moves.
-    /// Returns `None` whenever preconditions fail or a single-move trial triggers a
+    /// Returns `None` whenever preconditions fail or a trial changes a
     /// summary-dependent TypeAware rule (`floating-promise`, `misused-promise`,
-    /// `unnecessary-condition`, `filter-first`) on a modified file so the caller falls back
+    /// `unnecessary-condition`, `filter-first`) so the caller falls back
     /// cleanly to full `self.judge(patch)`.
     pub fn try_judge_light(
         &self,
@@ -625,16 +632,10 @@ impl<'a> Judge<'a> {
             return None;
         }
         let res = self.judge_impl(patch, program::RebuildMode::Light, moves.len() > 1);
-        if moves.len() == 1
-            && let Ok(checked) = &res
+        if let Ok(checked) = &res
+            && needs_fresh_summaries(&checked.closed, &checked.regressions)
         {
-            let changed_paths: BTreeSet<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).collect();
-            if checked.regressions.iter().any(|(path, msg)| {
-                changed_paths.contains(path)
-                    && ["floating-promise", "misused-promise", "unnecessary-condition", "filter-first"].iter().any(|r| msg.contains(r))
-            }) {
-                return None;
-            }
+            return None;
         }
         Some(res)
     }
@@ -930,6 +931,9 @@ impl<'a> Judge<'a> {
                 }
             }
         }
+        if needs_fresh_summaries(&closed, &regressions) {
+            return None;
+        }
         Some(Ok(FastChecked { closed, cycles_delta: 0, regressions }))
     }
 
@@ -1076,6 +1080,9 @@ impl<'a> Judge<'a> {
                         *closed.entry(key.clone()).or_default() += delta;
                     }
                 }
+            }
+            if needs_fresh_summaries(&closed, &regressions) {
+                continue;
             }
             results[item.slot].1 = Some(Ok(FastChecked { closed, cycles_delta: 0, regressions }));
         }
@@ -1650,6 +1657,9 @@ impl<'a> Judge<'a> {
                 &mut item.regressions,
                 &mut item.closed,
             );
+            if needs_fresh_summaries(&item.closed, &item.regressions) {
+                continue;
+            }
             results[item.slot].1 =
                 Some(Ok(FastChecked { closed: item.closed, cycles_delta: item.cycles_delta, regressions: item.regressions }));
         }
@@ -1897,7 +1907,6 @@ impl<'a> Judge<'a> {
         }
 
         // 5. Diff all Local / Pack / TypeAware findings across the cone, pairing moved declarations.
-        let used_cone_program = !created.is_empty() || !deleted.is_empty();
         self.diff_cone_local_and_type_findings(
             patch,
             &modified,
@@ -1911,17 +1920,9 @@ impl<'a> Judge<'a> {
             &mut closed,
         );
 
-        // When using a cone-only `Program`, `filter_file` lacks whole-program call summaries for
-        // the 4 program-filtered TypeAware rules; fall back to full `judge` rather than emit a
-        // conservative false-positive regression.
-        if used_cone_program
-            && regressions.iter().any(|(_, msg)| {
-                ["floating-promise", "misused-promise", "unnecessary-condition", "filter-first"].iter().any(|r| msg.contains(r))
-            })
-        {
+        if needs_fresh_summaries(&closed, &regressions) {
             return None;
         }
-
         Some(Ok(FastChecked { closed, cycles_delta, regressions }))
     }
 

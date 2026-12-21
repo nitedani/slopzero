@@ -107,6 +107,14 @@ impl Escrow {
         self.ema_full_judge
     }
 
+    pub fn full_cost(&self) -> Duration {
+        self.ema_full_judge.max(Duration::from_millis(2500))
+    }
+
+    pub fn admits_full(&self) -> bool {
+        self.budget.admits(self.full_cost().saturating_add(RENDER_RESERVE))
+    }
+
     /// Record one completed `Judge::judge` run's observed wall time.
     pub fn record_judge(&mut self, elapsed: Duration) {
         self.record_wave(elapsed, 1);
@@ -161,7 +169,11 @@ impl Escrow {
     /// Time reserved for final composed endstate verification (when >= 2 verified moves need
     /// a closing check) plus output rendering.
     pub fn endstate_escrow(&self, verified_count: usize, needs_compose: bool) -> Duration {
-        if verified_count >= 2 && needs_compose { self.ema_judge.saturating_add(RENDER_RESERVE) } else { RENDER_RESERVE }
+        if verified_count >= 2 && needs_compose {
+            self.ema_judge.max(self.ema_wave).max(self.ema_full_judge).saturating_add(RENDER_RESERVE)
+        } else {
+            RENDER_RESERVE
+        }
     }
 
     /// Whether starting another verification trial fits before the deadline after escrow.
@@ -179,7 +191,7 @@ impl Escrow {
         if !self.budget.is_limited() {
             return true;
         }
-        let needed = self.ema_judge.saturating_add(self.endstate_escrow(verified_count, needs_compose));
+        let needed = self.full_cost().saturating_add(self.endstate_escrow(verified_count, needs_compose));
         self.budget.admits(needed)
     }
 }
@@ -258,6 +270,8 @@ mod tests {
         assert!(expired.expired());
         let mut escrow = Escrow::new(expired);
         assert!(escrow.admits_trial(0, false));
+        assert!(!escrow.admits_full());
+        assert!(!escrow.admits_refinement(0, false));
         escrow.record_judge(Duration::from_millis(100));
         assert_eq!(escrow.judge_runs(), 1);
         assert_eq!(escrow.ema_judge(), Duration::from_millis(100));

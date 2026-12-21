@@ -463,3 +463,78 @@ fn closure_expired_budget_still_verifies_first_batch_and_accounts_for_all_candid
     let not_reached_advice = plan.advice.iter().filter(|a| a.classification == "not_reached").count();
     assert_eq!(not_reached_advice, plan.budget.not_reached as usize);
 }
+
+#[test]
+fn finite_budget_streams_independent_moves_beyond_the_old_materialization_cap() {
+    let files: Vec<_> = (0..665)
+        .map(|i| (format!("module{i}.ts"), format!("export function matches{i}(s: string) {{ return /foo{i}/.test(s) }}\n")))
+        .collect();
+    let snapshot = Snapshot::from_texts(&files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
+    let policy =
+        config::Policy::load(&snapshot, &config::Filters { strict: false, only: &["hoist-regex".into()], ignore: &[], allow: None })
+            .unwrap();
+    let (base, raw) = program::build(&snapshot, &policy).unwrap();
+    let reported = diff::full_scan(&base, gate::gate(&base, raw.clone(), &policy), &policy);
+    assert_eq!(reported.len(), files.len());
+    let targets = targets::Targets { list: vec![], of: vec![None; reported.len()], health: None };
+    let budget = plan::Budget::of(std::time::Duration::from_secs(300), std::time::Instant::now());
+    let result = plan::run_with_budget(&base, &policy, &reported, &targets, raw, budget, 0);
+    assert_eq!(result.budget.not_reached, 0);
+    assert_eq!(result.budget.checked as usize, files.len());
+    assert!(result.endstate.verified_zero_regressions);
+    assert_eq!(result.endstate.patch.files.len(), files.len());
+}
+
+#[test]
+fn fix_rules_never_exports_a_new_floating_promise_at_the_caller() {
+    use crate::support::{code, git, json, repo, slopzero};
+    let unsafe_return = "declare function send(): Promise<void>\nexport function dispatch() { send() }\n";
+    let safe_await = "declare function save(): Promise<void>\nexport async function persist() { save() }\n";
+    let td = repo(&[
+        ("main.ts", "import { dispatch } from './dispatch'\ndispatch()\n"),
+        ("dispatch.ts", unsafe_return),
+        ("persist.ts", safe_await),
+    ]);
+    let dir = td.path();
+    let args = ["--only", "floating-promise", "--fix-rules", "floating-promise", "--fail-on", "none"];
+    let result = slopzero(dir, &[&args[..], &["--patch", "filtered.patch"]].concat());
+    assert_eq!(code(&result), 0, "{}", String::from_utf8_lossy(&result.stderr));
+    git(dir, &["apply", "filtered.patch"]);
+    assert_eq!(std::fs::read_to_string(dir.join("dispatch.ts")).unwrap(), unsafe_return);
+    assert_ne!(std::fs::read_to_string(dir.join("persist.ts")).unwrap(), safe_await);
+    let (_, scan) = json(dir, &["--only", "floating-promise"]);
+    let findings = scan["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["path"], "dispatch.ts");
+}
+
+#[test]
+fn compatible_hoists_share_a_header_and_reserve_names_across_moves() {
+    use crate::support::{code, repo, slopzero};
+    let source = "'use strict';\nexport function has(s: string) {\n  return /foo/.test(s) || /foo/i.test(s) || /bar/.test(s) || /skip/g.test(s);\n}\n";
+    let td = repo(&[("match.ts", source)]);
+    let result = slopzero(td.path(), &["--only", "hoist-regex", "--fix", "--fail-on", "none"]);
+    assert_eq!(code(&result), 0, "{}", String::from_utf8_lossy(&result.stderr));
+    let after = std::fs::read_to_string(td.path().join("match.ts")).unwrap();
+    assert!(after.starts_with("'use strict';\nconst "), "{after}");
+    assert_eq!(after.matches("const ").count(), 3, "{after}");
+    assert!(after.contains("const FOO_RE2 = "), "{after}");
+    assert!(after.contains("|| /skip/g.test(s)"), "{after}");
+}
+
+#[test]
+fn shifted_contained_async_call_does_not_reject_an_earlier_fix() {
+    use crate::support::{code, json, repo, slopzero};
+    let source = "declare function save(): Promise<void>\n\
+        export async function persist() { save() }\n\
+        export function launch() {\n\
+          (async () => { try { await save() } catch (e) { console.error(e) } })()\n\
+        }\n";
+    for budget in ["none", "20s"] {
+        let td = repo(&[("app.ts", source)]);
+        let result = slopzero(td.path(), &["--only", "floating-promise", "--fix", "--budget", budget, "--fail-on", "none"]);
+        assert_eq!(code(&result), 0, "{}", String::from_utf8_lossy(&result.stderr));
+        let (_, scan) = json(td.path(), &["--only", "floating-promise"]);
+        assert_eq!(scan["findings"].as_array().unwrap().len(), 0, "{scan}");
+    }
+}

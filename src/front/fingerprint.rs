@@ -50,7 +50,8 @@ pub fn content(semantic: &Semantic, root: NodeId) -> u64 {
     let scoping = semantic.scoping();
     let first = root.index();
     let mut depths: Vec<u32> = Vec::new();
-    let mut locals: Vec<SymbolId> = Vec::new();
+    let arena = oxc_allocator::Allocator::default();
+    let mut locals = oxc_allocator::HashMap::<SymbolId, u32>::new_in(&arena);
     let mut hasher = Xxh3::new();
     let declared_inside = |symbol: SymbolId| {
         let decl = scoping.symbol_declaration(symbol);
@@ -72,11 +73,9 @@ pub fn content(semantic: &Semantic, root: NodeId) -> u64 {
         hasher.update(&depth.to_le_bytes());
         hasher.update(&[tag(&kind)]);
         let mut local = |symbol: SymbolId, hasher: &mut Xxh3| {
-            let n = locals.iter().position(|s| *s == symbol).unwrap_or_else(|| {
-                locals.push(symbol);
-                locals.len() - 1
-            });
-            hasher.update(&(n as u32).to_le_bytes());
+            let next = locals.len() as u32;
+            let ordinal = locals.entry(symbol).or_insert(next);
+            hasher.update(&ordinal.to_le_bytes());
         };
         match kind {
             AstKind::IdentifierReference(r) => {

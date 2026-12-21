@@ -358,6 +358,7 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     };
     let _plan_run: fn(&Program, &Policy, &[Reported], &targets::Targets, Vec<crate::finding::Finding>) -> plan::Plan = plan::run;
     let budget = plan::Budget::from_option(budget_limit, started);
+    let filtered_baseline = if fix_rules.is_empty() { None } else { baseline.clone() };
     let mut plan = plan::run_with_budget(&program, &policy, &reported, &targets, baseline.unwrap_or_default(), budget, analysis_ms);
     plan.clusters.sort_by_cached_key(|c| (Reverse(c.findings.iter().map(|&i| impacts[i]).sum::<u64>()), c.root));
     profile.mark("plan");
@@ -396,7 +397,8 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     profile.mark("render");
     let mut cured_indices: BTreeSet<usize> = BTreeSet::new();
     if cli.fix || cli.patch.is_some() {
-        let selected = select_fixes(&program, &plan, &reported, &fix_rules);
+        let cx = plan::PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets, budget };
+        let selected = select_fixes(&cx, &plan, &fix_rules, filtered_baseline.unwrap_or_default());
         if !fix_rules.is_empty() && selected.nodes.is_empty() {
             let requested: Vec<&str> = fix_rules.iter().map(|r| r.name()).collect();
             eprintln!("slopzero: warning: --fix-rules matched 0 verified fix(es) (requested: {})", requested.join(", "));
@@ -467,8 +469,7 @@ fn move_matches_rules(scored: &plan::Scored, reported: &[Reported], filter: &BTr
 
 fn collect_prereqs(
     node_id: usize,
-    dag: &plan::dag::RefactorDag,
-    moves: &[plan::Scored],
+    plan: &plan::Plan,
     reported: &[Reported],
     filter: &BTreeSet<RuleId>,
     chosen: &[usize],
@@ -477,10 +478,10 @@ fn collect_prereqs(
     if chosen.contains(&node_id) {
         return Some(Vec::new());
     }
-    if !visiting.insert(node_id) {
+    if plan.endstate.excluded_for_regression.iter().any(|&(id, _)| id == node_id) || !visiting.insert(node_id) {
         return None;
     }
-    let node = dag.nodes.get(node_id)?;
+    let node = plan.dag.nodes.get(node_id)?;
     if node.conflicts.iter().any(|c| chosen.contains(c) || visiting.contains(c)) {
         visiting.remove(&node_id);
         return None;
@@ -495,7 +496,7 @@ fn collect_prereqs(
                 if chosen.contains(&dep) || term_added.contains(&dep) {
                     continue;
                 }
-                let dep_move = moves.get(dag.nodes[dep].move_index)?;
+                let dep_move = plan.moves.get(plan.dag.nodes[dep].move_index)?;
                 let clears_unrequested =
                     dep_move.clears.iter().any(|&idx| reported.get(idx).is_some_and(|r| !filter.contains(&r.finding.rule)));
                 if clears_unrequested && !move_matches_rules(dep_move, reported, filter) {
@@ -504,7 +505,7 @@ fn collect_prereqs(
                 }
                 let mut sub_chosen = chosen.to_vec();
                 sub_chosen.extend_from_slice(&term_added);
-                let Some(sub) = collect_prereqs(dep, dag, moves, reported, filter, &sub_chosen, visiting) else {
+                let Some(sub) = collect_prereqs(dep, plan, reported, filter, &sub_chosen, visiting) else {
                     ok = false;
                     break;
                 };
@@ -532,41 +533,8 @@ fn collect_prereqs(
     Some(added)
 }
 
-fn compose_patches(base: &Snapshot, patches: &[plan::patch::Patch], ids: &[usize]) -> Result<plan::patch::Patch, plan::patch::Blocker> {
-    if ids.is_empty() {
-        return Ok(plan::patch::Patch::default());
-    }
-    let mut snapshot = base.clone();
-    let mut pending = ids.to_vec();
-    let mut first = true;
-    let mut patch = loop {
-        let (ready, later): (Vec<_>, Vec<_>) =
-            pending.into_iter().partition(|&id| patches[id].files.iter().all(|f| snapshot.text(&f.path) == f.before.as_ref()));
-        if ready.is_empty()
-            && let Some(file) = later.iter().flat_map(|&id| &patches[id].files).find(|f| snapshot.text(&f.path) != f.before.as_ref())
-        {
-            return Err(plan::patch::Blocker::Source(file.path.clone()));
-        }
-        let ops = ready.iter().flat_map(|&id| patches[id].ops.iter().cloned()).collect();
-        let delta = plan::patch::Patch::from_ops(&snapshot, ops)?;
-        if first && later.is_empty() {
-            break delta;
-        }
-        snapshot = delta.apply(&snapshot)?;
-        if later.is_empty() {
-            break plan::patch::Patch::between(base, &snapshot)?;
-        }
-        pending = later;
-        first = false;
-    };
-    for &id in ids {
-        patch.mapping.extend(patches[id].mapping.clone());
-    }
-    patch.ensure_unified();
-    Ok(patch)
-}
-
-fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], filter: &BTreeSet<RuleId>) -> SelectedFixes {
+fn select_fixes(cx: &plan::PlanCx, plan: &plan::Plan, filter: &BTreeSet<RuleId>, raw: Vec<crate::finding::Finding>) -> SelectedFixes {
+    let reported = cx.reported;
     if filter.is_empty() {
         if !plan.endstate.verified_zero_regressions || plan.endstate.patch.files.is_empty() {
             return SelectedFixes {
@@ -598,7 +566,6 @@ fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], fil
     }
 
     let mut chosen: Vec<usize> = Vec::new();
-    let mut composed = plan::patch::Patch::default();
     for node_id in ordered_candidates {
         if chosen.contains(&node_id) {
             continue;
@@ -609,60 +576,13 @@ fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], fil
             continue;
         }
         let mut visiting = BTreeSet::new();
-        let Some(added) = collect_prereqs(node_id, &plan.dag, &plan.moves, reported, filter, &chosen, &mut visiting) else {
+        let Some(added) = collect_prereqs(node_id, plan, reported, filter, &chosen, &mut visiting) else {
             continue;
         };
-        let mut trial = chosen.clone();
-        trial.extend(added);
-        let move_ids: Vec<usize> = trial.iter().map(|&n| plan.dag.nodes[n].move_index).collect();
-        if let Ok(patch) = compose_patches(&program.snapshot, &plan.patches, &move_ids) {
-            let needs_index_proof = move_ids
-                .iter()
-                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-index-policy", .. }));
-            if needs_index_proof && !crate::front::rewrite::index_policy::verify_composed_patch(program, &patch) {
-                continue;
-            }
-            let needs_import_proof = move_ids
-                .iter()
-                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-import-emission", .. }));
-            if needs_import_proof && !crate::front::rewrite::import_emission::verify_composed_patch(program, &patch) {
-                continue;
-            }
-            let needs_response_encoding_proof = move_ids
-                .iter()
-                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-response-encoding", .. }));
-            if needs_response_encoding_proof && !crate::front::rewrite::response_encoding::verify_composed_patch(program, &patch) {
-                continue;
-            }
-            let needs_generated_encoder_proof = move_ids
-                .iter()
-                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-generated-encoder", .. }));
-            if needs_generated_encoder_proof && !crate::front::rewrite::generated_encoder::verify_composed_patch(program, &patch) {
-                continue;
-            }
-            let needs_retry_snapshot_proof = move_ids
-                .iter()
-                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-retry-snapshot", .. }));
-            if needs_retry_snapshot_proof && !crate::front::rewrite::retry_snapshot::verify_composed_patch(program, &patch) {
-                continue;
-            }
-            let needs_issue_path_proof = move_ids
-                .iter()
-                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-issue-path", .. }));
-            if needs_issue_path_proof && !crate::front::rewrite::issue_path::verify_composed_patch(program, &patch) {
-                continue;
-            }
-            let needs_length_unit_proof = move_ids
-                .iter()
-                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-length-unit", .. }));
-            if needs_length_unit_proof && !crate::front::rewrite::length_unit::verify_composed_patch(program, &patch) {
-                continue;
-            }
-            chosen = trial;
-            composed = patch;
-        }
+        chosen.extend(added);
     }
-
+    let (chosen, mut composed) = plan::certify_filtered(plan, cx, raw, &chosen);
+    composed.ensure_unified();
     let (cured, rules) = collect_cured_and_rules(&chosen, plan, reported);
     SelectedFixes { nodes: chosen, patch: composed, cured, rules }
 }
