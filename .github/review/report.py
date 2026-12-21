@@ -1,6 +1,5 @@
 """Turn one slopzero range scan into a PR comment. Never execute code from the PR."""
 
-import base64
 import html
 import json
 import os
@@ -33,7 +32,6 @@ def clean(value):
 
 
 def escape(text):
-    # Backslashes otherwise double in the JSON carried in the REVIEW env var.
     return html.escape(text).replace("@", "&#64;").replace("\\", "&#92;")
 
 
@@ -357,26 +355,14 @@ def resolve_prs(event, repo, api=None):
     return sorted(matches, key=lambda pr: pr["number"])
 
 
-def report_packet(event, report, run, target=None):
-    if target is not None:
-        repo, number, base, head = target["repository"], target["number"], target["base"], target["head"]
-        if (
-            type(number) is not int
-            or number <= 0
-            or report["head"] != head
-            or not is_sha(head)
-            or not is_sha(base)
-        ):
-            raise ValueError("the scan does not match the pull request")
-        body = comment(report, repo, run)
-        return {"repository": repo, "number": number, "base": base, "head": head, "body": body}
-    pr = event["pull_request"]
-    repo = event["repository"]["full_name"]
-    number, base, head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
-    if pr["draft"] or pr["state"] != "open" or pr["base"]["repo"]["full_name"] != repo:
-        raise ValueError("the pull request is not ready")
+def report_packet(target, report, run):
+    repo, number, base, head = target["repository"], target["number"], target["base"], target["head"]
     if (
-        report["head"] != head
+        not isinstance(repo, str)
+        or not repo
+        or type(number) is not int
+        or number <= 0
+        or report["head"] != head
         or not is_sha(head)
         or not is_sha(base)
     ):
@@ -469,10 +455,9 @@ def fetch_and_scan(target, repo, run_id, api=None, run_cmd=subprocess.run):
     Path("slopzero.json").write_bytes(raw)
     report_data = json.loads(raw)
     packet = report_packet(
-        None,
+        {"repository": repo, "number": number, "base": base, "head": head},
         report_data,
         run_id,
-        target={"repository": repo, "number": number, "base": base, "head": head},
     )
     return packet
 
@@ -517,7 +502,7 @@ def publish(event, packet, api=github, target_number=None):
         return
     if "pull_request" in event:
         pr = event["pull_request"]
-        number, expected_base, expected_head = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
+        number, expected_head = pr["number"], pr["head"]["sha"]
         expected_head_repo = None
     elif "workflow_run" in event:
         run = event["workflow_run"] or {}
@@ -528,10 +513,9 @@ def publish(event, packet, api=github, target_number=None):
         if not is_sha(expected_head) or not isinstance(expected_head_repo, str) or not expected_head_repo:
             print("Skipping an outdated review.")
             return
-        number = target_number if target_number is not None else packet.get("number")
-        if type(number) is not int or number <= 0:
-            raise ValueError("the review belongs to another pull request")
-        expected_base = None
+        if type(target_number) is not int or target_number <= 0:
+            raise ValueError("missing pull request target number")
+        number = target_number
     else:
         raise ValueError("unsupported event")
 
@@ -542,10 +526,6 @@ def publish(event, packet, api=github, target_number=None):
         or not is_sha(packet.get("base"))
     ):
         raise ValueError("the review belongs to another pull request")
-    if expected_base is not None and packet.get("base") != expected_base:
-        current_check = api(f"/pulls/{number}")
-        if current_check["base"]["sha"] != packet["base"]:
-            raise ValueError("the review belongs to another pull request")
     body = packet.get("body")
     if not isinstance(body, str) or not body.startswith(MARKER + "\n") or len(body.encode()) > 65536:
         raise ValueError("invalid review comment")
