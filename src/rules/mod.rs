@@ -381,6 +381,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_modules::CONST_ENUM_HAZARD,
     &front::local::constant_binary_expression::RULE,
     &constant_parameter::RULE,
+    &front::local::spec_model::CONTRACT_RULE,
     &front::local::control_flow_as_table::RULE,
     &front::local::pack_react::CONTROLLED_INPUT_WITHOUT_HANDLER,
     &proofs::CRASH_UNSAFE_PERSISTENCE,

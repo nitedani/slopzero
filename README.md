@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer, verified multi-file patcher, and TypeScript model checker. It ships a built-in TypeScript 7.1 type checker, cross-file dataflow and taint provers, whole-program offline proof engines, and [523 rules](docs/rules.md) in one zero-config binary.
+`slopzero` is a pure-Rust static analyzer, verified multi-file patcher, and TypeScript model checker. It ships a built-in TypeScript 7.1 type checker, cross-file dataflow and taint provers, whole-program offline proof engines, and [524 rules](docs/rules.md) in one zero-config binary.
 
 ```sh
 pnpm dlx slopzero
@@ -40,24 +40,29 @@ Fixes cover both local bugs (async, types, safety) and structural refactors such
   <img alt="slopzero Patch view showing edited files, resolved finding count, Download patch and Copy patch controls, and inline syntax-highlighted diffs" src="assets/diff-studio-light.png">
 </picture>
 
-## Native TypeScript model checking (`@invariant` and `*.tla.ts`)
+## Check a function or a sequence of actions
 
-Add `/** @invariant */` (or `@always`, `@eventually`, `@fair`, `@noDeadlock`, `@refines`) at module scope, inside any function (closures, factories, or React `useState` components), or in a dedicated `*.tla.ts` spec, then run `slopzero`. Its parallel Rust BFS and Tarjan-SCC model checker explores up to 1,000,000 reachable states directly on TypeScript (including `async`/`await`, `Promise`, and `setTimeout` interleavings) and prints the shortest counterexample trace.
+Write the caller’s obligation with `@requires` and the result you expect with `@ensures`. Use `@invariant` for a property that must hold after every action.
 
 ```ts
-// Inside any .ts module (or a standalone *.tla.ts spec)
-let balances = { alice: 2, bob: 2 };
+/** @requires cents >= 0
+ *  @ensures \result >= 0 */
+export function fee(cents: number) {
+  return Math.min(cents, 5);
+}
 
-export function transfer(from: "alice" | "bob", to: "alice" | "bob", amount: 1 | 2) {
-  balances[from] -= amount;
-  balances[to] += amount;
+let stock = 2;
+export function sell() {
+  stock--;
 }
 
 /** @invariant */
-function noOverdraft() {
-  return balances.alice >= 0 && balances.bob >= 0;
+function inStock() {
+  return stock >= 0;
 }
 ```
+
+Run `slopzero`. The third sale leaves stock at `-1`. Guard the decrement with `if (stock > 0)`. The [verification guide](docs/verification.md) covers call sites, loops, async actions and standalone `*.tla.ts` models.
 
 ## How slopzero compares
 
@@ -78,4 +83,4 @@ Run `slopzero --init-github` (or copy [.github/workflows/slopzero.yml](.github/w
 
 For coding agents, `slopzero --format html > report.html` generates a shareable report with the full `--format json` payload embedded gzip+base64 inside `<script type="application/gzip+base64" id="slopzero-data-gz">` ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [523 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [524 rules](docs/rules.md) · [Verification](docs/verification.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

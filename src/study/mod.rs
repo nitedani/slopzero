@@ -8,6 +8,7 @@ pub mod chunks;
 pub mod ci;
 pub mod clocks;
 pub mod consumer;
+pub mod contracts;
 pub mod countdown;
 pub mod cursor_skip;
 pub mod cyclic_next_hop;

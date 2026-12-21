@@ -16,6 +16,7 @@ mod closure;
 mod comment_structure;
 mod compact_html;
 mod constant_dial;
+mod contracts;
 mod corpus;
 mod decls;
 mod demand;

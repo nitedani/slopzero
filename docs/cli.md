@@ -55,7 +55,9 @@ The process exits with `0` below the threshold, `1` when a finding reaches it, o
 
 ### Reviewing HTML
 
-Open `report.html` in a browser or embedded viewer to filter by search, priority, rule, or scope, and inspect individual or combined patches. Use **Copy finding for agent** to copy the full path, source and trace. Use **←** and **→** to step between findings and **Esc** to return to the list. **Show all** expands the list. **All diffs** shows the full file-by-file combined diff with per-file `+`/`-` stats, jump list, collapse controls, unified/split layout, and **Copy full patch**.
+Open `report.html` to review one file at a time. When fixes are available, **With patch** opens first. The verified patch appears above the issues in that file. In the embedded view, switch between **Patch** and **Issues**. Choose **All files** to include files without fixes.
+
+Press `j` or `k` to move between files and `/` to search. Use **Split view** or **Unified view** to compare edits. File checkboxes select what **Copy patch** and **Download patch** export. If you select only part of a patch, [check the result](verification.md#review-a-patch) before committing.
 
 ### Reading the report from a program or AI agent
 

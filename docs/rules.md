@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 523 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 524 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 191 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 192 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 43 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -53,6 +53,7 @@ What one file's syntax, scopes and control flow show.
 | `promise-all-partial-resource-leak` | P1 | local | correctness | `Promise.all(...)` allocating resources (files, connections, locks, temp dirs, browsers, servers) whose handles are only closed after `Promise.all` resolves: if any promise rejects, already-resolved resources leak |
 | `raw-url-hash-dom-lookup` | P2 | local | correctness | `document.getElementById(location.hash.slice(1))` passes a percent-encoded URL fragment directly to `getElementById`, failing for any non-ASCII or space-containing element ID |
 | `regexp-unescaped-dynamic-input` | P1 | local | correctness | `new RegExp(...)` interpolating a dynamic string (URL, path, prefix, host, name, key, word, delimiter) into a template or concatenation without escaping regex metacharacters |
+| `contract-violation` | P1 | local | correctness | A concrete input violates a precondition, postcondition, assertion, loop invariant or decreasing measure |
 | `spec-invariant-violation` | P1 | local | correctness | A model-checked TypeScript specification (`*.tla.ts` or `@invariant`/`@always` annotated module) violates an invariant, action property, or throws a runtime error on a reachable counterexample trace |
 | `storage-event-ignores-clear` | P2 | local | correctness | A `storage` event listener only handles `e.key === someKey` and ignores `e.key === null`, which browsers dispatch when another tab calls `localStorage.clear()` or `sessionStorage.clear()` |
 | `unhandled-child-stdin-error` | P1 | local | correctness | Writing to a spawned child process's `stdin` (`child.stdin.write(...)`) without attaching an `'error'` listener to `child.stdin`: if the child exits early, EPIPE emits an unhandled error event and crashes Node |

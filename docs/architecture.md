@@ -29,6 +29,14 @@ The front end turns each function into a [flow body](../src/model/flow.rs) of op
 
 The [proof engines](../src/study/) share four ways to follow a call. They trace [text](../src/study/word_flow.rs), [values](../src/study/value_flow.rs), [shared objects](../src/study/heap_flow.rs) and [event order](../src/study/order_flow.rs). Each uses the same [call targets](../src/flow/observe.rs) and flow bodies without parsing the source again. For example, the [UTF-8 check](../src/study/chunks.rs) follows a chunk into a decoding helper, then tests where a split can corrupt a character.
 
+## How contracts are checked
+
+The [specification reader](../src/front/local/spec_model.rs) reads the annotations and links calls to their definitions. The [contract checker](../src/study/contracts.rs) follows branches under the function’s preconditions. For example, a branch that charges shipping at totals up to 50 and a contract promising free shipping from 50 overlap at exactly 50.
+
+The checker uses rational elimination to find inputs in that overlap. It replays candidates with concrete values before reporting a violation. It also tries values near literals for operations outside linear arithmetic. Unsupported expressions and search limits can leave a path unchecked.
+
+For properties that span calls, the [model checker](../src/study/model_check.rs) explores reachable states and searches for cycles that prevent progress. See [Verification](verification.md) for examples of both checks.
+
 ## What changed on a branch?
 
 A [diff scan](cli.md#review-a-change) analyzes both snapshots using the base configuration and allowlist. It can catch a new failure in an unchanged function when a caller changes elsewhere.
