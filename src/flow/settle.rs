@@ -8,7 +8,7 @@ use super::protocol::{
     Edge, Leave, Walk, aliases, bypassed, callee_name, callee_slot, captured, closure_id, def, def_op, edge_block, finding, functions,
     global, index, method, name, quoted, reaching, returned, root, skips, step, target, walk,
 };
-use crate::model::{BlockId, CalleeRef, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Program, PromiseFact, Slot};
+use crate::model::{BlockId, CalleeRef, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Program, PromiseFact, Slot, Term};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Methods whose callback runs after the current tick.
@@ -40,12 +40,36 @@ fn closure_reads(cx: &Cx, local: Local, owner: usize, locals: &BTreeSet<Local>) 
     })
 }
 
+/// Whether the closure in `local` is called, handed over, stored, returned or captured, rather than only copied
+/// between variables: an unused one holds a resolver without ever using it.
+fn closure_used(cx: &Cx, local: Local) -> bool {
+    let names = aliases(cx, local);
+    if captured(cx, &names) {
+        return true;
+    }
+    // A call by the function's own name reaches it without reading the local.
+    let id = closure_id(cx, local);
+    let called = id.is_some()
+        && (0..cx.body.ops.len() as u32).any(|at| {
+            matches!(cx.body.ops[at as usize], Op::Call { .. })
+                && matches!(resolve(cx, at), Target::Function { id: f, .. } if Some(f) == id)
+        });
+    let ops = called
+        || cx.body.ops.iter().any(|op| !matches!(op, Op::Copy { .. } | Op::Assert { .. }) && op.uses().iter().any(|l| names.contains(l)));
+    ops || cx.body.blocks.iter().any(|block| match block.term {
+        Term::Return(Some(value)) | Term::Throw(value) => names.contains(&value),
+        Term::Branch { on, .. } => names.contains(&on),
+        _ => false,
+    })
+}
+
 /// What settles the executor's promise along a path: a call of a resolver, or handing one over.
 fn settles_or_delegates(cx: &Cx, at: u32, resolvers: &BTreeSet<Local>) -> bool {
     let op = &cx.body.ops[at as usize];
     match op {
         Op::Call { callee: CalleeRef::Value(v), .. } if resolvers.contains(v) => true,
-        Op::Closure { to, .. } => closure_reads(cx, *to, index(cx), resolvers),
+        // A closure nothing ever reads is never called, handed over or stored: it settles nothing.
+        Op::Closure { to, .. } => closure_used(cx, *to) && closure_reads(cx, *to, index(cx), resolvers),
         Op::Copy { .. } | Op::Assert { .. } => false,
         op => op.uses().iter().any(|l| resolvers.contains(l)),
     }
@@ -71,11 +95,11 @@ impl Walk for Executor<'_> {
             *pending = false;
         }
     }
-    fn leave(&mut self, cx: &Cx, leave: Leave, pending: &bool) {
-        // A throw inside an executor rejects the promise; only a return can leave it pending.
-        if let Leave::Return { block, value } = leave
+    fn leave(&mut self, _cx: &Cx, leave: Leave, pending: &bool) {
+        // A throw inside an executor rejects the promise; only a return can leave it pending. The executor's
+        // return value is dropped, so returning a resolver settles nothing.
+        if let Leave::Return { block, .. } = leave
             && *pending
-            && !value.is_some_and(|v| self.resolvers.contains(&root(cx, v)))
         {
             self.open = Some(self.open.map_or(block, |b| b.min(block)));
         }

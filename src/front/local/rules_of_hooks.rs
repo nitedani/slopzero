@@ -1,7 +1,12 @@
 //! A React hook called where it may not run on every render, or outside a component or hook:
 //! React matches hook state by call order, so the order must be the same each time. A hook is a
 //! `use*` call, unless it resolves to a function of the program that calls no hook; a helper of the
-//! program that calls a hook counts as one when a component calls it conditionally.
+//! program that calls a hook counts as one when a component calls it conditionally. Outside a
+//! component, only a callee whose every return follows a hook call breaks the rules at the call: one
+//! that calls its hooks conditionally (a function that also runs inside a framework hook) is
+//! reported once, where it calls them.
+
+use std::cell::RefCell;
 
 use crate::finding::{Finding, Span};
 use crate::flow::interp;
@@ -28,6 +33,7 @@ pub static RULE: Rule = Rule {
 const WRAPPERS: &[&str] = &["memo", "forwardRef", "observer"];
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
+    let always = Always { program, memo: RefCell::new(vec![None; program.calls.functions.len()]) };
     for id in 0..program.calls.functions.len() {
         let (file, _) = program.calls.functions[id];
         let facts = &program.files[file];
@@ -45,6 +51,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         for (at, op) in cx.body.ops.iter().enumerate() {
             let Op::Call { callee: CalleeRef::Site(site), .. } = op else { continue };
             let Some((hook, helper)) = hook(program, id, *site as usize) else { continue };
+            let calls_hook = always.call(id, *site as usize);
             let span = cx.body.spans[at];
             let message = if top {
                 match skippable(cx.body, at as u32, span) {
@@ -54,7 +61,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                     Some(place) => format!("`{hook}` is called {place}, so it may not run on every render"),
                     None => continue,
                 }
-            } else if helper {
+            } else if helper || !calls_hook {
                 continue;
             } else if function.inline {
                 format!("`{hook}` is called inside a callback; call it at the top level of the component or hook")
@@ -80,6 +87,67 @@ fn hook(program: &Program, id: FunctionId, site: usize) -> Option<(&str, bool)> 
         return (!proved(false)).then_some((call.name.as_str(), false));
     }
     proved(true).then_some((call.name.as_str(), true))
+}
+
+/// Whether a function calls a hook on every path that returns: some hook call stands between its
+/// entry and each `return`.
+struct Always<'p> {
+    program: &'p Program,
+    memo: RefCell<Vec<Option<bool>>>,
+}
+
+impl Always<'_> {
+    /// Whether the call at `site` of function `id` runs a hook every time it returns.
+    fn call(&self, id: FunctionId, site: usize) -> bool {
+        if hook(self.program, id, site).is_none() {
+            return false;
+        }
+        let target = self.program.calls.targets[id][site].filter(|t| self.program.summaries[*t].trust == Trust::Exact);
+        target.is_none_or(|t| self.function(t))
+    }
+
+    fn function(&self, id: FunctionId) -> bool {
+        if let Some(known) = self.memo.borrow()[id] {
+            return known;
+        }
+        // A function that reaches itself is not proved to call a hook before returning.
+        self.memo.borrow_mut()[id] = Some(false);
+        let answer = self.computed(id);
+        self.memo.borrow_mut()[id] = Some(answer);
+        answer
+    }
+
+    fn computed(&self, id: FunctionId) -> bool {
+        let Some(cx) = interp::Cx::new(self.program, &self.program.summaries, id) else { return false };
+        let body = cx.body;
+        if body.opaque || body.blocks.is_empty() {
+            return false;
+        }
+        let calls: Vec<bool> = body
+            .blocks
+            .iter()
+            .map(|block| {
+                block.ops.clone().any(
+                    |at| matches!(&body.ops[at as usize], Op::Call { callee: CalleeRef::Site(site), .. } if self.call(id, *site as usize)),
+                )
+            })
+            .collect();
+        if !calls.contains(&true) {
+            return false;
+        }
+        let mut seen = vec![false; body.blocks.len()];
+        let mut stack = vec![0usize];
+        while let Some(b) = stack.pop() {
+            if calls[b] || std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            if let Term::Return(_) = body.blocks[b].term {
+                return false;
+            }
+            stack.extend(body.successors(b as u32).map(|s| s as usize));
+        }
+        true
+    }
 }
 
 /// Where the call at `ops[at]` may be skipped: some path from the function's entry to a `return`

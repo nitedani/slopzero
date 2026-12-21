@@ -268,6 +268,18 @@ fn persistent(tr: &Trace, v: Slot) -> Option<(String, QueueTopology)> {
     }
 }
 
+/// `queue[i] = queue[j].subarray(n)` shrinks a chunk the queue already holds: the same backing store stays
+/// in the same queue, so it is a head trim of one FIFO and demultiplexes nothing.
+fn narrows_own_element(tr: &Trace, queue: Slot, payload: Slot) -> bool {
+    let Kind::Call(i) = tr.values[payload] else { return false };
+    let call = &tr.calls[i];
+    if !matches!(call.name, "subarray" | "slice") {
+        return false;
+    }
+    let Kind::Index(source, _) = tr.values[call.receiver] else { return false };
+    source == queue || persistent(tr, source).zip(persistent(tr, queue)).is_some_and(|(a, b)| a.0 == b.0)
+}
+
 fn retained(tr: &Trace, values: &[Option<Bytes>], v: Slot) -> Option<Bytes> {
     let mut pending = vec![v];
     let mut seen = BTreeSet::new();
@@ -369,7 +381,9 @@ fn extract_program(p: &Program) -> Vec<BufferRetentionIr> {
             }
         }
         for w in &tr.writes {
-            if let Kind::Index(queue, _) = tr.values[w.cell] {
+            if let Kind::Index(queue, _) = tr.values[w.cell]
+                && !narrows_own_element(&tr, queue, w.value)
+            {
                 record(w.at, queue, w.value, true);
             }
         }

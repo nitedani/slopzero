@@ -85,7 +85,7 @@ pub static DEFENSIVE_OPTIONAL_CHAIN_AFTER_ASSERT: Rule = Rule {
 
 pub static SPREAD_CONCAT_THEN_ITERATE: Rule = Rule {
     id: "spread-concat-then-iterate",
-    summary: "`[...a, ...b].filter/some/find/every/forEach(...)` allocates a throwaway concatenated array copy just to iterate",
+    summary: "`[...a, ...b].filter/some/find/every/forEach(...)` inside a loop allocates a throwaway concatenated array copy on every pass just to iterate",
     help: "iterate each source directly or extract a zero-allocation helper instead of copying both arrays first",
     profile: None,
     priority: Priority::P3,
@@ -388,6 +388,35 @@ fn check_date_utc_two_digit_year(cx: &Cx, out: &mut Vec<Finding>) {
 
 const ITERATING_ARRAY_METHODS: &[&str] = &["filter", "some", "find", "every", "forEach", "findIndex"];
 
+/// Whether `node` runs once per iteration of a loop or of an array method's callback, inside the
+/// function it is written in.
+fn runs_repeatedly(cx: &Cx, node: oxc_semantic::NodeId) -> bool {
+    for (id, kind) in cx.ancestors(node) {
+        match kind {
+            AstKind::ForStatement(_)
+            | AstKind::ForInStatement(_)
+            | AstKind::ForOfStatement(_)
+            | AstKind::WhileStatement(_)
+            | AstKind::DoWhileStatement(_) => {
+                return true;
+            }
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                let span = kind.span();
+                return matches!(cx.parent(id).1, AstKind::CallExpression(call)
+                    if call.callee.span() != span
+                        && matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+                            if CALLBACK_ITERATORS.contains(&m.property.name.as_str())));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Array methods that call their callback once per element.
+const CALLBACK_ITERATORS: &[&str] =
+    &["map", "forEach", "filter", "flatMap", "reduce", "reduceRight", "some", "every", "find", "findIndex", "findLast", "findLastIndex"];
+
 fn check_spread_concat_then_iterate(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
@@ -401,7 +430,7 @@ fn check_spread_concat_then_iterate(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let Expression::ArrayExpression(arr) = callee.object.get_inner_expression() else { continue };
         let spreads = arr.elements.iter().filter(|el| matches!(el, ArrayExpressionElement::SpreadElement(_))).count();
-        if spreads >= 2 {
+        if spreads >= 2 && runs_repeatedly(cx, node.id()) {
             out.push(cx.finding(
                 &SPREAD_CONCAT_THEN_ITERATE,
                 node.id(),
@@ -1026,6 +1055,51 @@ fn body_has_size_cap(cx: &Cx, body_span: oxc_span::Span, body_text: &str) -> boo
     false
 }
 
+/// Classes whose instances are streams of bytes from outside the process.
+const STREAM_CLASSES: &[&str] = &[
+    "Readable",
+    "Duplex",
+    "Transform",
+    "PassThrough",
+    "Socket",
+    "TLSSocket",
+    "IncomingMessage",
+    "Request",
+    "Response",
+    "ReadableStream",
+    "WebSocket",
+];
+
+/// The iterable is what a builder this function made with `new` yields (`generator.write()` of a
+/// `const generator = new Changelog()`), not a stream a peer or the file system feeds.
+fn produced_in_process(cx: &Cx, right: &Expression) -> bool {
+    let mut root = right.get_inner_expression();
+    loop {
+        root = match root {
+            Expression::CallExpression(call) => call.callee.get_inner_expression(),
+            Expression::StaticMemberExpression(member) => member.object.get_inner_expression(),
+            _ => break,
+        };
+    }
+    let built = match root {
+        Expression::NewExpression(new) => Some(new),
+        Expression::Identifier(id) => {
+            let symbol = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id());
+            symbol.and_then(|symbol| match cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(symbol)) {
+                AstKind::VariableDeclarator(d) => match d.init.as_ref().map(Expression::get_inner_expression) {
+                    Some(Expression::NewExpression(new)) => Some(new),
+                    _ => None,
+                },
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    built.is_some_and(
+        |new| matches!(new.callee.get_inner_expression(), Expression::Identifier(class) if !STREAM_CLASSES.contains(&class.name.as_str())),
+    )
+}
+
 fn is_bounded_event_or_stdin(cx: &Cx, right: &Expression, body_span: oxc_span::Span) -> bool {
     let text = cx.text();
     let rspan = right.span();
@@ -1085,7 +1159,7 @@ fn check_unbounded_stream_buffer(cx: &Cx, out: &mut Vec<Finding>) {
                 };
                 let Some(chunk_name) = chunk_name else { continue };
                 let body_span = f.body.span();
-                if is_bounded_event_or_stdin(cx, &f.right, body_span) {
+                if is_bounded_event_or_stdin(cx, &f.right, body_span) || produced_in_process(cx, &f.right) {
                     continue;
                 }
                 let body_text = &text[body_span.start as usize..body_span.end as usize];
@@ -1445,6 +1519,47 @@ fn is_raw_content_type_ident(cx: &Cx, expr: &Expression) -> bool {
     is_direct_content_type_expr(init)
 }
 
+/// Whether the headers spread here are the caller's: they come from a parameter or from `this`, not
+/// from a literal this code wrote or a constant it imports. `visited` holds the bindings being followed.
+fn comes_from_caller(cx: &Cx, expr: &Expression, visited: &mut Vec<oxc_semantic::SymbolId>) -> bool {
+    match expr.get_inner_expression() {
+        Expression::ThisExpression(_) => true,
+        Expression::Identifier(id) => {
+            let Some(symbol) = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id()) else {
+                return false;
+            };
+            if super::is_parameter(cx, symbol) {
+                return true;
+            }
+            if visited.contains(&symbol) {
+                return false;
+            }
+            visited.push(symbol);
+            let decl = cx.semantic.scoping().symbol_declaration(symbol);
+            let derived = matches!(cx.semantic.nodes().kind(decl), AstKind::VariableDeclarator(d)
+                if d.init.as_ref().is_some_and(|init| comes_from_caller(cx, init, visited)));
+            visited.pop();
+            derived
+        }
+        Expression::StaticMemberExpression(m) => comes_from_caller(cx, &m.object, visited),
+        Expression::ComputedMemberExpression(m) => comes_from_caller(cx, &m.object, visited),
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::StaticMemberExpression(m) => comes_from_caller(cx, &m.object, visited),
+            ChainElement::ComputedMemberExpression(m) => comes_from_caller(cx, &m.object, visited),
+            _ => false,
+        },
+        Expression::LogicalExpression(l) => comes_from_caller(cx, &l.left, visited) || comes_from_caller(cx, &l.right, visited),
+        Expression::ConditionalExpression(c) => {
+            comes_from_caller(cx, &c.consequent, visited) || comes_from_caller(cx, &c.alternate, visited)
+        }
+        Expression::ObjectExpression(o) => {
+            o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(sp) if comes_from_caller(cx, &sp.argument, visited)))
+        }
+        Expression::CallExpression(c) => c.arguments.iter().any(|a| a.as_expression().is_some_and(|e| comes_from_caller(cx, e, visited))),
+        _ => false,
+    }
+}
+
 fn check_http_header_case_or_media_type(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
@@ -1461,12 +1576,9 @@ fn check_http_header_case_or_media_type(cx: &Cx, out: &mut Vec<Finding>) {
                 let has_caller_header_spread = obj.properties.iter().any(|p| {
                     let ObjectPropertyKind::SpreadProperty(sp) = p else { return false };
                     let inner = sp.argument.get_inner_expression();
-                    if matches!(inner, Expression::ConditionalExpression(_) | Expression::ObjectExpression(_)) {
-                        return false;
-                    }
                     let s = inner.span();
                     let raw = &text[s.start as usize..s.end as usize];
-                    raw.to_ascii_lowercase().contains("header")
+                    raw.to_ascii_lowercase().contains("header") && comes_from_caller(cx, inner, &mut Vec::new())
                 });
                 if !has_caller_header_spread {
                     continue;
@@ -2018,8 +2130,10 @@ export function connect(redisUrl: string) {
 export function utc(y: number, m: number, d: number) {
   return new Date(Date.UTC(y, m, d))
 }
-export function findPassing(a: number[], b: number[]) {
-  return [...a, ...b].filter((x) => x > 0)
+export function findPassing(groups: number[][], b: number[]) {
+  const out: number[][] = []
+  for (const a of groups) out.push([...a, ...b].filter((x) => x > 0))
+  return out
 }
 export function readVal(x: { v: number } | null, assert: (v: unknown) => asserts v) {
   assert(x)
@@ -2105,6 +2219,9 @@ export function perEnv<State>(initial: (env: object) => State) {
 import path from 'node:path'
 export function safeConnect(redisUrl: string) {
   throw new Error(`Cannot connect to ${new URL(redisUrl).hostname}`)
+}
+export function passingOnce(a: number[], b: number[]) {
+  return [...a, ...b].filter((x) => x > 0)
 }
 export function safeUtc(y: number, m: number, d: number) {
   const dt = new Date(Date.UTC(y, m, d))
@@ -2206,6 +2323,7 @@ export function safeCallableCache(key: object, build: (k: object) => (x: number)
         assert!(!found.iter().any(|r| r == "date-utc-two-digit-year"), "{found:?}");
         assert!(!found.iter().any(|r| r == "async-read-before-await"), "{found:?}");
         assert!(!found.iter().any(|r| r == "fanout-shared-mutable-payload"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "spread-concat-then-iterate"), "{found:?}");
         assert!(!found.iter().any(|r| r == "unbounded-stream-buffer"), "{found:?}");
         assert!(!found.iter().any(|r| r == "shallow-clone-nested-mutable"), "{found:?}");
         assert!(!found.iter().any(|r| r == "hardcoded-posix-path-split"), "{found:?}");

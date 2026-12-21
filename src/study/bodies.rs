@@ -334,6 +334,10 @@ impl<'a, 'p> Response<'a, 'p> {
             Kind::Call(i) if t.events[i].call()?.name == "isNaN" && self.depends(v, &self.lengths) => Some(false),
             Kind::Binary(op, a, b) => {
                 if self.depends(v, &self.lengths) || self.depends(v, &self.reads) {
+                    // Comparing against zero is an emptiness or index test (`indexOf(..) >= 0`), not a size limit.
+                    if t.number(a).is_some_and(|n| n <= 0.) || t.number(b).is_some_and(|n| n <= 0.) {
+                        return None;
+                    }
                     let exceeded =
                         if self.depends(v, &self.lengths) { ending == Ending::OversizeHeader } else { ending == Ending::OversizeChunk };
                     let left = self.depends(a, &self.lengths) || self.depends(a, &self.reads);
@@ -482,7 +486,26 @@ impl<'a, 'p> Response<'a, 'p> {
             };
             best = Some(best.map_or((release, i), |previous| std::cmp::min(previous, (release, i))));
         }
-        best.unwrap_or((Release::Opaque, fetch_idx))
+        // Every path looped: this ending cannot occur in the code (a read loop with no size check never sees an oversize
+        // chunk), so it places no obligation on the body. No path at all means the lifecycle is genuinely unresolved.
+        best.unwrap_or((if seen.is_empty() { Release::Opaque } else { Release::Drained }, fetch_idx))
+    }
+
+    /// Whether the code can go round again to the `fetch` after its response: a redirect is followed only by such a loop.
+    fn refetches(&self, paths: &Paths) -> bool {
+        let Some(fetch) = self.fetch else { return false };
+        let target = paths.at(fetch);
+        let mut seen = BTreeSet::new();
+        let mut todo = paths.next(target, None);
+        while let Some(cursor) = todo.pop() {
+            if cursor == target {
+                return true;
+            }
+            if seen.insert(cursor) {
+                todo.extend(paths.next(cursor, None));
+            }
+        }
+        false
     }
 
     fn contract(&self, paths: &Paths) -> (Contract, BTreeMap<Option<Ending>, StudySite>) {
@@ -520,7 +543,13 @@ impl<'a, 'p> Response<'a, 'p> {
             sites.insert(ending, t.events[i].site(t.p, "response ownership"));
             action
         };
-        let redirect = redirect.then(|| classify(None));
+        // A status check beside a `location` read is a redirect hop only when the code goes round again
+        // to fetch the target; a probe that stops at the first response is a response with a status.
+        let mut redirect = redirect.then(|| classify(None));
+        if redirect.is_some() && !self.refetches(paths) {
+            redirect = None;
+            endings.insert(Ending::NonOkStatus);
+        }
         let endings = endings.into_iter().map(|end| (end, classify(Some(end)))).collect();
         (Contract { redirect, endings }, sites)
     }

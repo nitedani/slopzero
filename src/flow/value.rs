@@ -1448,11 +1448,18 @@ impl<'p> ValueDomain<'p> {
                 v.tag = TyTag::Array;
             }
             Named::Namespace("Number", "isNaN") | Named::Global("isNaN") if !holds => v.num.nan = NONE,
+            // A finite integer is a number, so it is not nullish; it can still be `0`.
             Named::Namespace("Number", "isInteger" | "isSafeInteger") if holds => {
-                v.clear_falsy();
+                v.clear_absent();
+                v.num.nan = NONE;
                 v.num.int = true;
             }
-            Named::Namespace("Number", "isFinite") | Named::Global("isFinite") if holds => v.clear_falsy(),
+            Named::Namespace("Number", "isFinite") if holds => {
+                v.clear_absent();
+                v.num.nan = NONE;
+            }
+            // The global `isFinite` coerces: `isFinite(null)` and `isFinite(0)` hold.
+            Named::Global("isFinite") if holds => v.num.nan = NONE,
             Named::Method("startsWith", _) if holds => {
                 if let Op::Call { args, .. } = op
                     && let Some(prefix) = args.first()
@@ -1656,6 +1663,16 @@ impl<'p> ValueDomain<'p> {
                 && oracle(cx, cx.body.spans[v.absent as usize]).is_some_and(OracleType::nullable)
                 && self.narrowed_receiver(cx, span, base)
             {
+                return;
+            }
+            // Under `noUncheckedIndexedAccess` the checker types an element read as possibly `undefined`
+            // until a test of that same element narrows it away.
+            if oracle(cx, cx.body.spans[v.absent as usize]).is_some_and(|t| {
+                t.config.no_unchecked_indexed_access && t.config.strict_null_checks && !t.nullable() && !t.is_any && !t.is_unknown
+            }) && matches!(
+                cx.defs[base as usize].map(|i| &cx.body.ops[i as usize]),
+                Some(Op::Load { key: Key::Index(_) | Key::Dynamic(_), .. })
+            ) {
                 return;
             }
             let source = self.snippet(Self::witness_span(cx, v.absent));

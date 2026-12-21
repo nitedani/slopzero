@@ -352,7 +352,10 @@ impl<'p> Trace<'p> {
             };
             if let Some(id) = target {
                 let inputs: Vec<_> = args.iter().map(|a| locals[a.value as usize]).collect();
-                return self.visit(Body::Function(id), &inputs, caller.or(Some(site)));
+                // A callee that is handed chunks is anchored where its caller holds them. One that is handed none
+                // (`tailer.pull()`) reads and decodes on its own, so its defect belongs at its own decode site.
+                let handed = inputs.iter().any(|fact| matches!(fact, Fact::Bytes { .. } | Fact::Decoder(..) | Fact::Text(_)));
+                return self.visit(Body::Function(id), &inputs, if handed { caller.or(Some(site)) } else { caller });
             }
         }
 

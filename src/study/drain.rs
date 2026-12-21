@@ -676,8 +676,15 @@ fn stream(t: &Trace, sink: Value) -> bool {
             return true;
         }
     }
+    // `end`, `destroy` and `flush` are on many non-stream objects: a property of another object (`this.io`,
+    // `options.out`) or a parameter declared as some other type (`CliIo { write(line: string): void; end(): void }`,
+    // whose `write` has no backpressure signal) needs evidence only a writable has.
+    let declared_other = matches!(t.values[sink], Kind::Binding(id, local)
+        if t.p.function(id).params.get(local as usize).is_some_and(|param| param.type_text.is_some()));
+    let weak = !declared_other && !matches!(t.values[sink], Kind::Field(..));
     t.calls(0..t.events.len()).any(|(_, c)| {
-        c.receiver == Some(sink) && matches!(c.name, "end" | "writeHead" | "destroy" | "cork" | "uncork" | "pipe" | "flush")
+        c.receiver == Some(sink)
+            && (matches!(c.name, "writeHead" | "cork" | "uncork" | "pipe") || weak && matches!(c.name, "end" | "destroy" | "flush"))
             || c.args.iter().any(|&v| matches!(t.values[t.resolve(v)], Kind::Text("drain")))
                 && (c.receiver == Some(sink) || c.args.first().is_some_and(|&a| t.same(a, sink)))
     }) || t.values.iter().any(|kind| matches!(kind,Kind::Field(base,"writableNeedDrain") if *base==sink))

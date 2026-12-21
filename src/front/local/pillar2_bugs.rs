@@ -572,10 +572,8 @@ fn raw_has_lost_regex_escape(raw: &str) -> bool {
     false
 }
 
-fn is_escaped_regex_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
-    if depth > 3 {
-        return false;
-    }
+/// `visited` holds the bindings being followed: a binding that leads back to itself is not an escaper.
+fn is_escaped_regex_expr(cx: &Cx, expr: &Expression, visited: &mut Vec<SymbolId>) -> bool {
     let inner = expr.get_inner_expression();
     match inner {
         Expression::CallExpression(call) => {
@@ -601,7 +599,7 @@ fn is_escaped_regex_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
                 {
                     return true;
                 }
-                return is_escaped_regex_expr(cx, &m.object, depth + 1);
+                return is_escaped_regex_expr(cx, &m.object, visited);
             }
             false
         }
@@ -609,31 +607,32 @@ fn is_escaped_regex_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
             if super::words(id.name.as_str()).iter().any(|w| ESCAPED_HINT_WORDS.contains(&w.as_str())) {
                 return true;
             }
-            symbol_of(cx, inner).and_then(|sym| local_initializer(cx, sym)).is_some_and(|init| is_escaped_regex_expr(cx, init, depth + 1))
+            let Some(sym) = symbol_of(cx, inner).filter(|sym| !visited.contains(sym)) else { return false };
+            visited.push(sym);
+            let escaped = local_initializer(cx, sym).is_some_and(|init| is_escaped_regex_expr(cx, init, visited));
+            visited.pop();
+            escaped
         }
         Expression::StaticMemberExpression(m) => {
             super::words(m.property.name.as_str()).iter().any(|w| ESCAPED_HINT_WORDS.contains(&w.as_str()))
-                || is_escaped_regex_expr(cx, &m.object, depth + 1)
+                || is_escaped_regex_expr(cx, &m.object, visited)
         }
         Expression::TemplateLiteral(t) => {
-            t.expressions.iter().all(|e| is_const_literal_or_regex_binding(cx, e, depth + 1) || is_escaped_regex_expr(cx, e, depth + 1))
+            t.expressions.iter().all(|e| is_const_literal_or_regex_binding(cx, e, visited) || is_escaped_regex_expr(cx, e, visited))
         }
         Expression::ConditionalExpression(c) => {
-            (is_const_literal_or_regex_binding(cx, &c.consequent, depth + 1) || is_escaped_regex_expr(cx, &c.consequent, depth + 1))
-                && (is_const_literal_or_regex_binding(cx, &c.alternate, depth + 1) || is_escaped_regex_expr(cx, &c.alternate, depth + 1))
+            (is_const_literal_or_regex_binding(cx, &c.consequent, visited) || is_escaped_regex_expr(cx, &c.consequent, visited))
+                && (is_const_literal_or_regex_binding(cx, &c.alternate, visited) || is_escaped_regex_expr(cx, &c.alternate, visited))
         }
         Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
-            (is_const_literal_or_regex_binding(cx, &b.left, depth + 1) || is_escaped_regex_expr(cx, &b.left, depth + 1))
-                && (is_const_literal_or_regex_binding(cx, &b.right, depth + 1) || is_escaped_regex_expr(cx, &b.right, depth + 1))
+            (is_const_literal_or_regex_binding(cx, &b.left, visited) || is_escaped_regex_expr(cx, &b.left, visited))
+                && (is_const_literal_or_regex_binding(cx, &b.right, visited) || is_escaped_regex_expr(cx, &b.right, visited))
         }
         _ => false,
     }
 }
 
-fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> bool {
-    if depth > 6 {
-        return false;
-    }
+fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, visited: &mut Vec<SymbolId>) -> bool {
     let inner = expr.get_inner_expression();
     match inner {
         Expression::StringLiteral(_)
@@ -642,48 +641,49 @@ fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> b
         | Expression::BigIntLiteral(_)
         | Expression::RegExpLiteral(_) => true,
         Expression::ConditionalExpression(c) => {
-            is_const_literal_or_regex_binding(cx, &c.consequent, depth + 1)
-                && is_const_literal_or_regex_binding(cx, &c.alternate, depth + 1)
+            is_const_literal_or_regex_binding(cx, &c.consequent, visited) && is_const_literal_or_regex_binding(cx, &c.alternate, visited)
         }
-        Expression::TemplateLiteral(t) => t.expressions.iter().all(|e| is_const_literal_or_regex_binding(cx, e, depth + 1)),
+        Expression::TemplateLiteral(t) => t.expressions.iter().all(|e| is_const_literal_or_regex_binding(cx, e, visited)),
         Expression::NewExpression(n) => super::callee_name(&n.callee) == Some("RegExp"),
         Expression::StaticMemberExpression(m) => m.property.name == "source",
         Expression::Identifier(_) => {
-            let Some(sym) = symbol_of(cx, inner) else { return false };
-            let decl = cx.semantic.scoping().symbol_declaration(sym);
-            let parent_id = cx.semantic.nodes().parent_id(decl);
-            let is_const = matches!(
-                cx.semantic.nodes().kind(parent_id),
-                AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
-            );
-            if is_const && local_initializer(cx, sym).is_some_and(|init| is_const_literal_or_regex_binding(cx, init, depth + 1)) {
-                return true;
-            }
-            if has_safe_literal_union_type(cx, decl, 0) {
-                return true;
-            }
-            if is_const_private_fn_param(cx, decl, depth + 1) {
-                return true;
-            }
-            // `for (const field of ['description', 'keywords'])` iterates over fixed literal constants.
-            if let AstKind::ForOfStatement(for_of) = cx.semantic.nodes().parent_kind(parent_id)
-                && let Expression::ArrayExpression(arr) = for_of.right.get_inner_expression()
-                && !arr.elements.is_empty()
-                && arr.elements.iter().all(|el| {
-                    el.as_expression().is_some_and(|e| match e.get_inner_expression() {
-                        Expression::StringLiteral(s) => {
-                            s.value.as_str().is_some_and(|v| !v.bytes().any(|b| b".*+?^${}()|[]\\".contains(&b)))
-                        }
-                        _ => false,
-                    })
-                })
-            {
-                return true;
-            }
-            false
+            let Some(sym) = symbol_of(cx, inner).filter(|sym| !visited.contains(sym)) else { return false };
+            visited.push(sym);
+            let bound = const_binding(cx, sym, visited);
+            visited.pop();
+            bound
         }
         _ => false,
     }
+}
+
+fn const_binding(cx: &Cx, sym: SymbolId, visited: &mut Vec<SymbolId>) -> bool {
+    let decl = cx.semantic.scoping().symbol_declaration(sym);
+    let parent_id = cx.semantic.nodes().parent_id(decl);
+    let is_const = matches!(
+        cx.semantic.nodes().kind(parent_id),
+        AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+    );
+    if is_const && local_initializer(cx, sym).is_some_and(|init| is_const_literal_or_regex_binding(cx, init, visited)) {
+        return true;
+    }
+    if has_safe_literal_union_type(cx, decl, 0) || is_const_private_fn_param(cx, decl, visited) {
+        return true;
+    }
+    // `for (const field of ['description', 'keywords'])` iterates over fixed literal constants.
+    if let AstKind::ForOfStatement(for_of) = cx.semantic.nodes().parent_kind(parent_id)
+        && let Expression::ArrayExpression(arr) = for_of.right.get_inner_expression()
+        && !arr.elements.is_empty()
+        && arr.elements.iter().all(|el| {
+            el.as_expression().is_some_and(|e| match e.get_inner_expression() {
+                Expression::StringLiteral(s) => s.value.as_str().is_some_and(|v| !v.bytes().any(|b| b".*+?^${}()|[]\\".contains(&b))),
+                _ => false,
+            })
+        })
+    {
+        return true;
+    }
+    false
 }
 
 fn is_safe_literal_ts_type(cx: &Cx, ty: &oxc_ast::ast::TSType, depth: usize) -> bool {
@@ -727,10 +727,7 @@ fn is_safe_literal_ts_type(cx: &Cx, ty: &oxc_ast::ast::TSType, depth: usize) -> 
 
 /// Returns true if `decl` is a parameter of a private local function/closure whose every call site
 /// in this file passes a constant literal or already-escaped expression at that parameter position.
-fn is_const_private_fn_param(cx: &Cx, decl: NodeId, depth: u8) -> bool {
-    if depth > 6 {
-        return false;
-    }
+fn is_const_private_fn_param(cx: &Cx, decl: NodeId, visited: &mut Vec<SymbolId>) -> bool {
     let nodes = cx.semantic.nodes();
     let param_node = match nodes.kind(decl) {
         AstKind::FormalParameter(_) => decl,
@@ -776,7 +773,7 @@ fn is_const_private_fn_param(cx: &Cx, decl: NodeId, depth: u8) -> bool {
             return false;
         }
         let Some(arg) = call.arguments.get(param_idx).and_then(Argument::as_expression) else { return false };
-        if !(is_const_literal_or_regex_binding(cx, arg, depth + 1) || is_escaped_regex_expr(cx, arg, depth + 1)) {
+        if !(is_const_literal_or_regex_binding(cx, arg, visited) || is_escaped_regex_expr(cx, arg, visited)) {
             return false;
         }
         saw_call = true;
@@ -834,11 +831,11 @@ fn unwrap_trivial_string_expr<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a
 }
 
 fn dynamic_input_candidate_name<'a>(cx: &Cx<'_, 'a>, expr: &'a Expression<'a>) -> Option<&'a str> {
-    if is_const_literal_or_regex_binding(cx, expr, 0) || is_escaped_regex_expr(cx, expr, 0) {
+    if is_const_literal_or_regex_binding(cx, expr, &mut Vec::new()) || is_escaped_regex_expr(cx, expr, &mut Vec::new()) {
         return None;
     }
     let inner = unwrap_trivial_string_expr(expr);
-    if is_const_literal_or_regex_binding(cx, inner, 0) || is_escaped_regex_expr(cx, inner, 0) {
+    if is_const_literal_or_regex_binding(cx, inner, &mut Vec::new()) || is_escaped_regex_expr(cx, inner, &mut Vec::new()) {
         return None;
     }
     match inner {
@@ -923,7 +920,7 @@ fn fn_validates_or_escapes_ident(cx: &Cx, node: NodeId, ident: &str) -> bool {
             }
             AstKind::AssignmentExpression(a) => {
                 matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(id) if id.name.as_str() == ident)
-                    && is_escaped_regex_expr(cx, &a.right, 0)
+                    && is_escaped_regex_expr(cx, &a.right, &mut Vec::new())
             }
             _ => false,
         }
@@ -1089,6 +1086,92 @@ fn fn_acquires_lock(cx: &Cx, fn_node: NodeId, body_span: Span) -> bool {
                     && chain.last().is_some_and(|m| matches!(*m, "acquire" | "lock" | "wait" | "runExclusive" | "use"))
         })
     })
+}
+
+/// A method that runs its callback after everything queued before it has finished: it keeps the last
+/// promise of a chain in a member, replaces it with one that settles when the callback is done, awaits
+/// the old one, and settles its own in a `finally`.
+fn is_promise_chain_mutex(cx: &Cx, fn_node: NodeId) -> bool {
+    let AstKind::Function(oxc_ast::ast::Function { body: Some(body), .. }) = cx.semantic.nodes().kind(fn_node) else { return false };
+    let text = cx.text();
+    let mut chain = None;
+    let mut previous = Vec::new();
+    let mut waited = Vec::new();
+    let mut settles = false;
+    for n in cx.in_span(body.span).filter(|n| cx.enclosing_function(n.id()) == Some(fn_node)) {
+        match n.kind() {
+            AstKind::AssignmentExpression(a)
+                if matches!(a.left, AssignmentTarget::StaticMemberExpression(_))
+                    && matches!(a.right.get_inner_expression(), Expression::NewExpression(n) if super::callee_name(&n.callee) == Some("Promise")) =>
+            {
+                chain = Some(compact_text(a.left.span().source_text(text)));
+            }
+            AstKind::VariableDeclarator(d) => {
+                if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
+                    previous.push((id.name.to_string(), compact_text(init.span().source_text(text))));
+                }
+            }
+            AstKind::AwaitExpression(a) => {
+                if let Expression::Identifier(id) = a.argument.get_inner_expression() {
+                    waited.push(id.name.to_string());
+                }
+            }
+            AstKind::TryStatement(t) => {
+                settles |= t.finalizer.as_ref().is_some_and(|f| {
+                    f.body.iter().any(
+                        |stmt| matches!(stmt, Statement::ExpressionStatement(e) if matches!(e.expression, Expression::CallExpression(_))),
+                    )
+                });
+            }
+            _ => {}
+        }
+    }
+    chain.is_some_and(|chain| settles && previous.iter().any(|(name, init)| *init == chain && waited.contains(name)))
+}
+
+/// Whether every call of the method `fn_node` defines, in this file, runs inside a callback handed
+/// to a promise-chain mutex of the same file, so no two of them overlap.
+fn serialized_by_chain(cx: &Cx, fn_node: NodeId) -> bool {
+    let AstKind::MethodDefinition(method) = cx.parent(fn_node).1 else { return false };
+    let Some(name) = super::key_name(&method.key) else { return false };
+    // A class other files can reach is called from places this file does not show.
+    let Some(AstKind::Class(class)) = cx.ancestors(fn_node).map(|(_, k)| k).find(|k| matches!(k, AstKind::Class(_))) else {
+        return false;
+    };
+    if class.id.as_ref().and_then(|id| id.symbol_id.get()).is_none_or(|symbol| cx.is_exported(symbol)) {
+        return false;
+    }
+    let mutexes: BTreeSet<&str> = cx
+        .of_kinds([AstType::Function])
+        .filter(|n| is_promise_chain_mutex(cx, n.id()))
+        .filter_map(|n| match cx.parent(n.id()).1 {
+            AstKind::MethodDefinition(m) => super::key_name(&m.key),
+            _ => None,
+        })
+        .collect();
+    if mutexes.is_empty() {
+        return false;
+    }
+    let mut calls = 0;
+    for n in cx.nodes() {
+        let AstKind::CallExpression(call) = n.kind() else { continue };
+        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
+        if m.property.name != name {
+            continue;
+        }
+        calls += 1;
+        let inside = cx.ancestors(n.id()).any(|(id, kind)| {
+            let (AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)) = kind else { return false };
+            let span = kind.span();
+            let AstKind::CallExpression(outer) = cx.parent(id).1 else { return false };
+            outer.callee.span() != span
+                && matches!(outer.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if mutexes.contains(m.property.name.as_str()))
+        });
+        if !inside {
+            return false;
+        }
+    }
+    calls > 0
 }
 
 fn is_shared_root_expr(cx: &Cx, expr: &Expression, fn_node: NodeId, allow_param: bool) -> bool {
@@ -1505,7 +1588,10 @@ fn check_stale_async_state_overwrite(cx: &Cx, out: &mut Vec<Finding>) {
         if !is_async || stmts.is_empty() {
             continue;
         }
-        if is_wrapped_in_concurrency_guard(cx, node.id()) || fn_acquires_lock(cx, node.id(), body_span) {
+        if is_wrapped_in_concurrency_guard(cx, node.id())
+            || fn_acquires_lock(cx, node.id(), body_span)
+            || serialized_by_chain(cx, node.id())
+        {
             continue;
         }
         let mut snapshots = Vec::new();

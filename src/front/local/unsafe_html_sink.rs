@@ -5,9 +5,7 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression, JSXAttributeName, JSXAttributeValue, ObjectPropertyKind};
-use oxc_semantic::SymbolId;
-use oxc_span::GetSpan;
+use oxc_ast::ast::{Argument, AssignmentTarget, Expression, JSXAttributeName, JSXAttributeValue, ObjectPropertyKind};
 
 pub static RULE: Rule = Rule {
     id: "unsafe-html-sink",
@@ -72,7 +70,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// Whether markup carries a value from outside this code: a parameter or prop, `location`, or a
+/// Whether markup carries a value from outside this code: `location` or a
 /// response body. A sanitizing or escaping call, or a name that says the value is clean, stops it.
 fn tainted(cx: &Cx, e: &Expression, depth: u8) -> bool {
     if depth > 4 {
@@ -100,98 +98,13 @@ fn tainted(cx: &Cx, e: &Expression, depth: u8) -> bool {
             !says_clean(name) && (name == "location" || tainted(cx, &m.object, depth))
         }
         Expression::ComputedMemberExpression(m) => tainted(cx, &m.object, depth),
+        // A parameter's markup is judged where the program lane sees every caller.
         Expression::Identifier(id) => {
             let symbol = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id());
-            !says_clean(id.name.as_str())
-                && match symbol {
-                    Some(symbol) => super::is_parameter(cx, symbol) && !closed_private_param_only_safe_callers(cx, symbol, depth + 1),
-                    None => id.name == "location",
-                }
+            symbol.is_none() && id.name == "location"
         }
         _ => false,
     }
-}
-
-/// Returns true when `symbol` is a parameter of a non-exported top-level/local function whose
-/// every call site in this file passes a safe (untainted) value at that parameter position.
-fn closed_private_param_only_safe_callers(cx: &Cx, symbol: SymbolId, depth: u8) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    let nodes = cx.semantic.nodes();
-    let decl = cx.semantic.scoping().symbol_declaration(symbol);
-    let mut param_node = decl;
-    while !matches!(nodes.kind(param_node), AstKind::FormalParameter(_)) {
-        let next = nodes.parent_id(param_node);
-        if next == param_node {
-            return false;
-        }
-        param_node = next;
-    }
-    let params_id = nodes.parent_id(param_node);
-    let AstKind::FormalParameters(params) = nodes.kind(params_id) else { return false };
-    let param_span = nodes.kind(param_node).span();
-    let Some(param_idx) = params.items.iter().position(|p| p.span == param_span) else { return false };
-    let fn_id = nodes.parent_id(params_id);
-    let (fn_sym, fn_decl_parent) = match nodes.kind(fn_id) {
-        AstKind::Function(f) => {
-            let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else { return false };
-            (sym, nodes.parent_id(fn_id))
-        }
-        AstKind::ArrowFunctionExpression(_) => {
-            let p = nodes.parent_id(fn_id);
-            let AstKind::VariableDeclarator(vd) = nodes.kind(p) else { return false };
-            let BindingPattern::BindingIdentifier(bi) = &vd.id else { return false };
-            let Some(sym) = bi.symbol_id.get() else { return false };
-            (sym, nodes.parent_id(nodes.parent_id(p)))
-        }
-        _ => return false,
-    };
-    if matches!(nodes.kind(fn_decl_parent), AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_)) {
-        return false;
-    }
-    let mut saw_call = false;
-    for reference in cx.semantic.scoping().get_resolved_references(fn_sym) {
-        if reference.is_write() {
-            return false;
-        }
-        let ref_node = reference.node_id();
-        let parent_id = nodes.parent_id(ref_node);
-        match nodes.kind(parent_id) {
-            AstKind::CallExpression(call) => {
-                if call.callee.get_inner_expression().span() != nodes.kind(ref_node).span() {
-                    return false;
-                }
-                if call.arguments.iter().take(param_idx + 1).any(|a| a.is_spread()) {
-                    return false;
-                }
-                if let Some(arg) = call.arguments.get(param_idx).and_then(Argument::as_expression)
-                    && tainted(cx, arg, depth)
-                {
-                    return false;
-                }
-                saw_call = true;
-            }
-            AstKind::JSXOpeningElement(jsx) if param_idx == 0 => {
-                for attr in &jsx.attributes {
-                    match attr {
-                        oxc_ast::ast::JSXAttributeItem::SpreadAttribute(_) => return false,
-                        oxc_ast::ast::JSXAttributeItem::Attribute(a) => {
-                            if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
-                                && let Some(expr) = c.expression.as_expression()
-                                && tainted(cx, expr, depth)
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                saw_call = true;
-            }
-            _ => return false,
-        }
-    }
-    saw_call
 }
 
 fn says_clean(name: &str) -> bool {

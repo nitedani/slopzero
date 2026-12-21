@@ -1105,13 +1105,23 @@ impl Solver<'_> {
     }
 }
 
+/// `function f(x, …): asserts x`: the call returns only when its first argument is truthy, as `if (!x) throw` does.
+fn asserts_first_parameter(program: &Program, id: FunctionId) -> bool {
+    let function = program.function(id);
+    function
+        .returns
+        .as_deref()
+        .and_then(|returns| returns.strip_prefix("asserts"))
+        .is_some_and(|name| function.params.first().and_then(|param| param.name.as_deref()) == Some(name))
+}
+
 fn oracle_non_nullish(ty: &crate::model::OracleType) -> bool {
     ty.config.strict_null_checks
         && !ty.is_any
         && !ty.is_unknown
         && !ty.is_never
         && ty.nullability == crate::model::Nullability::NonNull
-        && !matches!(ty.tag, TyTag::Unknown | TyTag::Null | TyTag::Undefined)
+        && !matches!(ty.tag, TyTag::Null | TyTag::Undefined)
 }
 
 impl WaveEval<'_, '_> {
@@ -1525,13 +1535,20 @@ impl WaveEval<'_, '_> {
                 if let Some(id) = target
                     && case.inspect(self.program, Body::Function(id)).is_some_and(|b| !b.opaque)
                 {
-                    return self.call(
-                        context,
-                        state,
-                        case,
-                        site,
-                        Call { id, enclosing, receiver, args: arguments, open_tail, later: false },
-                    );
+                    let mut outcome =
+                        self.call(context, state, case, site, Call { id, enclosing, receiver, args: arguments, open_tail, later: false });
+                    if outcome.normal
+                        && let Some(asserted) = args.first().filter(|_| asserts_first_parameter(self.program, id))
+                    {
+                        match state.get(asserted.value).truthy() {
+                            Some(false) => outcome.normal = false,
+                            Some(true) => {}
+                            None => {
+                                state.present.insert(asserted.value);
+                            }
+                        }
+                    }
+                    return outcome;
                 }
                 let resolved = cx.map(|cx| interp::resolve(cx, site.op));
                 let mut writes = BTreeSet::new();

@@ -707,8 +707,15 @@ fn walk(program: &Program, table: &[Summary], roots: &Roots, backtracking: &Back
             l if l < params && l < 8 => {
                 let bit = 1u8 << l;
                 let kinds = if roots.request[id] & bit != 0 { REQUEST } else { 0 };
-                let must = if cx.body.locals[l as usize].tag == TyTag::Map { must::NULL_PROTO } else { 0 };
-                Val { kinds, params: bit, auth: kinds, auth_params: bit, clean: 0, must, src: PARAM + l, ..Val::SILENT }
+                let tag = cx.body.locals[l as usize].tag;
+                let must = if tag == TyTag::Map { must::NULL_PROTO } else { 0 };
+                // Digits, signs and `true` hold no `<`, `&` or quote: text made from them needs no escaping.
+                let clean = if matches!(tag, TyTag::Number | TyTag::Bool | TyTag::BigInt) {
+                    clean::LT | clean::AMP | clean::QUOT | clean::APOS
+                } else {
+                    0
+                };
+                Val { kinds, params: bit, auth: kinds, auth_params: bit, clean, must, src: PARAM + l, ..Val::SILENT }
             }
             _ => Val::SILENT,
         })
@@ -848,14 +855,27 @@ impl<'p> Walk<'p, '_> {
     /// Whether a markup verdict on an untainted parameter should be deferred to callers of a
     /// closed helper so constant-only callers do not trigger false positives.
     fn defer_markup(&self, sink: Sink, v: Val, depth: usize) -> bool {
-        matches!(sink, Sink::Markup(_))
-            && !v.tainted()
-            && v.params != 0
-            && depth < MAX_DEPTH
-            && self.cx.function.top_level
-            && !self.cx.function.used_as_value
-            && self.cx.program.frontier.closed[self.cx.id]
-            && !self.cx.program.demand.callers[self.cx.id].is_empty()
+        let parameter_only = match sink {
+            Sink::Markup(_) | Sink::Html => v.params != 0,
+            Sink::UrlUse => v.may & may::AUTH_HOLE != 0 && v.auth == 0 && v.auth_params != 0,
+            _ => false,
+        };
+        parameter_only && !v.tainted() && depth < MAX_DEPTH && self.closed_helper(self.cx.id)
+    }
+
+    /// A helper only this program calls, through call sites it can see: what its parameters carry is
+    /// judged at those calls, not at the helper.
+    fn closed_helper(&self, id: FunctionId) -> bool {
+        let program = self.cx.program;
+        let function = program.function(id);
+        let callers = &program.demand.callers[id];
+        // A nested function that is never passed on is reached only through the calls its owner makes.
+        let sealed = if function.top_level {
+            program.frontier.closed[id]
+        } else {
+            function.parent.is_some() && callers.iter().all(|(caller, call)| !program.function(*caller).calls[*call].spreads)
+        };
+        !function.used_as_value && sealed && !callers.is_empty()
     }
 
     /// The sink `sink` receives `v` at `at`: report what it proves, and record which parameters reach it.
@@ -871,9 +891,12 @@ impl<'p> Walk<'p, '_> {
         if self.reporting {
             let auth = v.auth_params;
             let may = v.may & may::JSON;
+            let hole = if matches!(sink, Sink::UrlUse) { v.may & may::AUTH_HOLE } else { 0 };
             let steps = vec![(self.cx.id, self.span(at), sink_note(sink))];
             for param in (0..8u8).filter(|p| v.params & (1 << p) != 0) {
-                let hit = Hit { param, sink, auth: auth & (1 << param) != 0, clean: v.clean, may, steps: steps.clone() };
+                let on_host = auth & (1 << param) != 0;
+                let hit =
+                    Hit { param, sink, auth: on_host, clean: v.clean, may: may | if on_host { hole } else { 0 }, steps: steps.clone() };
                 self.add_hit(hit);
             }
         }
@@ -1456,7 +1479,14 @@ impl<'p> Walk<'p, '_> {
                     continue;
                 }
                 Sink::Throws { .. } if caught => continue,
-                Sink::Html => continue,
+                Sink::Html if !self.closed_helper(id) => continue,
+                // The helper left the host's authority to its callers: a rooted path settles it, and a value
+                // nothing here knows is no finding (I2).
+                Sink::UrlUse
+                    if hit.may & may::AUTH_HOLE != 0 && (v.must & must::ROOTED != 0 || v.constant() || v.params == 0 && !v.tainted()) =>
+                {
+                    continue;
+                }
                 sink => sink,
             };
             if !self.defer_markup(sink, v, hit.steps.len())
@@ -1473,7 +1503,8 @@ impl<'p> Walk<'p, '_> {
                 let may = v.may & may::JSON;
                 for param in (0..8u8).filter(|p| v.params & (1 << p) != 0) {
                     let auth = hit.auth && v.auth_params & (1 << param) != 0;
-                    self.add_hit(Hit { param, sink: hit.sink, auth, clean: v.clean, may, steps: steps.clone() });
+                    let hole = if auth { hit.may & may::AUTH_HOLE } else { 0 };
+                    self.add_hit(Hit { param, sink: hit.sink, auth, clean: v.clean, may: may | hole, steps: steps.clone() });
                 }
             }
         }
