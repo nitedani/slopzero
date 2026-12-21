@@ -3,6 +3,6 @@ it('saves', () => {
   // ^ weak-assertions
   const save = vi.fn()
   save('a')
-  expect(save).toHaveBeenCalled()
+  expect(save).toBeTruthy()
   expect(save.mock.calls).toBeDefined()
 })

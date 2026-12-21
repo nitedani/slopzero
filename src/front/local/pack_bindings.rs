@@ -279,7 +279,9 @@ pub fn walk(cx: &Cx, out: &mut Vec<Finding>) {
             AstKind::TSEnumBody(b) => enum_values(cx, b, out),
             AstKind::ObjectPattern(p) if p.properties.is_empty() && p.rest.is_none() => empty_pattern(cx, id, out),
             AstKind::ArrayPattern(p) if p.elements.is_empty() && p.rest.is_none() => empty_pattern(cx, id, out),
-            AstKind::ArrayExpression(a) if a.elements.iter().any(|e| matches!(e, ArrayExpressionElement::Elision(_))) => {
+            AstKind::ArrayExpression(a)
+                if a.elements.iter().any(|e| matches!(e, ArrayExpressionElement::Elision(_))) && !asserted_on(cx, id) =>
+            {
                 out.push(cx.finding(&SPARSE_ARRAY_HOLE, id, "this array literal has a hole; `map`, `forEach` and `filter` skip it".into()));
             }
             AstKind::TaggedTemplateExpression(t) => {
@@ -1107,4 +1109,11 @@ fn label<'a>(cx: &Cx<'_, 'a>, id: NodeId, l: &LabeledStatement<'a>, seen: &mut S
     } else {
         seen.labels.push((id, l.span, l.label.name.as_str()));
     }
+}
+
+/// A hole written on purpose: the array is what a test asserts on or against, `expect(row).toStrictEqual([, 'red'])`.
+fn asserted_on(cx: &Cx, array: NodeId) -> bool {
+    cx.is_test()
+        && matches!(cx.parent(array).1, AstKind::CallExpression(c)
+            if super::assertion(c).is_some() || super::callee_chain(&c.callee).first() == Some(&"expect"))
 }

@@ -441,7 +441,10 @@ fn conditional_expect(cx: &Cx, node: NodeId, roles: &BTreeMap<NodeId, Role>, see
                     let body = super::function_statements(&kind)
                         .map(|b| Span::new(b.first().map_or(kind.span().end, |s| s.span().start), kind.span().end));
                     let computed = |&(condition, _): &(Span, &str)| body.is_some_and(|body| reads_local(cx, condition, body));
-                    let reason = reason.or_else(|| conditions.iter().find(|c| computed(c)).map(|(_, r)| *r));
+                    let reason = reason.or_else(|| {
+                        let branch = conditions.iter().find(|c| computed(c)).map(|(_, r)| *r);
+                        branch.filter(|_| !has_unconditional_assertion(cx, id))
+                    });
                     if role.block == Block::Test
                         && let Some(reason) = reason
                         && !source(kind.span()).contains("expect.assertions(")
@@ -468,6 +471,19 @@ fn conditional_expect(cx: &Cx, node: NodeId, roles: &BTreeMap<NodeId, Role>, see
         }
         child = kind.span();
     }
+}
+
+/// The test also asserts on a path that always runs, so a branch that skips its own `expect` leaves the test checking something.
+fn has_unconditional_assertion(cx: &Cx, function: NodeId) -> bool {
+    cx.in_span(cx.semantic.nodes().kind(function).span()).any(|n| {
+        matches!(n.kind(), AstKind::CallExpression(c) if super::assertion(c).is_some())
+            && cx.enclosing_function(n.id()) == Some(function)
+            && !cx.ancestors(n.id()).take_while(|(id, _)| *id != function).any(|(_, k)| match k {
+                AstKind::IfStatement(_) | AstKind::ConditionalExpression(_) | AstKind::CatchClause(_) | AstKind::SwitchCase(_) => true,
+                AstKind::LogicalExpression(l) => l.right.span().contains_inclusive(cx.semantic.nodes().kind(n.id()).span()),
+                _ => false,
+            })
+    })
 }
 
 /// Whether `condition` reads a variable declared in `body` other than a loop's variable: a value

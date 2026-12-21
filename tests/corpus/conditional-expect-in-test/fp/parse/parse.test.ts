@@ -64,3 +64,11 @@ test('every path asserts', () => {
   }
   expect(result).toBe('r')
 })
+
+test('checks the length, then the value when present', () => {
+  const result = parse('y')
+  expect(result).toHaveLength(1)
+  if (result.length > 0) {
+    expect(result).toBe('y')
+  }
+})

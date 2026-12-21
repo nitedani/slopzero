@@ -207,7 +207,7 @@ What one file's syntax, scopes and control flow show.
 | `type-assertion` | P4 | local | types | `as T`, except `as const` |
 | `unthrowing-try` | P4 | local | errors | A `try` around code that cannot throw: no call, `new`, `await`, iteration or member access |
 | `vague-error-message` | P4 | local | errors | `throw new Error()`, `new Error('failed')`, `'something went wrong'`; an error class of its own with no message aside |
-| `weak-assertions` | P4 | local | tests | A test whose every assertion is `toBeTruthy`, `toBeDefined`, `not.toThrow` or a bare `toHaveBeenCalled()` |
+| `weak-assertions` | P4 | local | tests | A test whose every assertion is `toBeTruthy`, `toBeDefined` or `not.toThrow` |
 
 ## Prose rules
 

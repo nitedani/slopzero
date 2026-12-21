@@ -654,6 +654,55 @@ fn is_dirty_cleanup_mutation(node_kind: AstKind) -> bool {
     }
 }
 
+/// The mutation sits in a callback handed to `page.evaluate(…)`, which runs in the browser, not in this process.
+fn runs_in_browser(cx: &Cx, node: NodeId, test: Span) -> bool {
+    cx.ancestors(node).take_while(|(_, k)| test.contains_inclusive(k.span())).any(|(_, k)| {
+        matches!(k, AstKind::CallExpression(c)
+            if matches!(super::callee_name(&c.callee), Some("evaluate" | "evaluateHandle" | "addInitScript" | "$eval" | "$$eval")))
+    })
+}
+
+/// `x = saved` in a `finally`, where `const saved = x` was read earlier in the test: the slot goes back as it was.
+fn restores_saved(cx: &Cx, kind: AstKind, test: Span) -> bool {
+    let AstKind::AssignmentExpression(a) = kind else { return false };
+    if a.operator != AssignmentOperator::Assign {
+        return false;
+    }
+    let (Expression::Identifier(saved), left) = (a.right.get_inner_expression(), compact_text(a.left.span().source_text(cx.text()))) else {
+        return false;
+    };
+    let Some(sym) = saved.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id()) else { return false };
+    let declaration = cx.semantic.scoping().symbol_declaration(sym);
+    matches!(cx.semantic.nodes().kind(declaration), AstKind::VariableDeclarator(d)
+        if test.contains_inclusive(d.span) && d.init.as_ref().is_some_and(|init| compact_text(init.span().source_text(cx.text())) == left))
+}
+
+/// Every test that touches the suite-level `let` assigns it before reading it, and nothing else does, so no test sees another's value.
+fn overwritten_before_read(cx: &Cx, sym: SymbolId, tests: &[Span]) -> bool {
+    let scoping = cx.semantic.scoping();
+    let mut seen = false;
+    let mut by_test: BTreeMap<usize, Vec<(u32, bool, Option<Span>)>> = BTreeMap::new();
+    for reference in scoping.get_resolved_references(sym) {
+        let at = cx.semantic.nodes().kind(reference.node_id()).span();
+        let Some(test) = tests.iter().position(|t| t.contains_inclusive(at)) else {
+            if at == cx.semantic.nodes().kind(scoping.symbol_declaration(sym)).span() {
+                continue;
+            }
+            return false;
+        };
+        seen = true;
+        let value = match cx.parent(reference.node_id()).1 {
+            AstKind::AssignmentExpression(a) => Some(a.right.span()),
+            _ => None,
+        };
+        by_test.entry(test).or_default().push((at.start, reference.is_write() && !reference.is_read(), value));
+    }
+    seen && by_test.values().all(|refs| {
+        let first = refs.iter().min_by_key(|r| r.0);
+        first.is_some_and(|(_, write_only, value)| *write_only && !refs.iter().any(|r| value.is_some_and(|v| v.contains_inclusive(Span::new(r.0, r.0)))))
+    })
+}
+
 fn outer_let_referenced_outside_span(cx: &Cx, sym: SymbolId, test_span: Span) -> bool {
     let decl_span = cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(sym)).span();
     cx.semantic.scoping().get_resolved_references(sym).any(|r| {
@@ -864,8 +913,13 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
             };
 
             if let MutationTarget::OuterLet(sym, _) = &target
-                && (test_count < 2 || !outer_let_referenced_outside_span(cx, *sym, test_span))
+                && (test_count < 2
+                    || !outer_let_referenced_outside_span(cx, *sym, test_span)
+                    || overwritten_before_read(cx, *sym, &test_spans))
             {
+                continue;
+            }
+            if runs_in_browser(cx, node.id(), test_span) {
                 continue;
             }
 
@@ -875,6 +929,7 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
                 });
                 if !mutated_in_try
                     && is_dirty_cleanup_mutation(node.kind())
+                    && !restores_saved(cx, node.kind(), test_span)
                     && !is_restored_by_hook(&target, test_span, true)
                     && reported_in_test.insert(target.clone())
                 {
@@ -1253,6 +1308,9 @@ fn is_safe_segment_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
             if is_const && local_initializer(cx, sym).is_some_and(|init| is_safe_segment_expr(cx, init, depth + 1)) {
                 return true;
             }
+            if is_element_of_safe_array(cx, sym, depth) {
+                return true;
+            }
             if let AstKind::ForOfStatement(for_of) = cx.semantic.nodes().parent_kind(parent_id)
                 && let Expression::ArrayExpression(arr) = for_of.right.get_inner_expression()
                 && !arr.elements.is_empty()
@@ -1264,6 +1322,41 @@ fn is_safe_segment_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
         }
         _ => false,
     }
+}
+
+/// The first parameter of a callback given to `.map`, `.forEach` and the like, over an array of literals that are safe segments.
+fn is_element_of_safe_array(cx: &Cx, sym: SymbolId, depth: u8) -> bool {
+    let declaration = cx.semantic.scoping().symbol_declaration(sym);
+    if !matches!(cx.semantic.nodes().kind(declaration), AstKind::FormalParameter(_)) {
+        return false;
+    }
+    let Some((function, function_kind)) = cx.ancestors(declaration).find(|(_, k)| super::is_function(k)) else { return false };
+    let first = match function_kind {
+        AstKind::Function(f) => f.params.items.first().map(GetSpan::span),
+        AstKind::ArrowFunctionExpression(f) => f.params.items.first().map(GetSpan::span),
+        _ => None,
+    };
+    if first != Some(cx.semantic.nodes().kind(declaration).span()) {
+        return false;
+    }
+    let AstKind::CallExpression(call) = cx.parent(function).1 else { return false };
+    let Expression::StaticMemberExpression(method) = call.callee.get_inner_expression() else { return false };
+    if !matches!(method.property.name.as_str(), "map" | "forEach" | "filter" | "flatMap" | "some" | "every" | "find") {
+        return false;
+    }
+    let array = match method.object.get_inner_expression() {
+        Expression::Identifier(_) => {
+            let Some(sym) = symbol_of(cx, &method.object) else { return false };
+            let parent = cx.semantic.nodes().parent_id(cx.semantic.scoping().symbol_declaration(sym));
+            if !matches!(cx.semantic.nodes().kind(parent), AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const) {
+                return false;
+            }
+            local_initializer(cx, sym)
+        }
+        other => Some(other),
+    };
+    let Some(Expression::ArrayExpression(array)) = array.map(Expression::get_inner_expression) else { return false };
+    !array.elements.is_empty() && array.elements.iter().all(|el| el.as_expression().is_some_and(|e| is_safe_segment_expr(cx, e, depth + 1)))
 }
 
 fn segment_ident_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
