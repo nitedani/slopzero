@@ -5,14 +5,10 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: slopzero-review-${{ github.event_name }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_sha) }}
-  cancel-in-progress: true
-
-# Scan and comment use the same trusted formatter. Neither job checks out the pull request.
+# Resolve, scan and comment use the same trusted helper. No job checks out the pull request.
 env:
-  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/021832e6948db8854e8bcfec58dcf0766faecbf2/.github/review/report.py
-  FORMATTER_SHA256: 8e988b6b4a4c3da8c8e1e67a97744e0e3331c58f8377a3d0027fa3ff6579371e
+  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/18047e37f881f4c0283f1403053576c97e81e403/.github/review/report.py
+  FORMATTER_SHA256: 60cec44858e2d8b608a0bcd1b60d4f80be873f782efcbde195cfc43eff400750
 
 jobs:
   handoff:
@@ -28,7 +24,7 @@ jobs:
       - name: Hand fork PR review off to workflow_run
         run: echo "Handing fork PR review off to slopzero comment (workflow_run)."
 
-  scan:
+  resolve:
     if: >-
       (
         (github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
@@ -42,62 +38,39 @@ jobs:
       )
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       pull-requests: read
     outputs:
-      ready: ${{ steps.fetch.outputs.ready }}
-      review: ${{ steps.format.outputs.review }}
+      has_targets: ${{ steps.resolve.outputs.has_targets }}
+      targets: ${{ steps.resolve.outputs.targets }}
     steps:
-      - name: Verify the review helper and resolve the pull request
-        id: target
+      - name: Verify the review helper and resolve pull request targets
+        id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           curl -fsSL --retry 3 "$FORMATTER" -o report.py
           echo "$FORMATTER_SHA256  report.py" | sha256sum --check
           python3 -I report.py resolve
-      - name: Fetch commit histories without materializing the proposed tree
-        id: fetch
-        if: steps.target.outputs.ready == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+
+  scan:
+    needs: resolve
+    if: needs.resolve.outputs.has_targets == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    concurrency:
+      group: slopzero-scan-${{ matrix.target.number }}-${{ github.event_name == 'workflow_run' && matrix.target.head || 'pr' }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Verify the review helper and Linux release
         run: |
-          git init -q --template= repo
-          export AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          echo "::add-mask::$AUTH"
-          python3 -I - <<'PY'
-          import json, os, subprocess
-          from pathlib import Path
-          targets = json.loads(Path("targets.json").read_text())
-          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}.git"
-          auth = os.environ["AUTH"]
-          kept = []
-          for t in targets:
-              n, base, head = t["number"], t["base"], t["head"]
-              res = subprocess.run(
-                  ["git", "-C", "repo", "-c", f"http.extraheader=AUTHORIZATION: basic {auth}",
-                   "fetch", "--no-tags", "--no-recurse-submodules", url,
-                   f"{base}:refs/slopzero/base-{n}", f"refs/pull/{n}/head:refs/slopzero/head-{n}"],
-                  check=False,
-              )
-              if res.returncode != 0:
-                  print(f"Fetch skipped for PR #{n}.")
-                  continue
-              got_base = subprocess.check_output(["git", "-C", "repo", "rev-parse", f"refs/slopzero/base-{n}"], text=True).strip()
-              got_head = subprocess.check_output(["git", "-C", "repo", "rev-parse", f"refs/slopzero/head-{n}"], text=True).strip()
-              if got_base != base or got_head != head:
-                  print(f"Pull request #{n} commits moved before fetch; skipping.")
-                  continue
-              kept.append(t)
-          Path("targets.json").write_text(json.dumps(kept))
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print(f"ready={'true' if kept else 'false'}", file=out)
-          PY
-      - name: Verify the Linux release and compare each PR to its merge base
-        if: steps.fetch.outputs.ready == 'true'
-        env:
-          SLOPZERO_NO_UPDATE: '1'
-        run: |
+          curl -fsSL --retry 3 "$FORMATTER" -o report.py
+          echo "$FORMATTER_SHA256  report.py" | sha256sum --check
           release=https://github.com/nitedani/slopzero/releases/latest/download
           archive=slopzero-x86_64-unknown-linux-musl.tar.gz
           curl -fsSL --retry 3 "$release/SHA256SUMS" -o SHA256SUMS
@@ -105,42 +78,55 @@ jobs:
           awk -v file="$archive" '$2 == file { print }' SHA256SUMS | sha256sum --check
           tar -xzf "$archive" slopzero
           ./slopzero --version
-          python3 -I - <<'PY'
-          import json, subprocess
-          from pathlib import Path
-          for t in json.loads(Path("targets.json").read_text()):
-              n, base, head = t["number"], t["base"], t["head"]
-              subprocess.run(["git", "-C", "repo", "update-ref", "--no-deref", "HEAD", head], check=True)
-              out = subprocess.check_output(
-                  ["../slopzero", "--diff", f"{base}...{head}", "--format", "json", "--fail-on", "none"],
-                  cwd="repo",
-              )
-              Path(f"slopzero-{n}.json").write_bytes(out)
-          PY
+      - name: Fetch commits without checkout and scan PR diff
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLOPZERO_NO_UPDATE: '1'
+          PR_NUMBER: ${{ matrix.target.number }}
+          BASE_SHA: ${{ matrix.target.base }}
+          HEAD_SHA: ${{ matrix.target.head }}
+        run: |
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          export AUTH
+          echo "::add-mask::$AUTH"
+          python3 -I report.py scan
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.fetch.outputs.ready == 'true'
+        if: steps.scan.outputs.ready == 'true'
         with:
-          name: slopzero-${{ steps.target.outputs.number }}-${{ github.run_attempt }}
-          path: slopzero-*.json
+          name: slopzero-${{ matrix.target.number }}-${{ github.run_attempt }}
+          path: slopzero.json
           if-no-files-found: error
-      - name: Prepare the review and job summary
-        id: format
-        if: steps.fetch.outputs.ready == 'true'
-        run: python3 -I report.py prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: slopzero-packet-${{ matrix.target.number }}-${{ github.run_attempt }}
+          path: review.json
+          retention-days: 1
+          if-no-files-found: error
 
   comment:
-    needs: scan
+    needs: [resolve, scan]
     if: >-
-      needs.scan.outputs.ready == 'true'
+      needs.resolve.outputs.has_targets == 'true'
       && (
         github.event_name == 'pull_request_target'
         || github.event_name == 'workflow_run'
         || github.event.pull_request.head.repo.full_name == github.repository
       )
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    concurrency:
+      group: slopzero-comment-${{ matrix.target.number }}-${{ github.event_name == 'workflow_run' && matrix.target.head || 'pr' }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slopzero-packet-${{ matrix.target.number }}-${{ github.run_attempt }}
       - name: Verify the publisher
         run: |
           curl -fsSL --retry 3 "$FORMATTER" -o report.py
@@ -148,5 +134,5 @@ jobs:
       - name: Update the review if this PR is still ready on the same commit
         env:
           GH_TOKEN: ${{ github.token }}
-          REVIEW: ${{ needs.scan.outputs.review }}
+          PR_NUMBER: ${{ matrix.target.number }}
         run: python3 -I report.py publish
