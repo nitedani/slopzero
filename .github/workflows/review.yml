@@ -7,8 +7,8 @@ permissions: {}
 
 # Resolve, scan and comment use the same trusted helper. No job checks out the pull request.
 env:
-  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/18047e37f881f4c0283f1403053576c97e81e403/.github/review/report.py
-  FORMATTER_SHA256: 60cec44858e2d8b608a0bcd1b60d4f80be873f782efcbde195cfc43eff400750
+  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/b2c76b27d84d1f24111a71d53e64f4bf07cc5e59/.github/review/report.py
+  FORMATTER_SHA256: 21d897dbd133da3ee0ba50306f3c788a8b990dbbe1ea29aa050b441fb8a1ed4b
 
 jobs:
   handoff:
@@ -60,7 +60,7 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.resolve.outputs.targets) }}
     concurrency:
-      group: slopzero-scan-${{ matrix.target.number }}-${{ github.event_name == 'workflow_run' && matrix.target.head || 'pr' }}
+      group: slopzero-scan-${{ matrix.target.number }}-${{ matrix.target.head }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
@@ -99,15 +99,19 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: slopzero-packet-${{ matrix.target.number }}-${{ github.run_attempt }}
+          name: slopzero-packet-${{ matrix.target.number }}
           path: review.json
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
 
   comment:
     needs: [resolve, scan]
     if: >-
-      needs.resolve.outputs.has_targets == 'true'
+      !cancelled()
+      && needs.resolve.result == 'success'
+      && (needs.scan.result == 'success' || needs.scan.result == 'failure')
+      && needs.resolve.outputs.has_targets == 'true'
       && (
         github.event_name == 'pull_request_target'
         || github.event_name == 'workflow_run'
@@ -118,7 +122,7 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.resolve.outputs.targets) }}
     concurrency:
-      group: slopzero-comment-${{ matrix.target.number }}-${{ github.event_name == 'workflow_run' && matrix.target.head || 'pr' }}
+      group: slopzero-comment-${{ matrix.target.number }}-${{ matrix.target.head }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
@@ -126,7 +130,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: slopzero-packet-${{ matrix.target.number }}-${{ github.run_attempt }}
+          name: slopzero-packet-${{ matrix.target.number }}
       - name: Verify the publisher
         run: |
           curl -fsSL --retry 3 "$FORMATTER" -o report.py
