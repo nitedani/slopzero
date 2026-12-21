@@ -4,6 +4,9 @@ use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::ast::{CallExpression, ChainElement, Expression};
 use oxc_ast::{AstKind, AstType};
+use oxc_semantic::NodeId;
+use oxc_span::GetSpan;
+use oxc_syntax::operator::UnaryOperator;
 
 pub static RULE: Rule = Rule {
     id: "then-chain",
@@ -46,17 +49,36 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => None,
         };
         let chained = previous_call.and_then(link).is_some();
-        let single_then = method == "then"
-            && call.arguments.len() == 1
-            && !matches!(parent, AstKind::AwaitExpression(_))
-            && cx.enclosing_function(node.id()).is_some_and(|id| match cx.semantic.nodes().kind(id) {
-                AstKind::Function(f) => f.r#async,
-                AstKind::ArrowFunctionExpression(f) => f.r#async,
-                _ => false,
-            });
+        let async_function = cx.enclosing_function(node.id()).is_some_and(|id| match cx.semantic.nodes().kind(id) {
+            AstKind::Function(f) => f.r#async,
+            AstKind::ArrowFunctionExpression(f) => f.r#async,
+            _ => false,
+        });
+        if keeps_promise(cx, node.id(), &parent, method, async_function) {
+            continue;
+        }
+        let single_then = method == "then" && call.arguments.len() == 1 && !matches!(parent, AstKind::AwaitExpression(_)) && async_function;
         if chained || single_then {
             out.push(cx.finding(&RULE, node.id(), format!("this `.{method}` chain could be an `await`")));
         }
+    }
+}
+
+/// The chain is not a step-by-step `await` in disguise: its promise is awaited with a `.catch` or
+/// `.finally` on it, is stored or passed on unawaited, or is discarded where `await` is not available.
+fn keeps_promise(cx: &Cx, call: NodeId, parent: &AstKind, method: &str, async_function: bool) -> bool {
+    let span = cx.semantic.nodes().kind(call).span();
+    match parent {
+        AstKind::AwaitExpression(_) => method != "then",
+        AstKind::VariableDeclarator(_)
+        | AstKind::AssignmentExpression(_)
+        | AstKind::ObjectProperty(_)
+        | AstKind::ArrayExpression(_)
+        | AstKind::NewExpression(_) => true,
+        AstKind::CallExpression(outer) => outer.callee.get_inner_expression().span() != span,
+        AstKind::ExpressionStatement(_) => !async_function,
+        AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => !async_function,
+        _ => false,
     }
 }
 

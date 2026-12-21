@@ -78,6 +78,7 @@ mod reset_effect;
 pub(crate) mod response_encoding;
 pub(crate) mod retry_protocol;
 mod scattered_env_read;
+mod shadow_field_fallback;
 mod shotgun_surgery;
 mod sibling_adapter_clone;
 mod sibling_naming;
@@ -658,6 +659,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_bindings::SHADOWED_RESTRICTED_NAME,
     &front::local::mined_rules::SHALLOW_CLONE_NESTED_MUTABLE,
     &flow_value::SHARED_CONSTANT_MUTATION,
+    &shadow_field_fallback::RULE,
     &shotgun_surgery::RULE,
     &sibling_adapter_clone::RULE,
     &sibling_naming::RULE,

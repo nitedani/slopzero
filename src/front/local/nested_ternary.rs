@@ -3,11 +3,10 @@ use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
-use oxc_syntax::operator::LogicalOperator;
 
 pub static RULE: Rule = Rule {
     id: "nested-ternary",
-    summary: "A conditional expression inside another conditional's consequent or inside `??`",
+    summary: "A conditional expression inside another conditional's consequent",
     help: "use `if`/`else` or a `switch`, one branch per case",
     profile: None,
     priority: Priority::P3,
@@ -27,7 +26,6 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             AstKind::ConditionalExpression(outer) if outer.test.span().contains_inclusive(inner.span) => false,
             AstKind::ConditionalExpression(outer) if outer.alternate.get_inner_expression().span() == inner.span => false,
             AstKind::ConditionalExpression(_) => true,
-            AstKind::LogicalExpression(outer) => outer.operator == LogicalOperator::Coalesce,
             _ => false,
         };
         if nested {

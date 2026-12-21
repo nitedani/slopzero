@@ -4,6 +4,7 @@ use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::ast::Expression;
 use oxc_ast::{AstKind, AstType};
+use oxc_semantic::NodeId;
 
 pub static RULE: Rule = Rule {
     id: "console-log",
@@ -23,8 +24,14 @@ pub static RULE: Rule = Rule {
 /// Directories of programs whose output is the console: scripts, command lines, examples.
 const CONSOLE_DIRS: &[&str] = &["scripts", "bin", "cli", "examples", "example", "demo", "demos"];
 
+/// Modules that exist to print: their `log*`, `debug*` and `print*` functions are the project's logger.
+const PRINTER_MODULES: &[&str] = &["log", "summary", "debug", "assert"];
+const PRINTERS: &[&str] = &["log", "debug", "print"];
+
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    let console_program = cx.text().starts_with("#!") || cx.path().as_str().split('/').rev().skip(1).any(|d| CONSOLE_DIRS.contains(&d));
+    let console_program = cx.text().starts_with("#!")
+        || cx.path().as_str().contains(".github/workflows/")
+        || cx.path().as_str().split('/').rev().skip(1).any(|d| CONSOLE_DIRS.contains(&d));
     if cx.kind != FileKind::Source || console_program {
         return;
     }
@@ -34,7 +41,22 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if callee.property.name == "log"
             && matches!(callee.object.get_inner_expression(), Expression::Identifier(id) if id.name == "console")
         {
-            out.push(cx.finding(&RULE, node.id(), "`console.log` in source code".to_string()));
+            if !in_printer(cx, node.id()) {
+                out.push(cx.finding(&RULE, node.id(), "`console.log` in source code".to_string()));
+            }
         }
     }
+}
+
+/// The call is in a function named `log…`, `debug…` or `print…`, in a module named `log…`, `summary…`, `debug…` or `assert…`.
+fn in_printer(cx: &Cx, node: NodeId) -> bool {
+    let module = cx.path().file_name().to_ascii_lowercase();
+    PRINTER_MODULES.iter().any(|m| module.starts_with(m))
+        && cx.ancestors(node).any(|(id, kind)| {
+            super::is_function(&kind)
+                && cx.function_name(id).is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    PRINTERS.iter().any(|p| name.starts_with(p))
+                })
+        })
 }

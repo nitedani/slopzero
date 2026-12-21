@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 524 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 525 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -14,7 +14,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 38 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
-| architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
+| architecture | 46 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 16 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 37 | `flag-parameter`, `optionality-regression`, `speculative-option` |
 | readability | 40 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
@@ -166,7 +166,7 @@ What one file's syntax, scopes and control flow show.
 | `mixed-positional-options` | P3 | shape | contracts | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
 | `mixed-responsibility-name` | P3 | local | readability | `loadAndValidateAndSave` |
 | `module-state` | P3 | local | architecture | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests |
-| `nested-ternary` | P3 | local | readability | A conditional inside another conditional's consequent or inside `??`, or a third case chained in the alternates; `a ? x : b ? y : z` is fine |
+| `nested-ternary` | P3 | local | readability | A conditional inside another conditional's consequent, or a third case chained in the alternates; `a ? x : b ? y : z` is fine |
 | `over-mocked-test` | P3 | local | tests | A test with three or more modules of this repository mocked that asserts only what the mocks were called with |
 | `rollback-array` | P3 | local | errors | An `undo`/`rollback`/`cleanups` array of closures replayed in a `catch` |
 | `sequential-await` | P3 | local | async | `const a = await f(); const b = await g()` where `g` needs nothing from `a` |
@@ -283,6 +283,7 @@ What the program shows about declarations whose every use slopzero sees: what ea
 | `unpaired-registry-contract` | P3 | shape | contracts | Paired handler registries of three or more modules whose tag or prefix property widens to `string` without a compile-time `satisfies` tuple contract |
 | `duplicate-retry-protocol` | P3 | shape | duplication | Two or more bounded async write-retry loops in the same package duplicating the same transactional commit-push-rollback protocol and `committed`/`pushed` contract |
 | `unpassed-prop` | P3 | shape | contracts | A destructured prop of a component with two or more JSX sites, none spreading props, that no site passes |
+| `shadow-field-fallback` | P3 | shape | architecture | An optional field of a closed type whose every read is `x.b ?? x.a`, `x.b \|\| x.a` or `x.b ? x.b : x.a` over a sibling field `a` of the same type |
 | `write-only-field` | P3 | shape | contracts | A type member that code writes and nothing reads, by name or as a string key; types with an index signature and values passed to `JSON.stringify` or `postMessage` aside |
 | `dead-default` | P4 | local | contracts | A parameter default that never applies: each call passes a literal, an object, or a value that cannot be `undefined` |
 | `unused-result` | P4 | local | contracts | A function returning a value whose three or more calls all throw it away; `void`, `Promise<void>` and `this` returns aside |

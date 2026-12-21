@@ -22,7 +22,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    if cx.kind != FileKind::Source || external_store(cx) {
+    if cx.kind != FileKind::Source || cx.is_bin() || external_store(cx) || page_script(cx) {
         return;
     }
     for statement in &cx.semantic.nodes().program().body {
@@ -110,9 +110,29 @@ fn is_container(init: &Expression) -> bool {
     }
 }
 
-/// Reassigned, called with a mutating method, or written through a property or index.
+/// Reassigned, called with a mutating method, or written through a property or index, inside a
+/// function: a lookup table filled once while the module loads is not state.
 fn mutated(cx: &Cx, symbol: oxc_semantic::SymbolId) -> bool {
-    cx.semantic.scoping().get_resolved_references(symbol).any(|r| r.is_write() || mutated_through(cx, r.node_id()))
+    cx.semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .any(|r| (r.is_write() || mutated_through(cx, r.node_id())) && cx.enclosing_function(r.node_id()).is_some())
+}
+
+/// A browser entry script: it exports nothing and drives the page's `document` or `window`, so one
+/// page load runs it once.
+fn page_script(cx: &Cx) -> bool {
+    let exports_nothing = !cx.semantic.nodes().program().body.iter().any(|s| {
+        matches!(
+            s,
+            Statement::ExportDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+        )
+    });
+    let unresolved = cx.semantic.scoping().root_unresolved_references();
+    exports_nothing && ["document", "window"].iter().any(|name| unresolved.contains_key(*name))
 }
 
 fn mutated_through(cx: &Cx, reference: NodeId) -> bool {
