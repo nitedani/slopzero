@@ -20,6 +20,7 @@ pub static RULE: Rule = Rule {
 use super::assertion;
 use crate::front::fingerprint;
 use oxc_ast::ast::{Argument, Expression};
+use oxc_span::GetSpan;
 
 /// Structural matchers: `toBe` on two calls checks identity or determinism, which is a real test.
 const EQUALITY: &[&str] = &["toEqual", "toStrictEqual"];
@@ -40,15 +41,20 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         ) else {
             continue;
         };
+        let mut snapshot = None;
         if let Expression::Identifier(id) = expected
             && let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id())
             && let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(scoping.symbol_declaration(symbol))
             && let Some(init) = &d.init
         {
             expected = init.get_inner_expression();
+            snapshot = Some(scoping.symbol_declaration(symbol));
         }
         let (Expression::CallExpression(_), Expression::CallExpression(_)) = (actual, expected) else { continue };
         if fingerprint::content(cx.semantic, actual.node_id()) != fingerprint::content(cx.semantic, expected.node_id()) {
+            continue;
+        }
+        if snapshot.is_some_and(|declarator| acts_between(cx, declarator, call.span)) {
             continue;
         }
         let title = cx.ancestors(node.id()).find_map(|(_, k)| match k {
@@ -62,4 +68,15 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         out.push(cx.finding(&RULE, node.id(), "the expected value is computed by the same call as the actual one".to_string()));
     }
+}
+
+/// A statement runs a call between the snapshot and the assertion, so the second computation checks that the call left
+/// the value alone.
+fn acts_between(cx: &Cx, declarator: oxc_semantic::NodeId, assertion: oxc_span::Span) -> bool {
+    let (declaration, _) = cx.parent(declarator);
+    let Some(statements) = cx.sibling_statements(declaration) else { return false };
+    let from = cx.semantic.nodes().kind(declaration).span().end;
+    statements.iter().filter(|s| s.span().start >= from && s.span().end <= assertion.start).any(|s| {
+        cx.in_span(s.span()).any(|n| matches!(n.kind(), AstKind::CallExpression(c) if super::assertion(c).is_none()) || matches!(n.kind(), AstKind::NewExpression(_)))
+    })
 }

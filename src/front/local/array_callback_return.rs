@@ -3,7 +3,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, ClassElement, Expression, Statement, TSSignature, TSType, TSTypeName};
 use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use std::collections::BTreeMap;
@@ -67,7 +67,7 @@ pub(super) fn callbacks<'a>(cx: &Cx<'_, 'a>) -> Vec<Callback<'a>> {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { continue };
         let method = member.property.name.as_str();
-        if !READS_RESULT.contains(&method) {
+        if !READS_RESULT.contains(&method) || declares_method(cx, node.id(), &member.object, method) {
             continue;
         }
         let (body, function) = match call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression) {
@@ -105,4 +105,54 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         };
         out.push(cx.finding(&RULE, callback.call, message));
     }
+}
+
+/// The receiver is a `this`, or a value of a class or interface declared in this file, that has its own method by this name.
+fn declares_method(cx: &Cx, at: NodeId, receiver: &Expression, method: &str) -> bool {
+    let scoping = cx.semantic.scoping();
+    let nodes = cx.semantic.nodes();
+    let mut ty = None;
+    match receiver.get_inner_expression() {
+        Expression::ThisExpression(_) => {
+            return cx.ancestors(at).any(|(_, kind)| matches!(kind, AstKind::Class(c) if class_has(&c.body.body, method)));
+        }
+        Expression::Identifier(id) => {
+            let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+            match nodes.kind(scoping.symbol_declaration(symbol)) {
+                AstKind::FormalParameter(p) => ty = p.type_annotation.as_ref().map(|a| &a.type_annotation),
+                AstKind::VariableDeclarator(d) => {
+                    ty = d.type_annotation.as_ref().map(|a| &a.type_annotation);
+                    if let Some(Expression::NewExpression(n)) = d.init.as_ref().map(Expression::get_inner_expression)
+                        && let Expression::Identifier(class) = n.callee.get_inner_expression()
+                    {
+                        return class.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|s| {
+                            matches!(nodes.kind(scoping.symbol_declaration(s)), AstKind::Class(c) if class_has(&c.body.body, method))
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let Some(TSType::TSTypeReference(reference)) = ty else { return false };
+    let TSTypeName::IdentifierReference(name) = &reference.type_name else { return false };
+    let Some(symbol) = name.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    match nodes.kind(scoping.symbol_declaration(symbol)) {
+        AstKind::Class(c) => class_has(&c.body.body, method),
+        AstKind::TSInterfaceDeclaration(i) => i.body.body.iter().any(|m| match m {
+            TSSignature::TSMethodSignature(s) => super::key_name(&s.key) == Some(method),
+            TSSignature::TSPropertySignature(s) => super::key_name(&s.key) == Some(method),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn class_has(members: &[ClassElement], method: &str) -> bool {
+    members.iter().any(|m| match m {
+        ClassElement::MethodDefinition(d) => super::key_name(&d.key) == Some(method),
+        ClassElement::PropertyDefinition(d) => super::key_name(&d.key) == Some(method),
+        _ => false,
+    })
 }

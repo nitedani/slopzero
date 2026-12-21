@@ -49,7 +49,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             let protected = resets.iter().any(|r| {
                 cx.ancestors(*r).any(|(_, k)| matches!(k, AstKind::CatchClause(_)) || matches!(k, AstKind::TryStatement(t) if t.finalizer.as_ref().is_some_and(|f| f.span.contains_inclusive(cx.semantic.nodes().kind(*r).span()))))
             }) || all_between_caught_without_exit(cx, function, statements, set_idx, flag);
-            if waits && !resets.is_empty() && !protected {
+            if waits && !resets.is_empty() && !protected && !awaits_never_reject(cx, function, set.span().end, kind.span()) {
                 let span = set.span();
                 let message = format!("`{flag}` stays `true` if anything after this throws: it is reset outside `finally`");
                 out.push(cx.text_finding(&RULE, span.start, span.end, flag, message));
@@ -101,4 +101,44 @@ fn sets(cx: &Cx, statement: &Statement, flag: &str, value: bool) -> bool {
 fn is_assignment(cx: &Cx, e: &Expression, flag: &str, value: bool) -> bool {
     matches!(e.get_inner_expression(), Expression::AssignmentExpression(a)
         if a.left.span().source_text(cx.text()) == flag && matches!(a.right.get_inner_expression(), Expression::BooleanLiteral(b) if b.value == value))
+}
+
+/// Every `await` after the flag is set waits on a same-file function that catches whatever it raises.
+fn awaits_never_reject(cx: &Cx, function: Option<oxc_semantic::NodeId>, after: u32, within: oxc_span::Span) -> bool {
+    let mut awaited = cx
+        .in_span(within)
+        .filter(|n| cx.enclosing_function(n.id()) == function && n.kind().span().start > after)
+        .filter_map(|n| match n.kind() {
+            AstKind::AwaitExpression(a) => Some(&a.argument),
+            _ => None,
+        })
+        .peekable();
+    awaited.peek().is_some() && awaited.all(|argument| catches_everything(cx, argument))
+}
+
+fn catches_everything(cx: &Cx, argument: &Expression) -> bool {
+    let Expression::CallExpression(call) = argument.get_inner_expression() else { return false };
+    let Expression::Identifier(callee) = call.callee.get_inner_expression() else { return false };
+    let scoping = cx.semantic.scoping();
+    let Some(symbol) = callee.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    let declaration = scoping.symbol_declaration(symbol);
+    let kind = match cx.semantic.nodes().kind(declaration) {
+        AstKind::VariableDeclarator(d) => match d.init.as_ref().map(Expression::get_inner_expression) {
+            Some(Expression::ArrowFunctionExpression(f)) => match &f.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) => Some(&b.statements),
+                _ => None,
+            },
+            Some(Expression::FunctionExpression(f)) => f.body.as_ref().map(|b| &b.statements),
+            _ => None,
+        },
+        AstKind::Function(f) => f.body.as_ref().map(|b| &b.statements),
+        _ => None,
+    };
+    kind.is_some_and(|statements| lone_catch(statements))
+}
+
+/// A body that is one `try` whose `catch` does not throw.
+fn lone_catch(statements: &[Statement]) -> bool {
+    let [Statement::TryStatement(t)] = statements else { return false };
+    t.finalizer.is_none() && t.handler.as_ref().is_some_and(|h| !h.body.body.iter().any(|s| matches!(s, Statement::ThrowStatement(_))))
 }

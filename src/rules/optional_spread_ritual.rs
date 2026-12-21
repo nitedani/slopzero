@@ -1,6 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, MODULE_ANCHOR, Witness};
-use crate::model::{FileKind, Program};
+use crate::model::{FileKind, Program, RepoPath};
+use crate::workspace::join;
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -23,6 +24,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     for (file, facts) in program.files.iter().enumerate() {
         if facts.kind == FileKind::Source && !facts.seams.optional_spreads.is_empty() {
             let package = program.workspace.package_of(&facts.path).map_or("", |p| p.dir.as_str());
+            if exact_optional_property_types(program, package) {
+                continue;
+            }
             packages.entry(package).or_default().push(file);
         }
     }
@@ -47,4 +51,10 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         }
         out.push(finding);
     }
+}
+
+/// With `exactOptionalPropertyTypes` an explicit `undefined` is not a valid optional value, so the spread is required.
+fn exact_optional_property_types(program: &Program, package: &str) -> bool {
+    let Some(config) = join(package, "tsconfig.json").map(RepoPath::new) else { return false };
+    program.snapshot.configs.options.get(&config).and_then(|options| options.get("exactOptionalPropertyTypes").as_bool()).unwrap_or(false)
 }

@@ -45,6 +45,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 }
                 AstKind::SwitchStatement(_) if switch_ends_it => break,
                 AstKind::TryStatement(t) if t.finalizer.as_ref().is_some_and(|f| f.span.contains_inclusive(span)) => {
+                    if !can_throw(cx, t.block.span) {
+                        break;
+                    }
                     let message = format!("this `{word}` leaves the `finally`, so an error thrown in the `try` is lost");
                     out.push(cx.finding(&RULE, node.id(), message));
                     break;
@@ -54,4 +57,19 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
         }
     }
+}
+
+/// The `try` body calls, constructs, awaits or throws, so it can raise something for the `finally` to swallow.
+fn can_throw(cx: &Cx, body: oxc_span::Span) -> bool {
+    cx.in_span(body).any(|n| {
+        matches!(
+            n.kind(),
+            AstKind::CallExpression(_)
+                | AstKind::NewExpression(_)
+                | AstKind::ThrowStatement(_)
+                | AstKind::AwaitExpression(_)
+                | AstKind::TaggedTemplateExpression(_)
+                | AstKind::YieldExpression(_)
+        )
+    })
 }

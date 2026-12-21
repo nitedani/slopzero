@@ -37,6 +37,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if delay.is_none_or(is_zero) {
             continue;
         }
+        if is_helper_definition(cx, node.id(), call) || is_deadline(call) || is_quiescence(cx, node.id()) {
+            continue;
+        }
         if !faked.iter().any(|s| s.contains_inclusive(call.span)) {
             out.push(cx.finding(&RULE, node.id(), format!("this test waits on real time with `{name}`")));
         }
@@ -56,4 +59,52 @@ fn scope(cx: &Cx, call: NodeId) -> Span {
         _ => None,
     });
     block.map_or(Span::new(0, cx.text().len() as u32), |id| cx.semantic.nodes().kind(id).span())
+}
+
+/// `setTimeout(resolve, ms)` where `ms` is a parameter outside any test: the helper, not a test waiting.
+fn is_helper_definition(cx: &Cx, at: NodeId, call: &oxc_ast::ast::CallExpression) -> bool {
+    if cx.ancestors(at).any(|(_, k)| matches!(k, AstKind::CallExpression(c) if is_test_call(c))) {
+        return false;
+    }
+    let scoping = cx.semantic.scoping();
+    call.arguments.iter().skip(1).filter_map(Argument::as_expression).any(|e| match e.get_inner_expression() {
+        Expression::Identifier(id) => {
+            id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|s| super::is_parameter(cx, s))
+        }
+        _ => false,
+    })
+}
+
+/// `setTimeout(() => reject(new Error('timed out')), 45_000)`: a safety net that fires only when the test is already failing.
+fn is_deadline(call: &oxc_ast::ast::CallExpression) -> bool {
+    let Some(Expression::ArrowFunctionExpression(f)) = call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression)
+    else {
+        return false;
+    };
+    let only = match &f.body {
+        oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => match &body.statements[..] {
+            [oxc_ast::ast::Statement::ExpressionStatement(s)] => Some(&s.expression),
+            _ => None,
+        },
+        other => other.as_expression(),
+    };
+    matches!(only.map(Expression::get_inner_expression), Some(Expression::CallExpression(c)) if super::callee_name(&c.callee).is_some_and(|n| n.starts_with("reject")))
+}
+
+/// `await sleep(50)` followed by an assertion on how many events arrived: the test waits to see nothing more happen.
+fn is_quiescence(cx: &Cx, at: NodeId) -> bool {
+    let Some(statement) = cx.ancestors(at).find_map(|(id, k)| matches!(k, AstKind::ExpressionStatement(_)).then_some(id)) else {
+        return false;
+    };
+    let Some(statements) = cx.sibling_statements(statement) else { return false };
+    let end = cx.semantic.nodes().kind(statement).span().end;
+    let Some(next) = statements.iter().find(|s| s.span().start >= end) else { return false };
+    let oxc_ast::ast::Statement::ExpressionStatement(next) = next else { return false };
+    let call = match next.expression.get_inner_expression() {
+        Expression::AwaitExpression(a) => &a.argument,
+        e => e,
+    };
+    let Expression::CallExpression(call) = call.get_inner_expression() else { return false };
+    let Some(a) = super::assertion(call) else { return false };
+    a.subject.is_some_and(|subject| matches!(subject.get_inner_expression(), Expression::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "length" | "size")))
 }
