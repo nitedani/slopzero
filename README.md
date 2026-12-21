@@ -17,7 +17,7 @@ pnpm dlx slopzero --format html > report.html
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
-  <img alt="slopzero HTML report showing Correctness, Shape, Types, Tests, and Docs lenses with floating-promise findings and collapsible Evidence" src="assets/report-light.png">
+  <img alt="slopzero unified HTML report grouped by file, defaulting to the verified patch view alongside issues in each file across Correctness, Shape, Types, Tests, and Docs lenses" src="assets/report-light.png">
 </picture>
 
 ## What it proves automatically
@@ -37,7 +37,7 @@ Fixes cover both local bugs (async, types, safety) and structural refactors such
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diff-studio-dark.png">
-  <img alt="slopzero Patch view showing edited files, resolved finding count, Download patch and Copy patch controls, and inline syntax-highlighted diffs" src="assets/diff-studio-light.png">
+  <img alt="slopzero unified HTML report in split diff view showing file checkboxes, verified multi-file patch summary, Download patch and Copy patch controls, and side-by-side syntax-highlighted diffs" src="assets/diff-studio-light.png">
 </picture>
 
 ## Check a function or a sequence of actions
