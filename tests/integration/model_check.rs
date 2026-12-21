@@ -451,3 +451,44 @@ function countMatchesCurrent() {
     assert!(inv[0].message.contains("countMatchesCurrent"), "{}", inv[0].message);
     assert!(inv[0].message.contains("resetCurrent"), "{}", inv[0].message);
 }
+
+#[test]
+fn inline_invariant_in_production_ts_handles_ambient_globals_external_calls_and_unknown_unions() {
+    let prod_file = r#"
+export { setChannelError, getChannelError }
+
+declare function debugLog(msg: string, val: unknown): void;
+declare function getGlobalObject<T>(key: string, init: T): T;
+
+type HasErr = false | { err: unknown };
+const globalObject = getGlobalObject('errors.ts', {
+  runtime: false as HasErr,
+  build: false as HasErr,
+});
+
+function setChannelError(val: { runtime: HasErr } | { build: HasErr }) {
+  debugLog('setChannelError()', val);
+  if (typeof process !== 'undefined') return;
+  if ('runtime' in val) globalObject.runtime = val.runtime;
+  if ('build' in val) globalObject.build = val.build;
+}
+
+function getChannelError() {
+  return globalObject.build || globalObject.runtime;
+}
+
+/** @invariant */
+function buildErrorVisible() {
+  return !globalObject.build || Boolean(getChannelError());
+}
+
+/** @invariant */
+function channelsMutuallyExclusive() {
+  return !(Boolean(globalObject.build) && Boolean(globalObject.runtime));
+}
+"#;
+    let inv = run_rules(&[("src/errors.ts", prod_file)], &["spec-invariant-violation", "unused-binding"]);
+    assert_eq!(inv.len(), 1, "expected only channelsMutuallyExclusive violation: {inv:?}");
+    assert!(inv[0].message.contains("channelsMutuallyExclusive"), "{}", inv[0].message);
+    assert!(inv[0].message.contains("setChannelError"), "{}", inv[0].message);
+}

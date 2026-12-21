@@ -654,6 +654,7 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
         symmetric_groups,
         check_deadlock,
         strict_throws,
+        allow_external: !is_tla_file && !strict_throws,
         refines_target: refines_target_spec,
     })
 }
@@ -1199,6 +1200,7 @@ fn lower_type(ty: &TSType, aliases: &BTreeMap<String, Domain>) -> Option<Domain>
         TSType::TSStringKeyword(_) => Some(Domain::String),
         TSType::TSNullKeyword(_) => Some(Domain::Null),
         TSType::TSUndefinedKeyword(_) => Some(Domain::Undefined),
+        TSType::TSUnknownKeyword(_) | TSType::TSAnyKeyword(_) => Some(Domain::Literals(vec![Val::Str("v".into())])),
         TSType::TSLiteralType(lit) => match &lit.literal {
             oxc_ast::ast::TSLiteral::BooleanLiteral(b) => Some(Domain::Literals(vec![Val::Bool(b.value)])),
             oxc_ast::ast::TSLiteral::NumericLiteral(n) => Some(Domain::Literals(vec![Val::num(n.value)])),

@@ -585,6 +585,9 @@ pub struct SpecModule {
     pub symmetric_groups: Vec<Vec<String>>,
     pub check_deadlock: bool,
     pub strict_throws: bool,
+    /// Production `.ts` files with inline `@invariant` tags may call unmodeled external helpers
+    /// or touch host globals (`window`, `process`, `console`); treat those as abstract no-ops.
+    pub allow_external: bool,
     pub refines_target: Option<Box<SpecModule>>,
 }
 
@@ -1054,7 +1057,11 @@ impl<'a> Env<'a> {
         match expr {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::This => self.this_stack.last().cloned().ok_or_else(|| EvalFlow::RuntimeTrap("ReferenceError: this is undefined".into())),
-            Expr::Var(name) => self.lookup(name).ok_or_else(|| EvalFlow::RuntimeTrap(format!("ReferenceError: {name} is not defined"))),
+            Expr::Var(name) => match self.lookup(name) {
+                Some(v) => Ok(v),
+                None if self.module.allow_external && is_ambient_host_global(name) => Ok(Val::Obj(BTreeMap::new())),
+                None => Err(EvalFlow::RuntimeTrap(format!("ReferenceError: {name} is not defined"))),
+            },
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
@@ -1131,7 +1138,16 @@ impl<'a> Env<'a> {
             Expr::NewInstance { class, args } => {
                 let mut evaluated = Vec::with_capacity(args.len());
                 for a in args {
-                    evaluated.push(self.eval_expr(a)?);
+                    if self.module.allow_external && matches!(a, Expr::Arrow { .. }) {
+                        evaluated.push(Val::Undefined);
+                    } else if self.module.allow_external
+                        && let Expr::Var(n) = a
+                        && self.lookup(n).is_none()
+                    {
+                        evaluated.push(Val::Undefined);
+                    } else {
+                        evaluated.push(self.eval_expr(a)?);
+                    }
                 }
                 let cls = self
                     .module
@@ -1166,7 +1182,13 @@ impl<'a> Env<'a> {
                 read_index(&val, &index, *optional)
             }
             Expr::Unary(op, inner) => {
-                let v = self.eval_expr(inner)?;
+                let v = if matches!(op, UnOp::Typeof)
+                    && let Expr::Var(name) = inner.as_ref()
+                {
+                    self.lookup(name).unwrap_or(Val::Undefined)
+                } else {
+                    self.eval_expr(inner)?
+                };
                 Ok(match op {
                     UnOp::Not => Val::Bool(!v.truthy()),
                     UnOp::Neg => Val::num(-v.as_num()),
@@ -1264,7 +1286,16 @@ impl<'a> Env<'a> {
                 }
                 let mut evaluated = Vec::with_capacity(args.len());
                 for a in args {
-                    evaluated.push(self.eval_expr(a)?);
+                    if self.module.allow_external && matches!(a, Expr::Arrow { .. }) {
+                        evaluated.push(Val::Undefined);
+                    } else if self.module.allow_external
+                        && let Expr::Var(n) = a
+                        && self.lookup(n).is_none()
+                    {
+                        evaluated.push(Val::Undefined);
+                    } else {
+                        evaluated.push(self.eval_expr(a)?);
+                    }
                 }
                 if callee == "Boolean" {
                     return Ok(Val::Bool(evaluated.first().is_some_and(Val::truthy)));
@@ -1284,8 +1315,13 @@ impl<'a> Env<'a> {
                     .iter()
                     .find(|h| h.name == *callee)
                     .or_else(|| self.module.actions.iter().find(|a| a.func.name == *callee).map(|a| &a.func))
-                    .or_else(|| self.module.properties.iter().find(|p| p.func.name == *callee).map(|p| &p.func))
-                    .ok_or_else(|| EvalFlow::RuntimeTrap(format!("ReferenceError: {callee} is not defined")))?;
+                    .or_else(|| self.module.properties.iter().find(|p| p.func.name == *callee).map(|p| &p.func));
+                let Some(helper) = helper else {
+                    if self.module.allow_external {
+                        return Ok(Val::Undefined);
+                    }
+                    return Err(EvalFlow::RuntimeTrap(format!("ReferenceError: {callee} is not defined")));
+                };
                 self.call_fn(helper, &evaluated)
             }
             Expr::Method { obj, name, args, optional } => self.eval_method(obj, name, args, *optional),
@@ -1379,7 +1415,16 @@ impl<'a> Env<'a> {
             if let Some(helper) = self.module.helpers.iter().find(|h| h.name == qualified) {
                 let mut evaluated = Vec::with_capacity(args.len());
                 for a in args {
-                    evaluated.push(self.eval_expr(a)?);
+                    if self.module.allow_external && matches!(a, Expr::Arrow { .. }) {
+                        evaluated.push(Val::Undefined);
+                    } else if self.module.allow_external
+                        && let Expr::Var(n) = a
+                        && self.lookup(n).is_none()
+                    {
+                        evaluated.push(Val::Undefined);
+                    } else {
+                        evaluated.push(self.eval_expr(a)?);
+                    }
                 }
                 return self.call_fn(helper, &evaluated);
             }
@@ -1687,6 +1732,10 @@ fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
         Expr::Index { obj, idx, optional: false } => Some(LValue::Index(Box::new(expr_to_lvalue(obj)?), (**idx).clone())),
         _ => None,
     }
+}
+
+fn is_ambient_host_global(name: &str) -> bool {
+    matches!(name, "window" | "globalThis" | "document" | "process" | "console" | "self" | "navigator" | "location" | "history")
 }
 
 fn read_member(val: &Val, prop: &str, optional: bool) -> Result<Val, EvalFlow> {
@@ -2706,6 +2755,7 @@ mod tests {
             symmetric_groups: Vec::new(),
             check_deadlock: false,
             strict_throws: false,
+            allow_external: false,
             refines_target: None,
         }
     }
@@ -2769,6 +2819,7 @@ mod tests {
             symmetric_groups: vec![vec!["u1".into(), "u2".into(), "u3".into()]],
             check_deadlock: false,
             strict_throws: false,
+            allow_external: false,
             refines_target: None,
         };
         let report = check_spec(&module);
