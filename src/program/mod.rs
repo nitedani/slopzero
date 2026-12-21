@@ -337,7 +337,9 @@ fn build_from_checked<E>(
             cached_rules.insert(id, batch);
         }
         for pending_id in ["ignored-pure-return", "unthrowing-try"] {
-            if let Some(batch) = base.program_rule_findings.get(pending_id) {
+            if !cached_rules.contains_key(pending_id)
+                && let Some(batch) = base.program_rule_findings.get(pending_id)
+            {
                 findings.extend(batch.iter().cloned());
                 cached_rules.insert(pending_id, Arc::clone(batch));
             }
@@ -434,7 +436,9 @@ fn build_from_checked<E>(
             cached_rules.insert(id, batch);
         }
         for pending_id in ["ignored-pure-return", "unthrowing-try"] {
-            if let Some(batch) = base.program_rule_findings.get(pending_id) {
+            if !cached_rules.contains_key(pending_id)
+                && let Some(batch) = base.program_rule_findings.get(pending_id)
+            {
                 findings.extend(batch.iter().cloned());
                 cached_rules.insert(pending_id, Arc::clone(batch));
             }
@@ -685,13 +689,12 @@ pub(crate) mod passes {
 
 /// Directed causal-cone trigger index for sound reuse of heavy `study/*` proof findings across
 /// incremental `rebuild_checked` calls. A proof rule is reused from `base` only when:
-/// 1. Neither `base` nor `head` has any finding (or witness) for that rule in the causal cone
-///    `forward(changed) ∪ backward(changed)` (transitive imports ∪ transitive importers), AND
-/// 2. Zero files in that causal cone (in `base` or `head`) contain any required trigger token.
+/// Cached study-proof reuse context: a `study/*` rule can reuse `base`'s findings in
+/// `RebuildMode::Full` only when no source file in the causal cone changed and no cached finding
+/// or witness lies inside the dirty cone.
 struct DirtyProofContext<'a> {
     dirty_has_source: bool,
     dirty_paths: std::collections::HashSet<&'a RepoPath>,
-    dirty_texts: Vec<&'a str>,
 }
 
 impl<'a> DirtyProofContext<'a> {
@@ -760,16 +763,12 @@ impl<'a> DirtyProofContext<'a> {
     fn new_local(base: &'a Program, head: &'a Program, changed: &BTreeSet<RepoPath>) -> Self {
         let mut dirty_has_source = false;
         let mut dirty_paths = std::collections::HashSet::new();
-        let mut dirty_texts = Vec::new();
         for path in changed {
             if let Some(id) = head.file(path) {
                 let p = &head.files[id].path;
                 dirty_paths.insert(p);
                 if head.files[id].kind == crate::model::FileKind::Source {
                     dirty_has_source = true;
-                    if let Some(t) = head.snapshot.text(p) {
-                        dirty_texts.push(&t[..]);
-                    }
                 }
                 for (_, to, _) in head.imports.of(id) {
                     dirty_paths.insert(&head.files[to].path);
@@ -777,21 +776,16 @@ impl<'a> DirtyProofContext<'a> {
             }
             if let Some(id) = base.file(path) {
                 let p = &base.files[id].path;
-                let newly = dirty_paths.insert(p);
+                dirty_paths.insert(p);
                 if base.files[id].kind == crate::model::FileKind::Source {
                     dirty_has_source = true;
-                    if let Some(t) = base.snapshot.text(p)
-                        && (newly || head.snapshot.text(p).is_none_or(|ht| !Arc::ptr_eq(ht, t)))
-                    {
-                        dirty_texts.push(&t[..]);
-                    }
                 }
                 for (_, to, _) in base.imports.of(id) {
                     dirty_paths.insert(&base.files[to].path);
                 }
             }
         }
-        Self { dirty_has_source, dirty_paths, dirty_texts }
+        Self { dirty_has_source, dirty_paths }
     }
 
     fn new(base: &'a Program, head: &'a Program, changed: &BTreeSet<RepoPath>) -> Self {
@@ -799,137 +793,111 @@ impl<'a> DirtyProofContext<'a> {
         let head_cone = Self::causal_cone(head, changed);
         let mut dirty_has_source = false;
         let mut dirty_paths = std::collections::HashSet::new();
-        let mut dirty_texts = Vec::new();
         for (id, &is_dirty) in head_cone.iter().enumerate() {
             if !is_dirty {
                 continue;
             }
-            let path = &head.files[id].path;
-            dirty_paths.insert(path);
+            dirty_paths.insert(&head.files[id].path);
             if head.files[id].kind == crate::model::FileKind::Source {
                 dirty_has_source = true;
-                if let Some(t) = head.snapshot.text(path) {
-                    dirty_texts.push(&t[..]);
-                }
             }
         }
         for (id, &is_dirty) in base_cone.iter().enumerate() {
             if !is_dirty {
                 continue;
             }
-            let path = &base.files[id].path;
-            let newly_inserted = dirty_paths.insert(path);
+            dirty_paths.insert(&base.files[id].path);
             if base.files[id].kind == crate::model::FileKind::Source {
                 dirty_has_source = true;
-                if let Some(t) = base.snapshot.text(path)
-                    && (newly_inserted || head.snapshot.text(path).is_none_or(|ht| !Arc::ptr_eq(ht, t)))
-                {
-                    dirty_texts.push(&t[..]);
-                }
             }
         }
-        Self { dirty_has_source, dirty_paths, dirty_texts }
+        Self { dirty_has_source, dirty_paths }
     }
 
     fn can_reuse(&self, rule_id: &str, cached: &[Finding]) -> bool {
-        let Some(triggers) = proof_rule_triggers(rule_id) else {
-            return false;
-        };
-        if cached.iter().any(|f| self.dirty_paths.contains(&f.path) || f.witness.iter().any(|w| self.dirty_paths.contains(&w.path))) {
+        if !is_study_proof_rule(rule_id) || self.dirty_has_source {
             return false;
         }
-        if !self.dirty_has_source {
-            return true;
-        }
-        if triggers.is_empty() {
-            return false;
-        }
-        !self.dirty_texts.iter().any(|text| triggers.iter().any(|tok| text.contains(tok)))
+        !cached.iter().any(|f| self.dirty_paths.contains(&f.path) || f.witness.iter().any(|w| self.dirty_paths.contains(&w.path)))
     }
 }
 
-/// Conservative required source-text tokens for heavy `study/*` proof engines. If NONE of these
-/// tokens appears anywhere in the edited connected component (in `base` or `head`), the proof
-/// engine cannot possibly emit a new finding in that component.
-fn proof_rule_triggers(rule_id: &str) -> Option<&'static [&'static str]> {
-    Some(match rule_id {
-        "lease-deadline-gap" => &["setTimeout", "setInterval", "AbortSignal", "timeout", "deadline", "lease"],
-        "crash-unsafe-persistence" => &["readFile", "writeFile", "appendFile", "rename", "openSync", "Bun.file", "Bun.write", "fs."],
-        "unread-response-body-leak" => &["fetch", "Response"],
-        "utf8-chunk-boundary-corruption" => &["TextDecoder", "StringDecoder", "toString", "Buffer", "Uint8Array"],
-        "reentrant-reviver-path-pollution" => &["JSON.parse", "reviver", "__proto__", "constructor", "prototype"],
-        "sourcemap-wrapper-offset-drift" => &["mappings", "sourceMap", "SourceMap", "vlq", "VLQ", "sourcesContent"],
-        "histogram-bucket-conservation" => &["bucket", "Bucket", "histogram", "Histogram", "observe", "+Inf"],
-        "sql-dropped-limit-zero" => &["limit", "LIMIT", "offset", "OFFSET", "select", "SELECT", "sql", "SQL"],
-        "sql-upsert-conflict-truncation" => &["CONFLICT", "conflict", "upsert", "UPSERT", "INSERT", "insert", "onConflict"],
-        "http-negotiation-specificity-bug" => &["accept", "Accept", "quality", "q=", "negotiate", "mediaType"],
-        "json-pointer-resolution-bug" => &["~0", "~1", "Pointer", "pointer", "jsonPointer"],
-        "quoted-metric-description-loss" => &["Server-Timing", "desc=", "timing", "Timing", "metric"],
-        "ssr-hydration-marker-mismatch" => &["hydrate", "Hydrate", "renderToString", "ssr", "SSR", "marker"],
-        "strict-mode-effect-replay-drift" => &["useEffect", "useLayoutEffect", "createEffect", "onMount"],
-        "clamped-timer-reset-cycle" => &["setTimeout", "setInterval", "clearTimeout", "clearInterval"],
-        "spent-throttle-handle" => &["setTimeout", "setInterval", "clearTimeout", "throttle", "debounce"],
-        "orphaned-response-completion" => &["fetch", "Response", "respondWith", "writeHead", ".end(", ".finish("],
-        "missed-initial-abort" => &["AbortController", "AbortSignal", "aborted", "addEventListener"],
-        "backing-buffer-retention" => &["Buffer", "ArrayBuffer", "Uint8Array", "subarray", "byteOffset"],
-        "symbol-log-redaction-bypass" => &["Symbol", "redact", "sanitize", "mask", "inspect"],
-        "route-hook-pathname-mismatch" => &["pathname", "usePathname", "useLocation", "useRoute", "router", "Router"],
-        "stream-premature-write-before-drain" => &["drain", ".write(", "Writable", "highWaterMark", "backpressure"],
-        "superseded-stream-write" => &["Writable", "getWriter", ".write(", "AbortController", "stream"],
-        "half-open-range-rounding" => &["Math.floor", "Math.ceil", "Math.round", "Math.trunc", "range", "Range"],
-        "replacement-template-drift" => &[".replace(", ".replaceAll(", "$&", "$1", "$$"],
-        "form-value-redecode" => &["FormData", "URLSearchParams", "decodeURIComponent", "urlencoded"],
-        "post-flush-cursor-skip" => &["flush", "cursor", "offset", "position", "index"],
-        "reused-equality-match" => &["RegExp", ".exec(", ".test(", "lastIndex"],
-        "dst-elapsed-time-drift" => &["Date", "getTime", "getTimezoneOffset", "86400", "3600"],
-        "concurrent-scope-ownership-leak" => &["AbortController", "AsyncLocalStorage", "dispose", "Symbol.dispose", "scope", "Scope"],
-        "async-publication-barrier-race" => &["Promise", "async", "await", "publish", "emit", "notify", "subscribe"],
-        "reentrant-once-callback" => &["once", "Once", "unsubscribe", "off", "removeListener", "dispose"],
-        "stale-handle-removal-notify" => &["delete", "splice", "remove", "unsubscribe", "off", "notify", "emit", "listeners"],
-        "subscribe-gap-stale-snapshot" => &["subscribe", "getSnapshot", "useSyncExternalStore", "listener", "observer"],
-        "captured-generated-constant" => &["emit", "generate", "compile", "codegen", "template", "ast"],
-        "thenable-slot-release" => &["then", "Promise", "resolve", "reject", "release", "lock", "semaphore"],
-        "fastpath-transcript-divergence" => &["fastPath", "fast_path", "transcript", "replay", "stream", "flush", "chunk"],
-        "stacked-retry" => &["retry", "Retry", "retries", "attempt", "backoff"],
-        "logical-clock-id-reuse" => &["clock", "Clock", "timestamp", "now", "counter", "seq", "sequence"],
-        "async-generator-cancel-deadlock" => &["yield", "AsyncGenerator", "Symbol.asyncIterator", "return(", "throw("],
-        "memo-cache-key-omission" => &["memo", "Memo", "cache", "Cache", "WeakMap", "Map"],
-        "unpaired-registry-contract" => &["register", "unregister", "registry", "Registry", "subscribe", "unsubscribe"],
-        "uncleared-interval" => &["setInterval", "clearInterval"],
-        "cyclic-next-hop-reconstruction" => &["nextHop", "next_hop", "visited", "cycle", "parent", "predecessor"],
-        "exhausted-retry-input" => &["retry", "Retry", "body", "Body", "stream", "ReadableStream", "clone"],
-        "array-length-string-invalidation" => &[".length", "length", "join(", "slice(", "splice("],
-        "absent-consumer-break" => &["export", "package.json", "exports"],
-        "destructuring-elision-slot-shift" => &[", ,", ",,", "destructure"],
-        "duplicate-constructor-projection" => &["constructor", "prototype", "Object.create"],
-        "duplicate-index-policy" => &["index", "Index", "sort", "order"],
-        "duplicate-listener-dispatch" => &["addEventListener", "on(", "emit(", "listener", "dispatch"],
-        "duplicate-literal-catalog" => &["switch", "case ", "enum ", "Record<"],
-        "duplicate-regexp-language" => &["RegExp", "new RegExp", "/"],
-        "duplicate-retry-protocol" => &["retry", "Retry", "backoff", "attempt"],
-        "fragmented-permit-deadlock" => &["acquire", "release", "permit", "semaphore", "mutex", "lock"],
-        "incremental-line-break-drift" => &["\\n", "\\r", "line", "split", "chunk"],
-        "inherited-error-node" => &["issues", "path", "errors", "ZodError", "in "],
-        "missing-generated-value-encoder" => &["encode", "serialize", "stringify", "generate"],
-        "multivalue-field-loss" => &["getAll", "append", "Headers", "FormData", "URLSearchParams", "set-cookie"],
-        "namespace-default-substitution" => &["import *", "__esModule", "default", "interop"],
-        "redundant-sort-pass" => &[".sort(", ".toSorted("],
-        "repeated-immutable-map-rebuild" => &["new Map", "new Set", "Object.fromEntries"],
-        "response-encoding-drift" => &["Content-Encoding", "gzip", "deflate", "brotli", "Response", "compress"],
-        "same-value-zero-folding" => &["-0", "NaN", "Object.is", "SameValue", "new Map", "new Set"],
-        "schema-allof-false-accept" => &["allOf", "oneOf", "anyOf", "schema", "Schema"],
-        "schema-import-emission-drift" => &["import ", "emit", "generate", "schema"],
-        "schema-length-unit-mismatch" => &["minLength", "maxLength", "byteLength", "codePoint", "length"],
-        "shadowed-conditional-export" => &["exports", "conditions", "package.json"],
-        "transaction-boundary-leak" => &["transaction", "BEGIN", "COMMIT", "ROLLBACK", "tx."],
-        "valued-branch-pruning" => &["switch", "if (", "else", "branch", "prune"],
-        "wire-identity-drift" => &["JSON.stringify", "JSON.parse", "serialize", "deserialize", "wire"],
-        _ => return None,
-    })
-}
-
 pub(crate) fn is_study_proof_rule(rule_id: &str) -> bool {
-    proof_rule_triggers(rule_id).is_some() || rule_id == "ci-typecheck-blind-spot"
+    matches!(
+        rule_id,
+        "lease-deadline-gap"
+            | "crash-unsafe-persistence"
+            | "unread-response-body-leak"
+            | "utf8-chunk-boundary-corruption"
+            | "reentrant-reviver-path-pollution"
+            | "sourcemap-wrapper-offset-drift"
+            | "histogram-bucket-conservation"
+            | "sql-dropped-limit-zero"
+            | "sql-upsert-conflict-truncation"
+            | "http-negotiation-specificity-bug"
+            | "json-pointer-resolution-bug"
+            | "quoted-metric-description-loss"
+            | "ssr-hydration-marker-mismatch"
+            | "strict-mode-effect-replay-drift"
+            | "clamped-timer-reset-cycle"
+            | "spent-throttle-handle"
+            | "orphaned-response-completion"
+            | "missed-initial-abort"
+            | "backing-buffer-retention"
+            | "symbol-log-redaction-bypass"
+            | "route-hook-pathname-mismatch"
+            | "stream-premature-write-before-drain"
+            | "superseded-stream-write"
+            | "half-open-range-rounding"
+            | "replacement-template-drift"
+            | "form-value-redecode"
+            | "post-flush-cursor-skip"
+            | "reused-equality-match"
+            | "dst-elapsed-time-drift"
+            | "concurrent-scope-ownership-leak"
+            | "async-publication-barrier-race"
+            | "reentrant-once-callback"
+            | "stale-handle-removal-notify"
+            | "subscribe-gap-stale-snapshot"
+            | "captured-generated-constant"
+            | "thenable-slot-release"
+            | "fastpath-transcript-divergence"
+            | "stacked-retry"
+            | "logical-clock-id-reuse"
+            | "async-generator-cancel-deadlock"
+            | "memo-cache-key-omission"
+            | "unpaired-registry-contract"
+            | "uncleared-interval"
+            | "cyclic-next-hop-reconstruction"
+            | "exhausted-retry-input"
+            | "array-length-string-invalidation"
+            | "absent-consumer-break"
+            | "destructuring-elision-slot-shift"
+            | "duplicate-constructor-projection"
+            | "duplicate-index-policy"
+            | "duplicate-listener-dispatch"
+            | "duplicate-literal-catalog"
+            | "duplicate-regexp-language"
+            | "duplicate-retry-protocol"
+            | "fragmented-permit-deadlock"
+            | "incremental-line-break-drift"
+            | "inherited-error-node"
+            | "missing-generated-value-encoder"
+            | "multivalue-field-loss"
+            | "namespace-default-substitution"
+            | "redundant-sort-pass"
+            | "repeated-immutable-map-rebuild"
+            | "response-encoding-drift"
+            | "same-value-zero-folding"
+            | "schema-allof-false-accept"
+            | "schema-import-emission-drift"
+            | "schema-length-unit-mismatch"
+            | "shadowed-conditional-export"
+            | "transaction-boundary-leak"
+            | "valued-branch-pruning"
+            | "wire-identity-drift"
+            | "ci-typecheck-blind-spot"
+    )
 }
 
 /// Copies `base.summaries` into `head`'s function ID space in O(N_functions) (~1ms) so light
@@ -982,7 +950,7 @@ fn copy_base_summaries(base: &Program, head: &Program) -> Vec<crate::model::Summ
 /// proof engines — skipped by [`rebuild_light`] (reusing `base.program_rule_findings`) and always
 /// re-verified by full `rebuild_checked` on the composed end-state and on semantic/flow moves.
 pub(crate) fn is_heavy_program_rule(rule_id: &str) -> bool {
-    if proof_rule_triggers(rule_id).is_some() {
+    if is_study_proof_rule(rule_id) {
         return true;
     }
     matches!(

@@ -52,6 +52,16 @@ pub static LIVENESS_RULE: Rule = Rule {
     rewitness: None,
 };
 
+const SPEC_PROPERTY_TAGS: &[&str] = &["@invariant", "@always", "@eventually", "@constraint", "@actionConstraint", "@view", "@refines"];
+
+/// Whether the leading JSDoc/line comments immediately before byte offset `pos` declare a
+/// model-checker specification property tag (so inline invariants in production `.ts` files are
+/// not flagged by `unused-binding`).
+pub(crate) fn has_spec_tag_before(text: &str, pos: u32) -> bool {
+    let (tags, _) = leading_tags(text, pos);
+    SPEC_PROPERTY_TAGS.iter().any(|t| tags.contains(t))
+}
+
 fn is_spec_file(path: &RepoPath, text: &str) -> bool {
     let p = path.as_str();
     if p.ends_with(".tla.ts") || p.ends_with(".tla.tsx") {
@@ -489,6 +499,19 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
         }
     }
 
+    let is_tla_file = {
+        let p = path.as_str();
+        p.ends_with(".tla.ts") || p.ends_with(".tla.tsx")
+    };
+    let mut exported_names: BTreeSet<String> = BTreeSet::new();
+    for stmt in &parsed.program.body {
+        if let Statement::ExportNamedDeclaration(exp) = stmt {
+            for spec in &exp.specifiers {
+                exported_names.insert(spec.local.name().to_string());
+            }
+        }
+    }
+
     let mut vars: Vec<StateVar> = Vec::new();
     let mut raw_exports: Vec<(FnSpec, BTreeSet<&'static str>, Option<String>, bool)> = Vec::new();
     let mut var_names: BTreeSet<String> = BTreeSet::new();
@@ -501,6 +524,7 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
         if tags.contains("@strictThrows") {
             strict_throws = true;
         }
+        let has_tag = SPEC_PROPERTY_TAGS.iter().any(|t| tags.contains(t)) || tags.contains("@fair");
         match stmt {
             Statement::ClassDeclaration(c) => {
                 if let Some(cls) = lower_class(&lines, c.as_ref(), &type_aliases) {
@@ -512,6 +536,8 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
                     &lines,
                     vd.as_ref(),
                     false,
+                    &exported_names,
+                    has_tag,
                     &tags,
                     &refines_path,
                     &type_aliases,
@@ -523,8 +549,14 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
                 );
             }
             Statement::FunctionDeclaration(f) => {
-                if let Some((spec, _)) = lower_function(&lines, f.as_ref(), &type_aliases) {
-                    helpers.push(spec);
+                if let Some((spec, returns_bool)) = lower_function(&lines, f.as_ref(), &type_aliases) {
+                    let is_named_export = exported_names.contains(&spec.name);
+                    if !has_tag {
+                        helpers.push(spec.clone());
+                    }
+                    if has_tag || is_named_export {
+                        raw_exports.push((spec, tags, refines_path, returns_bool));
+                    }
                 }
             }
             Statement::ExportDeclaration(exp) => match &exp.declaration {
@@ -538,6 +570,8 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
                         &lines,
                         vd.as_ref(),
                         true,
+                        &exported_names,
+                        has_tag,
                         &tags,
                         &refines_path,
                         &type_aliases,
@@ -550,6 +584,9 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
                 }
                 Declaration::FunctionDeclaration(f) => {
                     if let Some((spec, returns_bool)) = lower_function(&lines, f.as_ref(), &type_aliases) {
+                        if !has_tag {
+                            helpers.push(spec.clone());
+                        }
                         raw_exports.push((spec, tags, refines_path, returns_bool));
                     }
                 }
@@ -599,10 +636,10 @@ fn extract_spec_from_program(program: &Program, file_id: FileId, visited: &mut B
             properties.push(PropertySpec { kind: PropKind::Invariant, func, target: None });
         } else if tags.contains("@fair") || stmts_mutate_any(&func.body, &var_names) {
             actions.push(ActionSpec { fair: tags.contains("@fair"), func });
-        } else if func.params.is_empty() {
+        } else if func.params.is_empty() && is_tla_file {
             let kind = if returns_bool || body_looks_boolean(&func.body) { PropKind::Invariant } else { PropKind::Check };
             properties.push(PropertySpec { kind, func, target: None });
-        } else {
+        } else if is_tla_file {
             actions.push(ActionSpec { fair: false, func });
         }
     }
@@ -681,11 +718,26 @@ fn expr_is_mutable_container(expr: &Expr) -> bool {
     matches!(expr, Expr::Object(_) | Expr::Array(_) | Expr::NewSet(_) | Expr::NewMap(_) | Expr::NewInstance { .. })
 }
 
+fn unwrap_singleton_container(expr: &Expr) -> Option<Expr> {
+    if expr_is_mutable_container(expr) {
+        return Some(expr.clone());
+    }
+    if let Expr::Call { args, .. } = expr
+        && let Some(last) = args.last()
+        && expr_is_mutable_container(last)
+    {
+        return Some(last.clone());
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_var_decl(
     lines: &LineIndex,
     vd: &oxc_ast::ast::VariableDeclaration,
     exported: bool,
+    exported_names: &BTreeSet<String>,
+    has_tag: bool,
     tags: &BTreeSet<&'static str>,
     refines_path: &Option<String>,
     aliases: &BTreeMap<String, Domain>,
@@ -698,14 +750,16 @@ fn collect_var_decl(
     for decl in &vd.declarations {
         let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
         let name = id.name.to_string();
+        let is_exposed = exported || has_tag || exported_names.contains(&name);
         if let Some(init) = &decl.init {
             match init.get_inner_expression() {
                 Expression::ArrowFunctionExpression(arrow) => {
                     if let Some((spec, returns_bool)) = lower_arrow_fn(lines, &name, decl.span, arrow, aliases) {
-                        if exported {
+                        if !has_tag {
+                            helpers.push(spec.clone());
+                        }
+                        if is_exposed {
                             raw_exports.push((spec, tags.clone(), refines_path.clone(), returns_bool));
-                        } else {
-                            helpers.push(spec);
                         }
                     }
                     continue;
@@ -713,10 +767,11 @@ fn collect_var_decl(
                 Expression::FunctionExpression(f) => {
                     if let Some((mut spec, returns_bool)) = lower_function(lines, f, aliases) {
                         spec.name = name;
-                        if exported {
+                        if !has_tag {
+                            helpers.push(spec.clone());
+                        }
+                        if is_exposed {
                             raw_exports.push((spec, tags.clone(), refines_path.clone(), returns_bool));
-                        } else {
-                            helpers.push(spec);
                         }
                     }
                     continue;
@@ -726,11 +781,16 @@ fn collect_var_decl(
         }
         let init_expr = decl.init.as_ref().and_then(lower_expr);
         // Top-level `let` AND mutable top-level `const` containers (`new Class()`, `new Set()`,
-        // `new Map()`, `{...}`, `[...]`) are tracked as state variables.
-        if vd.kind == VariableDeclarationKind::Let || init_expr.as_ref().is_some_and(expr_is_mutable_container) {
+        // `new Map()`, `{...}`, `[...]`, or singleton state holders wrapping one such as
+        // `getGlobalObject('...', { ... })`) are tracked as state variables.
+        if vd.kind == VariableDeclarationKind::Let {
             let domain = decl.type_annotation.as_ref().and_then(|ta| lower_type(&ta.type_annotation, aliases));
             var_names.insert(name.clone());
             vars.push(StateVar { name, span: span_of(lines, decl.span), init: init_expr, domain });
+        } else if let Some(container) = init_expr.as_ref().and_then(unwrap_singleton_container) {
+            let domain = decl.type_annotation.as_ref().and_then(|ta| lower_type(&ta.type_annotation, aliases));
+            var_names.insert(name.clone());
+            vars.push(StateVar { name, span: span_of(lines, decl.span), init: Some(container), domain });
         } else if vd.kind == VariableDeclarationKind::Const
             && let Some(init) = init_expr
         {

@@ -64,9 +64,16 @@ fn exempt(cx: &Cx, symbol: SymbolId, declaration: NodeId) -> bool {
     let nodes = cx.semantic.nodes();
     match nodes.kind(declaration) {
         AstKind::Function(f) if f.is_expression() => return true,
+        AstKind::Function(f) if super::spec_model::has_spec_tag_before(cx.semantic.source_text(), f.span.start) => return true,
         AstKind::Class(c) if c.is_expression() => return true,
         AstKind::FormalParameter(_) | AstKind::FormalParameterRest(_) => return true,
         AstKind::VariableDeclarator(d) => {
+            let parent = nodes.parent_node(declaration);
+            if let AstKind::VariableDeclaration(vd) = parent.kind()
+                && super::spec_model::has_spec_tag_before(cx.semantic.source_text(), vd.span.start)
+            {
+                return true;
+            }
             if let BindingPattern::ObjectPattern(pattern) = &d.id
                 && let Some(rest) = &pattern.rest
                 && !rest.span.contains_inclusive(cx.semantic.scoping().symbol_span(symbol))

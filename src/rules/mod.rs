@@ -377,7 +377,6 @@ pub static RULES: &[&Rule] = &[
     &proofs::CONCURRENT_SCOPE_OWNERSHIP_LEAK,
     &front::local::pack_tests::CONCURRENT_SNAPSHOT_WITHOUT_LOCAL_CONTEXT,
     &front::local::pack_tests::CONDITIONAL_EXPECT_IN_TEST,
-    &front::typecheck::CONFUSING_VOID_EXPRESSION,
     &front::local::console_log::RULE,
     &front::local::pack_modules::CONST_ENUM_HAZARD,
     &front::local::constant_binary_expression::RULE,

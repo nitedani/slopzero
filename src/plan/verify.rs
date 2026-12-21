@@ -3387,7 +3387,11 @@ fn bisect_culprit(candidates: &[usize], mut fails: impl FnMut(&[usize]) -> bool)
                     l = l[lm..].to_vec();
                 }
             }
-            return vec![l[0], partner];
+            let pair = vec![l[0], partner];
+            if fails(&pair) {
+                return pair;
+            }
+            return dag::isolate(candidates.to_vec(), fails);
         }
         fixed.push(left[0]);
         active = right.to_vec();

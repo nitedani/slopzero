@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn catalogs_cover_all_s1_s2_and_mined_rules() {
-        assert!(S1_RULES.len() >= 79, "expected >=79 S1 rules, got {}", S1_RULES.len());
+        assert!(S1_RULES.len() >= 78, "expected >=78 S1 rules, got {}", S1_RULES.len());
         assert_eq!(S2_RULES.len(), 16, "expected 16 S2 rules");
         assert_eq!(MINED_CANDIDATES.len(), 7, "expected 7 mined candidates");
     }

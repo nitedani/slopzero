@@ -123,7 +123,7 @@ def shared_evidence(page, binary, root):
     (root / "main.ts").write_text("""
         function dispatch(job: () => void) { job() }
         async function save() { await fetch('/save') }
-        export function run() { dispatch(save); dispatch(save) }
+        export function run() { if (save()) {} dispatch(save); dispatch(save) }
     """)
     path = root / "proof.html"
     path.write_bytes(subprocess.check_output(
@@ -132,14 +132,14 @@ def shared_evidence(page, binary, root):
     ))
     page.goto(path.as_uri())
     findings = page_data(page)["findings"]
-    assert len(findings) == 4
+    assert len(findings) == 3
     cards = page.locator("#problems article")
-    # Same line, distinct calls. Each call has a single reading with both rule IDs.
-    assert cards.count() == 2, page.locator("main").inner_text()
+    # Condition fires misused-promise; void callbacks fire only dropped-callback-promise (no duplication).
+    assert cards.count() == 3, page.locator("main").inner_text()
     page.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText: async t => window.proof = t}})")
-    cards.first.get_by_role("button", name="Copy finding for agent").click()
+    cards.nth(1).get_by_role("button", name="Copy finding for agent").click()
     text = page.evaluate("window.proof")
-    assert text.count("misused-promise") == text.count("dropped-callback-promise") == text.count("Failure") == 1
+    assert text.count("dropped-callback-promise") == 1 and "misused-promise" not in text
     secondary = next(f for f in findings if f["rule"] == "dropped-callback-promise")
     page.goto(path.as_uri() + "#f-" + str(secondary["index"]))
     page.wait_for_function("document.activeElement?.classList.contains('finding')")

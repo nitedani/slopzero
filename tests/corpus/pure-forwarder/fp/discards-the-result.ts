@@ -18,5 +18,4 @@ function fire(event: string) {
 
 export function run() {
   return [awaitGlobalContext('a'), fire('b')]
-  // ^ confusing-void-expression
 }

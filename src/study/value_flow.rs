@@ -371,7 +371,7 @@ fn collect<T: Send>(p: &Program, demand: Demand, extract: impl Fn(&mut Trace, Fu
             true
         })
         .collect();
-    if root_ids.len() >= 16 && demand != Demand::Clock {
+    if root_ids.len() >= 16 && !matches!(demand, Demand::Clock | Demand::Invalidation) {
         use rayon::prelude::*;
         let base = &tr;
         return root_ids

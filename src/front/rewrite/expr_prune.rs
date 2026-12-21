@@ -86,7 +86,6 @@ pub const S1_RULES: &[&str] = &[
     "hoist-regex",
     "hoistable-inner-function",
     "optional-chain-opportunity",
-    "confusing-void-expression",
     "nullish-default-opportunity",
     "redundant-boolean-comparison",
     "boolean-naming",
@@ -1762,7 +1761,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             "hoist-regex" => self.fix_hoist_regex(f).into_iter().collect(),
             "hoistable-inner-function" => self.fix_hoistable_inner_function(f).into_iter().collect(),
             "optional-chain-opportunity" => self.fix_optional_chain_opportunity(f).into_iter().collect(),
-            "confusing-void-expression" => self.fix_confusing_void_expression(f),
             "nullish-default-opportunity" => self.fix_nullish_default_opportunity(f).into_iter().collect(),
             "redundant-boolean-comparison" => self.fix_redundant_boolean_comparison(f).into_iter().collect(),
             "boolean-naming" => self.fix_boolean_naming(f).into_iter().collect(),
@@ -2013,78 +2011,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             }
             _ => None,
         }
-    }
-
-    /// `confusing-void-expression`: `return voidFn()` -> tournament (`voidFn();\nreturn` and `return void voidFn()`), or `() => voidFn()` -> `() => { voidFn() }`.
-    fn fix_confusing_void_expression(&self, f: &ExprFinding<'_>) -> Vec<RewriteCandidate> {
-        let mut out = Vec::new();
-        let Some(node) = self.node_at(f.start, f.end) else { return out };
-        let span = self.semantic.nodes().kind(node).span();
-        let expr_text = self.slice(span).trim();
-        let nl = self.nl();
-        if let Some((parent_id, parent_kind)) = self.parent(node) {
-            match parent_kind {
-                AstKind::ReturnStatement(ret) => {
-                    let indent = line_indent(self.text(), ret.span.start as usize);
-                    let semi = if self.slice(ret.span).trim_end().ends_with(';') { ";" } else { "" };
-                    let replacement = format!("{expr_text}{semi}{nl}{indent}return{semi}");
-                    if let Some(c) = self.single_edit(
-                        "split-void-return",
-                        "call void expression as its own statement before `return`".to_string(),
-                        ret.span.start,
-                        ret.span.end,
-                        replacement,
-                    ) {
-                        out.push(c);
-                    }
-                }
-                AstKind::ArrowFunctionExpression(arrow) if arrow.body.as_expression().is_some() => {
-                    let replacement = format!("{{ {expr_text} }}");
-                    if let Some(c) =
-                        self.single_edit("wrap-void-arrow", "wrap void arrow body in braces".to_string(), span.start, span.end, replacement)
-                    {
-                        out.push(c);
-                    }
-                }
-                AstKind::ExpressionStatement(_) => {
-                    if let Some((fb_id, AstKind::FunctionBody(fb))) = self.parent(parent_id)
-                        && let Some((_, AstKind::ArrowFunctionExpression(arrow))) = self.parent(fb_id)
-                        && arrow.body.as_expression().is_some()
-                    {
-                        let replacement = format!("{{ {expr_text} }}");
-                        if let Some(c) = self.single_edit(
-                            "wrap-void-arrow",
-                            "wrap void arrow body in braces".to_string(),
-                            fb.span.start,
-                            fb.span.end,
-                            replacement,
-                        ) {
-                            out.push(c);
-                        }
-                    }
-                }
-                AstKind::VariableDeclarator(d) => {
-                    if let Some((_, AstKind::VariableDeclaration(vd))) = self.parent(parent_id)
-                        && vd.declarations.len() == 1
-                        && let Some(id) = d.id.get_binding_identifier()
-                        && id.symbol_id.get().is_some_and(|s| self.semantic.scoping().get_resolved_references(s).count() == 0)
-                    {
-                        let semi = if self.slice(vd.span).trim_end().ends_with(';') { ";" } else { "" };
-                        if let Some(c) = self.single_edit(
-                            "drop-void-binding",
-                            format!("call `{expr_text}` without binding its `void` return"),
-                            vd.span.start,
-                            vd.span.end,
-                            format!("{expr_text}{semi}"),
-                        ) {
-                            out.push(c);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
     }
 
     /// `nullish-default-opportunity`: `a !== undefined ? a : b` / `a || b` -> `a ?? b`.

@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 524 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 523 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -12,7 +12,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 43 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
-| types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
+| types | 38 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 16 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
@@ -539,12 +539,11 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `array-delete` | P1 | local | correctness | `delete items[i]` on an array, which leaves a hole |
 | `floating-promise` | P1 | local | async | A promise that is neither awaited, returned, voided nor caught |
 | `implied-eval` | P1 | local | correctness | A string of code passed to `setTimeout`, `setInterval` or `new Function` |
-| `misused-promise` | P1 | local | async | A promise used as a condition, or an async function passed where a void callback is expected |
+| `misused-promise` | P1 | local | async | A promise used as a condition or spread where a plain value is expected |
 | `misused-spread` | P1 | local | correctness | A promise, `Map`, function, array or class instance spread into an object |
 | `mixed-plus-operands` | P1 | local | correctness | `+` on an object, a symbol, or a number and a bigint; number and string is fine |
 | `unawaited-return-in-try` | P1 | local | async | `return promise` without `await` inside `try`, so a rejection skips the `catch` |
 | `unsafe-unary-minus` | P1 | local | correctness | `-x` on a value that is not a number or a bigint |
-| `confusing-void-expression` | P4 | local | types | The result of a call that returns nothing used as a value; `() => log(x)` is fine |
 | `exhaustive-union` | P2 | local | types | A `switch` on a union or enum that misses some of its members |
 | `for-in-array` | P2 | local | correctness | `for..in` over an array |
 | `inconsistent-return` | P2 | local | correctness | A function that returns a value on some paths and nothing on others, unless it declares its return type |

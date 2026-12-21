@@ -57,6 +57,10 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+[profile.dev]
+debug = "line-tables-only"
+
 # The type checker runs in every test; unoptimized, it would make them ten times slower.
 [profile.dev.package."*"]
 opt-level = 3
+debug = 0

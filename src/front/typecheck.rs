@@ -9,7 +9,7 @@ use super::oracle::projects::{Answers, Batch, Request, Saved, with_projects_igno
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, TraceStep, Witness};
-use crate::flow::promises::{self, Consumption, Rejection};
+use crate::flow::promises::{self, Rejection};
 use crate::markdown;
 use crate::model::{Effects, ExportSource, FileId, FileKind, Program, RepoPath, Resolution, Trust};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
@@ -82,17 +82,6 @@ type_rule!(
     Local,
     "`await` on a value whose type is not Promise-like",
     "drop the `await`, or await the promise the value was meant to be"
-);
-
-type_rule!(
-    CONFUSING_VOID_EXPRESSION,
-    "confusing-void-expression",
-    ["no-confusing-void-expression"],
-    P4,
-    Types,
-    Local,
-    "The result of a call that returns nothing, used as a value",
-    "call it as a statement; arrow shorthand such as `() => log(x)` is fine"
 );
 
 type_rule!(
@@ -246,8 +235,8 @@ type_rule!(
     P1,
     Async,
     Local,
-    "A promise used as a condition, or an async function where a void callback is expected",
-    "await the promise first, or wrap the async callback so its rejection is handled"
+    "A promise used as a condition or spread where a plain value is expected",
+    "await the promise first"
 );
 
 type_rule!(
@@ -635,8 +624,7 @@ const MISSING_TYPES: &[&str] =
 
 /// The rules that would report every parameter of a JavaScript file, where each one is `any`
 /// or untyped collections widen to `unknown`.
-static NEED_ANNOTATIONS: [&Rule; 8] = [
-    &CONFUSING_VOID_EXPRESSION,
+static NEED_ANNOTATIONS: [&Rule; 7] = [
     &IMPLIED_EVAL,
     &UNSAFE_ANY_LEAK,
     &UNSAFE_ARGUMENT,
@@ -918,9 +906,8 @@ fn options(tsrs: &str) -> Value {
         }
         // Only a return whose rejection would skip a `catch` or outlive a `finally`.
         "return-await" => Value::String("error-handling-correctness-only".into()),
-        "no-confusing-void-expression" => {
-            flags(&[("ignoreArrowShorthand", true), ("ignoreVoidOperator", true), ("ignoreVoidReturningFunctions", true)])
-        }
+        // Void-return async callbacks are checked by `dropped-callback-promise` with rejection proofs.
+        "no-misused-promises" => flags(&[("checksVoidReturn", false)]),
         // `[...text]` splits a string into code points on purpose.
         "no-misused-spread" => Value::Object(JsonMap::from_iter([("allow".into(), Value::Array(vec![Value::String("string".into())]))])),
         "switch-exhaustiveness-check" => flags(&[("considerDefaultExhaustiveForUnions", true)]),
@@ -1028,13 +1015,12 @@ enum FileWork<'a> {
     Recompute(Vec<(&'static Rule, &'a Frame)>),
 }
 
-fn needs_program(rule: &'static Rule, frame: &Frame) -> bool {
+fn needs_program(rule: &'static Rule) -> bool {
     std::ptr::eq(rule, &FILTER_FIRST)
         || std::ptr::eq(rule, &UNNECESSARY_CONDITION)
         || std::ptr::eq(rule, &DEPRECATED_USE)
         || std::ptr::eq(rule, &FLOATING_PROMISE)
         || std::ptr::eq(rule, &UNBOUND_METHOD)
-        || (std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument")
 }
 
 fn local_filter_drop(rule: &'static Rule, frame: &Frame, semantic: &Semantic, node: Option<NodeId>, range: Range) -> bool {
@@ -1046,7 +1032,6 @@ fn local_filter_drop(rule: &'static Rule, frame: &Frame, semantic: &Semantic, no
         || (std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(semantic, range).is_some_and(|c| rejects_caught(semantic, c)))
         || (std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(semantic, n)))
         || (std::ptr::eq(rule, &UNSAFE_TYPE_ASSERTION) && node.is_some_and(|n| guarded_unknown_record_cast(semantic, n)))
-        || (std::ptr::eq(rule, &CONFUSING_VOID_EXPRESSION) && node.is_some_and(|n| return_void_in_void_fn(semantic, n)))
 }
 
 /// `JSON.stringify` is typed `: string` in TypeScript's `lib.es5.d.ts`, even though it returns
@@ -1173,7 +1158,7 @@ fn prepare_saved(frames: &[Frame], snapshot: &Snapshot, root: &str) -> PreparedF
             if active.is_empty() {
                 return (path, PreparedFile::Ready(Vec::new()));
             }
-            if active.iter().any(|&(rule, i)| needs_program(rule, &frames[i])) {
+            if active.iter().any(|&(rule, _)| needs_program(rule)) {
                 return (path, PreparedFile::NeedsProgram(indices));
             }
             let Some(text) = snapshot.text(&path) else {
@@ -1276,20 +1261,10 @@ fn filter_file(
         if std::ptr::eq(rule, &UNBOUND_METHOD) && node.is_some_and(|n| unbound_method_safe(program, &semantic, n)) {
             continue;
         }
-        let callback = if std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument" {
-            node.and_then(|n| callback_result(program, &path, &lines, &semantic, n, range))
-        } else {
-            None
-        };
-        if matches!(callback, Some(CallbackResult::Safe)) {
-            continue;
-        }
         if local_filter_drop(rule, frame, &semantic, node, range) {
             continue;
         }
-        let (message, trace) = if let Some(CallbackResult::Discarded(proof)) = callback {
-            proof
-        } else if std::ptr::eq(rule, &FLOATING_PROMISE) {
+        let (message, trace) = if std::ptr::eq(rule, &FLOATING_PROMISE) {
             (floating_message(&semantic, range, &frame.message.id), Vec::new())
         } else {
             (frame.message.description.clone(), Vec::new())
@@ -1590,88 +1565,6 @@ fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::A
     true
 }
 
-enum CallbackResult {
-    Safe,
-    Discarded((String, Vec<TraceStep>)),
-}
-
-fn callback_result(
-    program: &Program,
-    path: &RepoPath,
-    lines: &LineIndex,
-    semantic: &Semantic,
-    node: NodeId,
-    range: Range,
-) -> Option<CallbackResult> {
-    let nodes = semantic.nodes();
-    // The diagnostic may cover just an arrow token, or an identifier passed by reference.
-    let (call, position, arg) = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| {
-        let AstKind::CallExpression(call) = nodes.kind(id) else { return None };
-        call.arguments.iter().enumerate().find_map(|(i, a)| {
-            let arg = a.as_expression()?;
-            (arg.span().start <= range.pos && range.end <= arg.span().end).then_some((call, i, arg))
-        })
-    })?;
-    if call.arguments[..position].iter().any(|a| a.as_expression().is_none()) {
-        return None;
-    }
-    let arg = arg.get_inner_expression();
-    let span = lines.span(arg.span().start, arg.span().end);
-    let registration = promises::registration(program, path, lines.span(call.span.start, call.span.end));
-    let callback = registration
-        .as_ref()
-        .and_then(|(cx, at)| {
-            let crate::model::Op::Call { args, .. } = &cx.body.ops[*at as usize] else { return None };
-            promises::callback(cx, args.get(position)?.value)
-        })
-        .or_else(|| program.function_at(path, span).filter(|&id| program.function(id).span == span));
-    let rejection = callback.map_or(Rejection::Open, |id| promises::rejection(program, id));
-    if matches!(rejection, Rejection::Contained) {
-        return Some(CallbackResult::Safe);
-    }
-    if matches!(rejection, Rejection::Open)
-        && let Some(file) = program.file(path)
-        && ambient_handler(&program.files[file], semantic, arg)
-    {
-        return Some(CallbackResult::Safe);
-    }
-    let (cx, at) = registration?;
-    match (promises::consumption(&cx, at, position), rejection) {
-        (Consumption::Observed | Consumption::Unused, _) => Some(CallbackResult::Safe),
-        (Consumption::Dropped(drop), Rejection::Escapes(reject)) => {
-            Some(CallbackResult::Discarded(promises::discarded(&cx, at, drop, reject)))
-        }
-        _ => None,
-    }
-}
-
-/// A declaration without a body can still provide the contract of a synchronous
-/// rejection handler. A local implementation or a parameter must be checked instead.
-fn ambient_handler(facts: &crate::model::FileFacts, semantic: &Semantic, arg: &Expression) -> bool {
-    let returned = match arg {
-        Expression::ArrowFunctionExpression(f) => match &f.body {
-            ArrowFunctionBody::FunctionBody(b) => returned(&b.statements),
-            body => body.as_expression(),
-        },
-        Expression::FunctionExpression(f) => f.body.as_ref().and_then(|b| returned(&b.statements)),
-        _ => None,
-    };
-    let Some(Expression::CallExpression(c)) = returned.map(Expression::get_inner_expression) else { return false };
-    if !matches!(c.callee.get_inner_expression(),Expression::StaticMemberExpression(m) if m.property.name=="catch" && !m.optional)
-        || c.optional
-        || !facts.oracle_types.get(&(c.span.start, c.span.end)).is_some_and(|ty| ty.bundled && ty.tag == crate::model::TyTag::Promise)
-    {
-        return false;
-    }
-    let Some(Expression::Identifier(id)) = c.arguments.first().and_then(Argument::as_expression) else { return false };
-    let scoping = semantic.scoping();
-    let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
-    let AstKind::Function(f) = semantic.nodes().kind(scoping.symbol_declaration(symbol)) else { return false };
-    f.declare
-        && f.body.is_none()
-        && f.return_type.as_ref().is_some_and(|ty| matches!(ty.type_annotation, oxc_ast::ast::TSType::TSVoidKeyword(_)))
-}
-
 /// `[...s]` where `s` is an element of `xs`, after `if (xs.includes('all')) return`: the element
 /// spread is not that string, a narrowing TypeScript does not make.
 fn excluded_by_includes(semantic: &Semantic, node: NodeId) -> bool {
@@ -1720,15 +1613,6 @@ fn excluded_by_includes(semantic: &Semantic, node: NodeId) -> bool {
             .take_while(|s| s.span().end <= at)
             .any(|s| matches!(s, Statement::IfStatement(i) if guards(&i.test) && exits(&i.consequent)))
     })
-}
-
-/// What a body of one statement returns or evaluates.
-fn returned<'b, 'a>(statements: &'b [Statement<'a>]) -> Option<&'b Expression<'a>> {
-    match statements {
-        [Statement::ExpressionStatement(s)] => Some(&s.expression),
-        [Statement::ReturnStatement(r)] => r.argument.as_ref(),
-        _ => None,
-    }
 }
 
 /// `Promise.reject(error)` or `reject(error)` passing on what a `catch` caught: the value was never
@@ -2211,25 +2095,6 @@ fn guarded_unknown_record_cast(semantic: &Semantic, node: NodeId) -> bool {
             .iter()
             .take_while(|s| s.span().end <= at)
             .any(|s| matches!(s, Statement::IfStatement(i) if mentions_typeof_object(&i.test))),
-        _ => false,
-    })
-}
-
-/// Direct `return voidFn()` / `return await voidFn()` (not nested inside an array/object/expression).
-fn return_void_in_void_fn(semantic: &Semantic, node: NodeId) -> bool {
-    let nodes = semantic.nodes();
-    let span = nodes.kind(node).span();
-    let parent = nodes.ancestor_ids(node).find(|id| {
-        !matches!(nodes.kind(*id), AstKind::ParenthesizedExpression(_) | AstKind::AwaitExpression(_) | AstKind::ChainExpression(_))
-    });
-    parent.is_some_and(|id| match nodes.kind(id) {
-        AstKind::ReturnStatement(r) => r.argument.as_ref().is_some_and(|arg| {
-            let mut inner = arg.get_inner_expression();
-            if let Expression::AwaitExpression(a) = inner {
-                inner = a.argument.get_inner_expression();
-            }
-            inner.span().contains_inclusive(span) && inner.span() == span
-        }),
         _ => false,
     })
 }
