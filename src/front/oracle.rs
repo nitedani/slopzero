@@ -1531,13 +1531,13 @@ mod shared_project_tests {
             ("pkg-a/tsconfig.json", tsconfig),
             (
                 "pkg-a/a.ts",
-                "export async function save() { return 1 }\nexport function run(name: string) { save(); return name ?? 'fallback' }\n",
+                "export async function save() { throw new Error('boom') }\nexport function run(name: string) { save(); return name ?? 'fallback' }\n",
             ),
             ("pkg-b/tsconfig.json", tsconfig),
             ("pkg-b/b.ts", "export function leak(x: any): string { return x }\n"),
             (
                 "standalone.ts",
-                "export async function ping() { return 1 }\nexport function check(xs: string[]) { ping(); if (xs[0] === undefined) return ''; return xs[0] }\n",
+                "export async function ping() { throw new Error('boom') }\nexport function check(xs: string[]) { ping(); if (xs[0] === undefined) return ''; return xs[0] }\n",
             ),
         ]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();

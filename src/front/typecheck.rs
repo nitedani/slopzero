@@ -1371,10 +1371,7 @@ fn is_valid_class_relationship(checker: &mut Checker, node: P<Node>) -> bool {
     checker.is_type_assignable_to(source, target) && class_pair(checker, source, target, &mut Default::default())
 }
 
-fn return_contracts(checker: &mut Checker, function: P<Node>) -> Vec<P<Type>> {
-    if let Some(annotation) = function.type_node() {
-        return vec![checker.get_type_from_type_node_exported(annotation)];
-    }
+fn contextual_return_contracts(checker: &mut Checker, function: P<Node>) -> Vec<P<Type>> {
     let mut contracts = Vec::new();
     if let Some(parent) = function.parent().filter(|&p| tsrs_ast::is_call_expression(p) || tsrs_ast::is_new_expression(p))
         && let Some(index) = parent.arguments().iter().position(|&a| a == function)
@@ -1411,6 +1408,13 @@ fn return_contracts(checker: &mut Checker, function: P<Node>) -> Vec<P<Type>> {
         }
     }
     returns
+}
+
+fn return_contracts(checker: &mut Checker, function: P<Node>) -> Vec<P<Type>> {
+    if let Some(annotation) = function.type_node() {
+        return vec![checker.get_type_from_type_node_exported(annotation)];
+    }
+    contextual_return_contracts(checker, function)
 }
 
 fn void_result(checker: &mut Checker, ty: P<Type>, asynchronous: bool) -> bool {
@@ -1502,7 +1506,7 @@ fn terminates(checker: &mut Checker, statement: P<Node>) -> bool {
 }
 
 fn async_contract(checker: &mut Checker, function: P<Node>) -> bool {
-    if return_contracts(checker, function)
+    if contextual_return_contracts(checker, function)
         .into_iter()
         .any(|ret| !ret.flags().intersects(TypeFlags::Any | TypeFlags::Unknown) && checker.get_promised_type_of_promise(ret).is_some())
     {

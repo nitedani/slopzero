@@ -151,7 +151,10 @@ mod tests {
 
     #[test]
     fn policy_and_config_recheck_the_diagnostics_of_unchanged_files() {
-        let code = ("a.ts", "async function save() {}\nsave()\nexport function test(s: string) { return s.length }");
+        let code = (
+            "a.ts",
+            "async function save() { throw new Error('boom') }\nexport function run() { save() }\nexport function test(s: string) { return s.length }",
+        );
         let original = Snapshot::from_texts(&[code, ("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#)]);
         let (base, raw) = build(&original, &policy(&original)).unwrap();
         assert!(raw.iter().any(|f| f.rule.name() == "floating-promise"));
