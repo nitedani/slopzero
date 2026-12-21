@@ -1,8 +1,8 @@
 //! Path-sensitive contract checks. Only a concrete replay may emit a counterexample.
 
-use super::model_check::{Domain, Val};
 use crate::finding::Span;
 use crate::model::{FileId, FunctionId};
+use crate::study::model_check::{Domain, Val};
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 use std::cell::RefCell;

@@ -90,9 +90,6 @@ fn piled_up_function(program: &Program, facts: &FileFacts, lineage: &Lineage) ->
     }
     let commits = &program.snapshot.history.commits;
     let named = credited.iter().filter(|(step, _)| lexicon::patches(&commits[step.commit].subject)).count();
-    if named == 0 {
-        return None;
-    }
     let message = format!(
         "{} commits each added a guard, catch or fallback to `{name}` that is still there ({survivors} in all; {named} of the commits are named as fixes)",
         credited.len()

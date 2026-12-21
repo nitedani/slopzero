@@ -3,6 +3,7 @@ function watch(first: Promise<number>, second: Promise<number>) {
   return second
 }
 async function status(): Promise<number> {
+  // ^ async-without-await
   return 200
 }
 export function run() {

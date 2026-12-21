@@ -57,7 +57,7 @@ fn scheduling_file_order_and_declaration_order_preserve_diagnostics() {
     let expected = diagnostics(&one);
     let mut found = rules(&serde_json::from_slice(&one).unwrap());
     found.sort();
-    assert_eq!(found, ["array-callback-extra-args", "async-without-await", "finally-overrides-error", "floating-promise"]);
+    assert_eq!(found, ["array-callback-extra-args", "finally-overrides-error", "floating-promise"]);
     for (api, client, reversed) in [("z", "a", false), ("a", "z", true)] {
         callers(dir, api, client, reversed);
         assert_eq!(expected, diagnostics(&scan("3")));

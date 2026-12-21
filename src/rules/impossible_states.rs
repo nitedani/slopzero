@@ -175,22 +175,34 @@ fn is_optional_di_bag(program: &Program, machine: &StateMachine, slots: &[&State
     bag_name && used_as_param
 }
 
-/// Pure static read-only display literal arrays (`const rows: Row[] = [...]`): an object type that
-/// is never mutated and has zero runtime construction sites inside any function body.
+/// Pure static read-only display literal arrays (`const rows: Row[] = [...]`): an unexported object
+/// type in one file that is never mutated and whose every construction sits inside an array literal.
 fn is_static_readonly_display_table(program: &Program, owner: (FileId, usize), machine: &StateMachine) -> bool {
     if machine.kind != MachineKind::ObjectType {
         return false;
     }
+    let owner_file = &program.files[owner.0];
+    if owner_file.exports.iter().any(|e| e.name == machine.name) {
+        return false;
+    }
+    let Some(text) = program.snapshot.text(&owner_file.path) else { return false };
     let mut saw_construct = false;
     for p in program.machines.participants(owner) {
         if matches!(p.role, UseRole::Mutate | UseRole::Escape) {
             return false;
         }
         if p.role == UseRole::Construct {
-            saw_construct = true;
-            if program.function_at(&program.files[p.file].path, p.span).is_some() {
+            if p.file != owner.0 || program.function_at(&owner_file.path, p.span).is_some() {
                 return false;
             }
+            // Require the object literal to sit inside an array literal (`const ROWS: Row[] = [{ ... }, ...]`),
+            // not a standalone `const state: Task = { ... }` binding.
+            let before = text.get(..p.span.start as usize).unwrap_or("");
+            let prev = before.trim_end().as_bytes().last().copied();
+            if !matches!(prev, Some(b'[' | b',')) {
+                return false;
+            }
+            saw_construct = true;
         }
     }
     saw_construct

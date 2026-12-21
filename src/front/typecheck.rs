@@ -1043,6 +1043,7 @@ fn filter_tsrs_with_checker(context: &mut RuleContext, visited: P<Node>, start: 
             }
             let node = || tsrs_node_at_range(file, range).unwrap_or(visited);
             match context.rule_name {
+                "no-floating-promises" => returns_existing_promise(project, checker, node()),
                 "no-unsafe-class-instance-assignment" => is_valid_class_relationship(checker, node()),
                 "no-unsafe-assignment"
                 | "no-unsafe-return"
@@ -1561,6 +1562,35 @@ fn inside_runtime_assert(checker: &mut Checker, subject: P<Node>) -> bool {
     false
 }
 
+fn returns_existing_promise(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
+    let call = match node.kind() {
+        Kind::ExpressionStatement => node.expression().map(tsrs_ast::skip_parentheses).unwrap_or(node),
+        _ => node,
+    };
+    if !tsrs_ast::is_call_expression(call) {
+        return false;
+    }
+    let Some(callee) = call.expression().map(tsrs_ast::skip_parentheses) else { return false };
+    let Some(name) = callee.name().map(|n| n.text()) else { return false };
+    if matches!(name, "defineProperty" | "defineProperties" | "assign" | "freeze" | "seal" | "preventExtensions" | "setPrototypeOf")
+        && builtin(project, checker, callee)
+    {
+        return call.arguments().first().is_some_and(|&arg| {
+            matches!(
+                tsrs_ast::skip_parentheses(arg).kind(),
+                Kind::Identifier | Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::ThisKeyword
+            )
+        });
+    }
+    if name == "splice" && builtin(project, checker, callee) {
+        return call.arguments().get(1).is_some_and(|&arg| {
+            let arg = tsrs_ast::skip_parentheses(arg);
+            arg.kind() == Kind::NumericLiteral && arg.text() == "0"
+        });
+    }
+    false
+}
+
 fn builtin(project: &tsrs_compiler::Program, checker: &mut Checker, expr: P<Node>) -> bool {
     checker.get_symbol_at_location_exported(expr).is_some_and(|s| utils::is_symbol_from_default_library(project, s))
 }
@@ -1946,8 +1976,14 @@ fn rejects_caught(project: &tsrs_compiler::Program, checker: &mut Checker, call:
             }
             let ty = checker.get_type_of_symbol(symbol);
             let error = checker.get_non_nullable_type(ty);
+            let error_event = decl.type_node().is_none()
+                && position == Some(1)
+                && matches!(utils::get_static_member_access_value(checker, callee).as_deref(), Some("on" | "once" | "addEventListener"))
+                && handler.arguments().first().is_some_and(|&a| a.kind() == Kind::StringLiteral && a.text() == "error")
+                && is_error(checker.get_type_at_location(callee));
             return position.is_some()
                 && (utils::is_builtin_symbol_like(project, checker, error, &["Error"])
+                    || error_event
                     || decl.type_node().is_none() && node_failure_arm(checker, handler, function, value));
         }
         if !tsrs_ast::is_variable_declaration(decl) {
@@ -2367,17 +2403,12 @@ fn program_filter_drop(
     }) else {
         return false;
     };
-    if matches!(nodes.parent_kind(node), AstKind::Program(_))
-        || nodes.ancestor_ids(node).all(|id| !matches!(nodes.kind(id), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)))
+    if (matches!(nodes.parent_kind(node), AstKind::Program(_))
+        || nodes.ancestor_ids(node).all(|id| !matches!(nodes.kind(id), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))))
+        && program.workspace.is_bin(&facts.path)
+        && !program.imports.edges.iter().flatten().flatten().any(|&(target, _)| target == file)
     {
-        let local_entry = matches!(call.callee.get_inner_expression(),Expression::Identifier(id)
-            if id.reference_id.get().and_then(|r|semantic.scoping().get_reference(r).symbol_id())
-                .is_some_and(|s|matches!(nodes.kind(semantic.scoping().symbol_declaration(s)),AstKind::Function(_)|AstKind::VariableDeclarator(_))));
-        if (program.workspace.is_bin(&facts.path) || local_entry)
-            && !program.imports.edges.iter().flatten().flatten().any(|&(target, _)| target == file)
-        {
-            return true;
-        }
+        return true;
     }
     handled_by_callee(program, &facts.path, lines, call)
 }
@@ -2514,10 +2545,7 @@ fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call
             // A public caller can receive an implementation from outside the project.
             return false;
         }
-        for &declaration in &answer.callee_candidates {
-            let Some(id) = super::oracle::implementation(program, declaration) else { return false };
-            candidates.insert(id);
-        }
+        candidates.extend(answer.callee_candidates.iter().filter_map(|&d| super::oracle::implementation(program, d)));
     }
     !candidates.is_empty() && candidates.into_iter().all(|id| handled_return(program, id, actuals, &mut BTreeSet::new()))
 }
@@ -2543,15 +2571,13 @@ fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::A
     if summary.trust != Trust::Exact {
         return false;
     }
-    match promises::rejection(program, callee) {
-        Rejection::Contained => return true,
-        Rejection::Escapes(_) => return false,
-        Rejection::Open if function.is_async => {
-            return summary.ret.promise == PromiseFact::Settles
-                && matches!(summary.ret.tag, TyTag::Undefined | TyTag::Null | TyTag::Bool | TyTag::Number | TyTag::String)
-                || crate::flow::interp::Cx::new(program, &program.summaries, callee).is_some_and(|cx| !cx.body.opaque && setter_only(&cx));
-        }
-        Rejection::Open => {}
+    if function.is_async {
+        let Some(cx) = crate::flow::interp::Cx::new(program, &program.summaries, callee) else { return false };
+        let contained = cx.body.blocks.iter().any(|b| b.unwind.is_some())
+            && (!summary.throws.may() || matches!(promises::rejection(program, callee), Rejection::Contained));
+        let constant_settle =
+            summary.ret.promise == PromiseFact::Settles && matches!(summary.ret.tag, TyTag::Bool | TyTag::Number | TyTag::String);
+        return contained || constant_settle || (!cx.body.opaque && setter_only(&cx));
     }
     let Some(cx) = crate::flow::interp::Cx::new(program, &program.summaries, callee) else { return false };
     let body = cx.body;

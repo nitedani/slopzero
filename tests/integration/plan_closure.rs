@@ -467,7 +467,12 @@ fn closure_expired_budget_still_verifies_first_batch_and_accounts_for_all_candid
 #[test]
 fn finite_budget_streams_independent_moves_beyond_the_old_materialization_cap() {
     let files: Vec<_> = (0..665)
-        .map(|i| (format!("module{i}.ts"), format!("export function matches{i}(s: string) {{ return /foo{i}/.test(s) }}\n")))
+        .map(|i| {
+            (
+                format!("module{i}.ts"),
+                format!("export function matches{i}(items: string[]) {{ return items.some((s) => /(foo{i}|bar)/.test(s)) }}\n"),
+            )
+        })
         .collect();
     let snapshot = Snapshot::from_texts(&files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
     let policy =
@@ -511,15 +516,15 @@ fn fix_rules_never_exports_a_new_floating_promise_at_the_caller() {
 #[test]
 fn compatible_hoists_share_a_header_and_reserve_names_across_moves() {
     use crate::support::{code, repo, slopzero};
-    let source = "'use strict';\nexport function has(s: string) {\n  return /foo/.test(s) || /foo/i.test(s) || /bar/.test(s) || /skip/g.test(s);\n}\n";
+    let source = "'use strict';\nexport function has(items: string[]) {\n  return items.some((s) => /(foo|baz)/.test(s) || /(foo|baz)/i.test(s) || /(bar|qux)/.test(s) || /(skip|keep)/g.test(s));\n}\n";
     let td = repo(&[("match.ts", source)]);
     let result = slopzero(td.path(), &["--only", "hoist-regex", "--fix", "--fail-on", "none"]);
     assert_eq!(code(&result), 0, "{}", String::from_utf8_lossy(&result.stderr));
     let after = std::fs::read_to_string(td.path().join("match.ts")).unwrap();
     assert!(after.starts_with("'use strict';\nconst "), "{after}");
     assert_eq!(after.matches("const ").count(), 3, "{after}");
-    assert!(after.contains("const FOO_RE2 = "), "{after}");
-    assert!(after.contains("|| /skip/g.test(s)"), "{after}");
+    assert!(after.contains("const FOO_BAZ_RE2 = "), "{after}");
+    assert!(after.contains("|| /(skip|keep)/g.test(s)"), "{after}");
 }
 
 #[test]

@@ -6,9 +6,9 @@
 
 use super::LineIndex;
 use crate::finding::{Finding, Span, Witness};
+use crate::front::contracts::{Body, Clause, Contracts, Routine, Tag};
 use crate::model::{FileId, FileKind, Program, RepoPath};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use crate::study::contracts::{Body, Clause, Contracts, Routine, Tag};
 use crate::study::model_check::{
     ActionSpec, ArrayItem, AssignOp, BinOp, ClassSpec, Domain, Expr, FnSpec, LValue, ObjEntry, PropKind, PropertySpec, SpecModule,
     StateVar, Stmt, UnOp, Val, ViolationKind, check_spec,

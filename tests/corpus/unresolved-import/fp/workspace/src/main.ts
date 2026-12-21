@@ -10,5 +10,6 @@ import './app.css'
 export async function load(name: string) {
   const local = await import('./theme.js')
   const chosen = await import(`./${name}.ts`)
+  // ^ unsafe-any-leak
   return [readFileSync, path, z, Button, Again, theme, data, local, chosen]
 }

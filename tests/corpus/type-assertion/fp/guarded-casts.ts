@@ -1,5 +1,5 @@
 export function fields(value: unknown) {
-  if (typeof value !== 'object') return {}
+  if (typeof value !== 'object' || value === null) return {}
   return value as Record<string, unknown>
 }
 export function entries(value: unknown) {

@@ -13,7 +13,5 @@ export function use() {
 export function drain() {
   const queue = readQueue()
   queue.splice(0)
-  // ^ unsafe-any-leak
   readSessions().clear()
-  // ^ unsafe-any-leak
 }

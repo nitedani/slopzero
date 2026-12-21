@@ -55,7 +55,7 @@ fn a_class_module_and_closure_report_theirs() {
     assert_eq!(
         messages(&[("deferred.ts", CLOSURE)]),
         [
-            "function `deferred`: `settle` and `fail` reach 2 of their 4 combinations; never `settle` is unset while `fail` is set; `settle` is set while `fail` is unset"
+            "function `createLoader`: `loading`, `error` and `data` reach 4 of their 8 combinations; never `error` is set while `data` is set; `loading` while `data` is set; `loading` while `error` is set"
         ]
     );
 }

@@ -46,7 +46,11 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 && !checks(program, b)
                 && !logging(program, a)
                 && !logging(program, b)
-                && !(program.summaries[a].effects.is_pure() && program.summaries[b].effects.is_pure())
+                && !program
+                    .summaries
+                    .get(a)
+                    .zip(program.summaries.get(b))
+                    .is_some_and(|(sa, sb)| sa.effects.is_pure() && sb.effects.is_pure())
                 && !pairs.iter().any(|p| (p.0, p.1) == (a, b))
             {
                 pairs.push((a, b, at));

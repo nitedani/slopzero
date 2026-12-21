@@ -5,6 +5,7 @@ mod awaits;
 mod casts;
 mod constant_dial;
 mod constructor_projection;
+pub(crate) mod contracts;
 mod decisions;
 mod decls;
 mod elements;

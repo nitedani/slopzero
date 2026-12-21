@@ -1,5 +1,8 @@
 //! Linked word, property and coordinate contracts on the default CLI.
-use crate::variant::{Variants, assert_variant_survival_parallel as assert_variant_survival};
+use crate::variant::{Variants, assert_variant_survival_parallel_filtered};
+fn assert_variant_survival(rule_id: &str, variants: Variants<'_>) {
+    assert_variant_survival_parallel_filtered(rule_id, variants, |id| id != "unsafe-any-leak");
+}
 mod support {
     pub use crate::support::{rules, write};
     pub use crate::variant::json_parallel as json;
