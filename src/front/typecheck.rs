@@ -1505,7 +1505,24 @@ fn terminates(checker: &mut Checker, statement: P<Node>) -> bool {
     }
 }
 
+fn body_throws_to_promise(node: P<Node>) -> bool {
+    match node.kind() {
+        Kind::ThrowStatement => true,
+        Kind::TryStatement => {
+            let block = node.as_try_statement();
+            let try_throws = block.catch_clause.is_none() && body_throws_to_promise(block.try_block);
+            try_throws
+                || block.catch_clause.is_some_and(|c| body_throws_to_promise(c.as_catch_clause().block))
+                || block.finally_block.is_some_and(body_throws_to_promise)
+        }
+        _ => node.for_each_child(&mut |child| !tsrs_ast::is_function_like(child) && body_throws_to_promise(child)),
+    }
+}
+
 fn async_contract(checker: &mut Checker, function: P<Node>) -> bool {
+    if function.body().is_some_and(body_throws_to_promise) {
+        return true;
+    }
     if contextual_return_contracts(checker, function)
         .into_iter()
         .any(|ret| !ret.flags().intersects(TypeFlags::Any | TypeFlags::Unknown) && checker.get_promised_type_of_promise(ret).is_some())
