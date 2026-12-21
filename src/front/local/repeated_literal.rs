@@ -93,7 +93,13 @@ fn names_something(cx: &Cx, node: NodeId) -> bool {
         AstKind::TSPropertySignature(p) => p.key.span() == span,
         AstKind::SwitchCase(c) => c.test.as_ref().is_some_and(is),
         AstKind::ComputedMemberExpression(m) => is(&m.expression),
-        AstKind::CallExpression(call) => super::callee_name(&call.callee) == Some("require"),
+        AstKind::CallExpression(call) => matches!(
+            super::callee_name(&call.callee),
+            Some("require" | "setAttribute" | "getAttribute" | "hasAttribute" | "removeAttribute" | "toggleAttribute")
+        ),
+        AstKind::BinaryExpression(b) if b.operator.is_equality() && (compares_outside_union(cx, &b.left) || compares_outside_union(cx, &b.right)) => {
+            true
+        }
         AstKind::BinaryExpression(b) => {
             let typeof_check =
                 |e: &Expression| matches!(e.get_inner_expression(), Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof);
@@ -101,4 +107,25 @@ fn names_something(cx: &Cx, node: NodeId) -> bool {
         }
         _ => false,
     }
+}
+
+/// `node.type` where `node` is typed by a name this file imports or the platform declares: the literal it is compared with
+/// is a member of a union written elsewhere (ESTree's `Node['type']`), and a name there.
+fn compares_outside_union(cx: &Cx, side: &Expression) -> bool {
+    let Expression::StaticMemberExpression(member) = side.get_inner_expression() else { return false };
+    let Expression::Identifier(object) = member.object.get_inner_expression() else { return false };
+    let scoping = cx.semantic.scoping();
+    let Some(symbol) = object.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    let annotation = match cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) {
+        AstKind::FormalParameter(p) => p.type_annotation.as_ref(),
+        AstKind::VariableDeclarator(d) => d.type_annotation.as_ref(),
+        _ => None,
+    };
+    let Some(oxc_ast::ast::TSType::TSTypeReference(reference)) = annotation.map(|a| &a.type_annotation) else { return false };
+    let oxc_ast::ast::TSTypeName::IdentifierReference(name) = &reference.type_name else { return false };
+    let Some(type_symbol) = name.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return true };
+    matches!(
+        cx.semantic.nodes().kind(scoping.symbol_declaration(type_symbol)),
+        AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_)
+    )
 }

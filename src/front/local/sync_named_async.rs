@@ -1,6 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
+use super::words;
 use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
@@ -28,8 +29,23 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         };
         let promise = returns.is_some_and(|span| span.source_text(cx.text()).starts_with("Promise<"));
         let Some(name) = cx.function_name(node.id()) else { continue };
-        if name.len() > 4 && name.ends_with("Sync") && (is_async || promise) {
+        if name.len() > 4 && name.ends_with("Sync") && (is_async || promise) && says_synchronous(cx, name) {
             out.push(cx.finding(&RULE, node.id(), format!("`{name}` says synchronous but returns a promise")));
         }
     }
+}
+
+/// Node's verbs for the call that comes in a synchronous variant: `readFileSync`, `execSync`.
+const VERBS: &[&str] = &[
+    "access", "append", "call", "chmod", "close", "compile", "copy", "create", "decode", "delete", "encode", "exec", "execute", "exists", "fetch",
+    "find", "get", "hash", "invoke", "link", "list", "load", "lookup", "make", "mkdir", "move", "open", "parse", "query", "read", "remove",
+    "rename", "request", "resolve", "run", "save", "send", "set", "spawn", "stat", "write",
+];
+
+/// `Sync` is the modifier of a verb (`readFileSync`) or of a function named without it (`loadConfig` and `loadConfigSync`
+/// side by side). In `githubReleaseSync` and `folderSync` it is the noun, to synchronize.
+fn says_synchronous(cx: &Cx, name: &str) -> bool {
+    let stem = &name[..name.len() - 4];
+    words(stem).first().is_some_and(|first| VERBS.contains(&first.as_str()))
+        || cx.nodes().any(|n| matches!(n.kind(), AstKind::Function(f) if f.id.as_ref().is_some_and(|id| id.name == stem)))
 }
