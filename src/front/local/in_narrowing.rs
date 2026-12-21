@@ -3,6 +3,8 @@
 //! and a `switch` on it is checked for every member.
 
 use super::Cx;
+use super::non_null_assertion::dominated;
+use super::type_assertion::{is_typeof_object, narrows};
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
@@ -48,9 +50,39 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => None,
         };
         let Some(typed) = annotation.and_then(|a| own_type(cx, a)) else { continue };
+        // After `typeof x === 'object'` only the object members of the declared type are left.
+        let narrowed = dominated(cx, node.id(), None, &|test, yes| {
+            narrows(cx, test, &binary.right, yes, &|test, subject, yes| is_typeof_object(cx, test, subject, yes))
+        });
+        if narrowed && annotation.is_some_and(|a| provable_objects(cx, &a.type_annotation) < 2) {
+            continue;
+        }
         let property = property.value.as_str().unwrap_or_default();
         let message = format!("`'{property}' in {}` tells {typed} apart by structure; switch on a discriminant instead", subject.name);
         out.push(cx.finding(&RULE, node.id(), message));
+    }
+}
+
+/// How many members of the declared type are surely objects: a type literal, or an interface, class or
+/// object alias of this file. An imported or generic member may be a function or a primitive.
+fn provable_objects(cx: &Cx, ty: &TSType) -> usize {
+    let object = |t: &TSType| match t {
+        TSType::TSTypeLiteral(_) => true,
+        TSType::TSTypeReference(r) => {
+            let TSTypeName::IdentifierReference(name) = &r.type_name else { return false };
+            let scoping = cx.semantic.scoping();
+            let Some(symbol) = name.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+            match cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) {
+                AstKind::TSInterfaceDeclaration(_) | AstKind::Class(_) => true,
+                AstKind::TSTypeAliasDeclaration(a) => matches!(a.type_annotation, TSType::TSTypeLiteral(_)),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    match ty {
+        TSType::TSUnionType(u) => u.types.iter().filter(|t| object(t)).count(),
+        t => usize::from(object(t)),
     }
 }
 

@@ -3,6 +3,7 @@
 
 use super::{Cx, words};
 use crate::finding::Finding;
+use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Declaration, Expression, ModuleExportName, TSType};
@@ -27,6 +28,10 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    // A test names its own fixtures `legacy`, and a declaration file's shim types a package for the compiler.
+    if cx.is_test() || cx.kind == FileKind::Declaration {
+        return;
+    }
     let stem = cx.path().file_name().split('.').next().unwrap_or("");
     if let Some(word) = compat_word(&identifier_words(stem)) {
         out.push(Finding::at_file(&RULE, cx.path(), format!("this file is named for compatibility (`{word}`)")));
@@ -68,6 +73,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     aliases(cx, out);
 }
 
+const HTTP_VERBS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
 fn is_runtime_polyfill_comment(words: &[String]) -> bool {
     words
         .iter()
@@ -94,7 +101,8 @@ fn identifier_words(name: &str) -> Vec<String> {
 fn compat_word(words: &[String]) -> Option<String> {
     words.iter().enumerate().find_map(|(i, w)| match w.as_str() {
         "legacy" | "compat" | "shim" | "shims" => Some(w.clone()),
-        "backward" | "backwards" => words.get(i + 1).filter(|n| n.starts_with("compat")).map(|n| format!("{w} {n}")),
+        // `backwards compatibility` is code kept for the old form; `backwards-compatible` describes an API.
+        "backward" | "backwards" => words.get(i + 1).filter(|n| n.as_str() == "compatibility").map(|n| format!("{w} {n}")),
         _ => None,
     })
 }
@@ -131,7 +139,8 @@ fn aliases(cx: &Cx, out: &mut Vec<Finding>) {
             },
             oxc_ast::ast::Statement::ExportNamedDeclaration(d) => {
                 for specifier in &d.specifiers {
-                    if specifier.exported.name() == "default" {
+                    // Frameworks look a route handler up by its HTTP verb: `export { handler as GET, handler as POST }`.
+                    if specifier.exported.name() == "default" || HTTP_VERBS.contains(&specifier.exported.name().as_str()) {
                         continue;
                     }
                     let ModuleExportName::IdentifierReference(local) = &specifier.local else { continue };

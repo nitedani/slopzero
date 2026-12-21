@@ -5,7 +5,7 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, BinaryOperator, CallExpression, Expression, LogicalOperator, Statement, UnaryOperator};
+use oxc_ast::ast::{Argument, BinaryOperator, CallExpression, Expression, LogicalOperator, Statement, TSType, TSTypeName, UnaryOperator};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 use std::collections::BTreeSet;
@@ -37,7 +37,7 @@ fn check<'a>(cx: &Cx<'_, 'a>, out: &mut Vec<Finding>) {
     let mut reported: BTreeSet<(&'a str, &'a str, &'a str)> = BTreeSet::new();
     let mut report = |object: &'a str, a: &'a str, b: &'a str, node: NodeId, out: &mut Vec<Finding>| {
         let (first, second) = if a < b { (a, b) } else { (b, a) };
-        if reported.insert((object, first, second)) {
+        if repo_declared(cx, node, object) && reported.insert((object, first, second)) {
             let message =
                 format!("`{object}.{first}` and `{object}.{second}` are checked never to be set together: make them two cases of a union");
             out.push(cx.finding(&RULE, node, message));
@@ -74,6 +74,51 @@ fn check<'a>(cx: &Cx<'_, 'a>, out: &mut Vec<Finding>) {
             }
             _ => {}
         }
+    }
+}
+
+/// The object the fields are read from has a type written in this repository: this file's, or one imported by a
+/// relative path. A type from `node_modules` cannot be remodeled, and one with no annotation says nothing.
+fn repo_declared(cx: &Cx, at: NodeId, object: &str) -> bool {
+    let root = object.split(['.', '?', '[']).next().unwrap_or(object);
+    if root == "this" {
+        return true;
+    }
+    let scoping = cx.semantic.scoping();
+    let Some(symbol) = cx.in_span(cx.semantic.nodes().kind(at).span()).find_map(|n| match n.kind() {
+        AstKind::IdentifierReference(id) if id.name == root => id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let annotation = match cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) {
+        AstKind::FormalParameter(p) => p.type_annotation.as_ref(),
+        AstKind::VariableDeclarator(d) => d.type_annotation.as_ref(),
+        _ => None,
+    };
+    annotation.is_some_and(|a| local_type(cx, &a.type_annotation))
+}
+
+fn local_type(cx: &Cx, ty: &TSType) -> bool {
+    match ty {
+        TSType::TSTypeLiteral(_) => true,
+        TSType::TSTypeReference(r) => {
+            let TSTypeName::IdentifierReference(name) = &r.type_name else { return false };
+            let scoping = cx.semantic.scoping();
+            let Some(symbol) = name.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+            let declaration = scoping.symbol_declaration(symbol);
+            match cx.semantic.nodes().kind(declaration) {
+                AstKind::TSTypeAliasDeclaration(_) | AstKind::TSInterfaceDeclaration(_) | AstKind::Class(_) => true,
+                AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_) => cx
+                    .ancestors(declaration)
+                    .any(|(_, kind)| matches!(kind, AstKind::ImportDeclaration(d) if d.source.value.starts_with('.'))),
+                _ => false,
+            }
+        }
+        TSType::TSUnionType(u) => {
+            u.types.iter().all(|t| matches!(t, TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_)) || local_type(cx, t))
+        }
+        _ => false,
     }
 }
 

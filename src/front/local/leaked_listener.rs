@@ -34,7 +34,12 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let inline = matches!(call.arguments.get(1), Some(Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_)));
         let Some(function) = cx.enclosing_function(node.id()) else { continue };
-        if !inline || bounded(call.arguments.get(2)) || is_local(cx, &callee.object, function, bin) || returns_disposer(cx, function) {
+        if !inline
+            || bounded(call.arguments.get(2))
+            || is_local(cx, &callee.object, function, bin)
+            || returns_disposer(cx, function)
+            || runs_once(cx, function, node.id())
+        {
             continue;
         }
         out.push(cx.finding(&RULE, node.id(), "this listener can never be removed".to_string()));
@@ -54,6 +59,48 @@ fn bounded(options: Option<&Argument>) -> bool {
         },
         ObjectPropertyKind::SpreadProperty(_) => true,
         ObjectPropertyKind::MethodProperty(_) => false,
+    })
+}
+
+/// The function runs once: it is called where the module loads and nowhere else, or a flag it sets
+/// before registering makes every later call return early.
+fn runs_once(cx: &Cx, function: NodeId, listener: NodeId) -> bool {
+    let nodes = cx.semantic.nodes();
+    let span = nodes.kind(function).span();
+    if let (call, AstKind::CallExpression(c)) = cx.parent(function)
+        && c.callee.get_inner_expression().span() == span
+    {
+        return cx.enclosing_function(call).is_none();
+    }
+    if let Some(symbol) = cx.function_symbol(function)
+        && !cx.is_exported(symbol)
+    {
+        let references: Vec<_> = cx.semantic.scoping().get_resolved_references(symbol).filter(|r| !r.is_type()).collect();
+        let at_load = |reference: &oxc_semantic::Reference| {
+            matches!(cx.parent(reference.node_id()).1, AstKind::CallExpression(c) if c.callee.get_inner_expression().span() == nodes.kind(reference.node_id()).span())
+                && cx.enclosing_function(reference.node_id()).is_none()
+        };
+        if references.len() == 1 && at_load(&references[0]) {
+            return true;
+        }
+    }
+    flag_guarded(cx, function, listener)
+}
+
+/// `if (registered) return` before the listener, and `registered = true` in the same function, on a binding from outside it.
+fn flag_guarded(cx: &Cx, function: NodeId, listener: NodeId) -> bool {
+    let scoping = cx.semantic.scoping();
+    let own = cx.semantic.nodes().kind(function).span();
+    let at = cx.semantic.nodes().kind(listener).span().start;
+    cx.in_span(own).any(|n| {
+        let AstKind::IfStatement(guard) = n.kind() else { return false };
+        let Expression::Identifier(flag) = guard.test.get_inner_expression() else { return false };
+        let Some(symbol) = flag.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+        guard.span.end <= at
+            && cx.enclosing_function(n.id()) == Some(function)
+            && matches!(&guard.consequent, oxc_ast::ast::Statement::ReturnStatement(_))
+            && !own.contains_inclusive(scoping.symbol_span(symbol))
+            && scoping.get_resolved_references(symbol).any(|r| r.is_write() && cx.within(r.node_id(), own))
     })
 }
 
@@ -101,10 +148,13 @@ fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
     match cx.semantic.nodes().kind(declaration) {
         AstKind::VariableDeclarator(_) => in_enclosing_fn(cx.enclosing_function(declaration)),
         AstKind::FormalParameter(_) => {
-            cx.enclosing_function(declaration) == Some(function)
-                && (cx.is_callback(function)
+            // The parameter of this function, or of one around it, as a `new Promise` executor's `req` is.
+            let owner = cx.enclosing_function(declaration).filter(|owner| in_enclosing_fn(Some(*owner)));
+            owner.is_some_and(|owner| {
+                cx.is_callback(owner)
                     || matches!(id.name.as_str(), "req" | "res" | "socket" | "stream" | "child" | "page" | "proc")
-                    || helper_takes_local_emitter(cx, function, declaration))
+                    || helper_takes_local_emitter(cx, owner, declaration)
+            })
         }
         AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
             matches!(cx.parent(declaration).1, AstKind::ImportDeclaration(d) if matches!(d.source.value.as_str(), Some("node:process" | "process")))

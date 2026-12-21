@@ -6,7 +6,7 @@ use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression, ForStatementLeft};
 use oxc_ast::{AstKind, AstType};
-use oxc_semantic::SymbolId;
+use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -44,7 +44,10 @@ pub(crate) fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let (Some(key), Some(target)) = (symbol_of(&m.expression), root(&m.object).and_then(&symbol_of)) else { continue };
         let Some((loop_span, source)) = key_loop(cx, key).or_else(|| foreach_key_loop(cx, key)) else { continue };
-        let target_is_exposed = super::is_parameter(cx, target) || is_returned_plain_object(cx, target);
+        // A parameter's object takes the key as given; a fresh object copied from and returned changes only itself,
+        // unless the write goes on through `target[key]`, as a recursive merge does.
+        let target_is_exposed = super::is_parameter(cx, target)
+            || is_returned_plain_object(cx, target) && !(copies_existing(cx, target) && !recurses_into(cx, node.id(), a, m));
         if !target_is_exposed || symbol_of(source) == Some(target) || is_literal_object(cx, source) {
             continue;
         }
@@ -55,6 +58,29 @@ pub(crate) fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let message = format!("`{name}` comes from another object's keys unchecked; a `__proto__` key writes to `Object.prototype`");
         out.push(cx.finding(&RULE, node.id(), message));
     }
+}
+
+/// The local object starts as a copy of another: `{ ...current }`.
+fn copies_existing(cx: &Cx, target: SymbolId) -> bool {
+    let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(target)) else { return false };
+    matches!(d.init.as_ref().map(Expression::get_inner_expression),
+        Some(Expression::ObjectExpression(o)) if o.properties.iter().any(|p| matches!(p, oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_))))
+}
+
+/// `target[key] = merge(target[key], source[key])`: the value written comes from the enclosing function called on `target[key]`.
+fn recurses_into(
+    cx: &Cx,
+    assign: NodeId,
+    assignment: &oxc_ast::ast::AssignmentExpression,
+    written: &oxc_ast::ast::ComputedMemberExpression,
+) -> bool {
+    let Some(name) = cx.enclosing_function(assign).and_then(|f| cx.function_name(f)) else { return false };
+    let text = |span: oxc_span::Span| span.source_text(cx.text());
+    cx.in_span(assignment.right.span()).any(|n| {
+        matches!(n.kind(), AstKind::CallExpression(call)
+            if super::callee_name(&call.callee) == Some(name)
+                && call.arguments.iter().filter_map(Argument::as_expression).any(|a| text(a.get_inner_expression().span()) == text(written.span)))
+    })
 }
 
 /// The object a member chain starts from: `target` in `target[a][b]`.

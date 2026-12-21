@@ -7,7 +7,9 @@ use crate::model::Profile;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, AssignmentTarget, Expression, ObjectPropertyKind};
+use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
+use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "monkey-patch",
@@ -39,6 +41,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
+    let declared = declared_members(cx);
     for node in cx.nodes() {
         let message = match node.kind() {
             AstKind::CallExpression(call) if is_define_property(&call.callee) => {
@@ -66,6 +69,15 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 if computed_symbol || initializes_lazily(cx, e) || slot && owner(cx, object) != Owner::Global {
                     continue;
                 }
+                let assigned = match &e.left {
+                    AssignmentTarget::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                    _ => None,
+                };
+                // A member the file itself declares on the host type adds to it, and an absent global being
+                // installed or a slot being restored replaces nothing.
+                if assigned.is_some_and(|name| declared.contains(name) || installs_absent(cx, node.id(), name) || restores(cx, e)) {
+                    continue;
+                }
                 let behavior = is_function_value(&e.right);
                 let new_global = matches!(object.get_inner_expression(), Expression::Identifier(id) if GLOBAL_OBJECTS.contains(&id.name.as_str()))
                     && owner(cx, object) == Owner::Global;
@@ -79,6 +91,74 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => continue,
         };
         out.push(cx.finding(&RULE, node.id(), message.to_string()));
+    }
+}
+
+/// The names the file declares inside `declare global { … }` and `declare module '…' { … }`: members it adds to
+/// types and globals it does not own.
+fn declared_members<'a>(cx: &Cx<'_, 'a>) -> BTreeSet<&'a str> {
+    let ambient =
+        |node: NodeId| cx.ancestors(node).any(|(_, kind)| matches!(kind, AstKind::TSModuleBlock(_) | AstKind::TSGlobalDeclaration(_)));
+    cx.nodes()
+        .filter_map(|n| {
+            let name = match n.kind() {
+                AstKind::TSPropertySignature(p) => super::key_name(&p.key),
+                AstKind::TSMethodSignature(m) => super::key_name(&m.key),
+                AstKind::VariableDeclarator(d) => d.id.get_binding_identifier().map(|id| id.name.as_str()),
+                _ => None,
+            };
+            name.filter(|_| ambient(n.id()))
+        })
+        .collect()
+}
+
+/// The assignment is under `if (typeof name === 'undefined')` or `if (!g.name)`: it installs a global that is not there.
+fn installs_absent(cx: &Cx, node: NodeId, name: &str) -> bool {
+    let span = cx.semantic.nodes().kind(node).span();
+    cx.ancestors(node).take_while(|(_, kind)| !super::is_function(kind)).any(|(_, kind)| match kind {
+        AstKind::IfStatement(i) => i.consequent.span().contains_inclusive(span) && tests_absent(&i.test, name),
+        AstKind::ConditionalExpression(c) => c.consequent.span().contains_inclusive(span) && tests_absent(&c.test, name),
+        AstKind::LogicalExpression(l) => l.right.span().contains_inclusive(span) && tests_absent(&l.left, name),
+        _ => false,
+    })
+}
+
+fn tests_absent(test: &Expression, name: &str) -> bool {
+    match test.get_inner_expression() {
+        Expression::LogicalExpression(l) if l.operator == oxc_syntax::operator::LogicalOperator::And => {
+            tests_absent(&l.left, name) || tests_absent(&l.right, name)
+        }
+        Expression::UnaryExpression(u) if u.operator == oxc_syntax::operator::UnaryOperator::LogicalNot => {
+            matches!(u.argument.get_inner_expression(), Expression::StaticMemberExpression(m) if m.property.name == name)
+        }
+        Expression::BinaryExpression(b) if b.operator.is_equality() => {
+            let (typeof_side, other) = (&b.left, &b.right);
+            let is_typeof = |e: &Expression| {
+                matches!(e.get_inner_expression(), Expression::UnaryExpression(u)
+                if u.operator == oxc_syntax::operator::UnaryOperator::Typeof
+                    && matches!(u.argument.get_inner_expression(), Expression::Identifier(id) if id.name == name))
+            };
+            (is_typeof(typeof_side) && matches!(other.get_inner_expression(), Expression::StringLiteral(s) if s.value == "undefined"))
+                || (is_typeof(other)
+                    && matches!(typeof_side.get_inner_expression(), Expression::StringLiteral(s) if s.value == "undefined"))
+        }
+        _ => false,
+    }
+}
+
+/// `g.x = null`, or `g.x = original` where `original` was read from `g.x`: the module puts back what it replaced.
+fn restores(cx: &Cx, e: &oxc_ast::ast::AssignmentExpression) -> bool {
+    match e.right.get_inner_expression() {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) if id.name == "undefined" => true,
+        Expression::Identifier(id) => {
+            let scoping = cx.semantic.scoping();
+            let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+            let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) else { return false };
+            let text = |span: oxc_span::Span| &cx.text()[span.start as usize..span.end as usize];
+            d.init.as_ref().is_some_and(|init| text(init.get_inner_expression().span()) == text(e.left.span()))
+        }
+        _ => false,
     }
 }
 

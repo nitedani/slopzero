@@ -82,7 +82,13 @@ fn guarded_unknown_record(cx: &Cx, node: NodeId, expr: &Expression, ty: &TSType)
 }
 
 /// Whether `test` being `yes` makes `check` hold for `subject`, through `!`, `&&` and `||`.
-fn narrows(cx: &Cx, test: &Expression, subject: &Expression, yes: bool, check: &dyn Fn(&Expression, &Expression, bool) -> bool) -> bool {
+pub(super) fn narrows(
+    cx: &Cx,
+    test: &Expression,
+    subject: &Expression,
+    yes: bool,
+    check: &dyn Fn(&Expression, &Expression, bool) -> bool,
+) -> bool {
     let test = test.get_inner_expression();
     match test {
         Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => narrows(cx, &u.argument, subject, !yes, check),
@@ -100,7 +106,7 @@ fn is_array_call(cx: &Cx, test: &Expression, subject: &Expression) -> bool {
 }
 
 /// `typeof x === 'object'` when `yes`, `typeof x !== 'object'` when not, in either operand order.
-fn is_typeof_object(cx: &Cx, test: &Expression, subject: &Expression, yes: bool) -> bool {
+pub(super) fn is_typeof_object(cx: &Cx, test: &Expression, subject: &Expression, yes: bool) -> bool {
     let Expression::BinaryExpression(b) = test else { return false };
     let equal = match b.operator {
         BinaryOperator::StrictEquality | BinaryOperator::Equality => true,

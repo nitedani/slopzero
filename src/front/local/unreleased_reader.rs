@@ -121,9 +121,9 @@ fn release_sites(cx: &Cx, symbol: SymbolId, is_reader: bool) -> BTreeSet<BlockNo
         .filter_map(|r| {
             let (member, AstKind::StaticMemberExpression(m)) = cx.parent(r.node_id()) else { return None };
             let prop = m.property.name.as_str();
-            // Per WHATWG Streams, `reader.cancel()` cancels the stream but leaves it locked until `releaseLock()`.
+            // A reader that never leaves this function is dead once `cancel()` has closed its stream.
             if is_reader {
-                if prop == "releaseLock" {
+                if matches!(prop, "releaseLock" | "cancel") {
                     return Some(nodes.cfg_id(r.node_id()));
                 }
             } else if RELEASES.contains(&prop) {
