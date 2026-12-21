@@ -125,6 +125,7 @@ impl Disk {
 const BUILT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
 const BUILT_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"];
 const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"];
+const DECLARATION_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 fn conditions(runtime: Runtime, edge: Edge) -> [&'static str; 3] {
     let host = if runtime == Runtime::Browser { "browser" } else { "node" };
     match edge {
@@ -269,6 +270,18 @@ impl Resolver {
         for host in [Runtime::Node, Runtime::Browser] {
             for edge in [Edge::Import, Edge::Require, Edge::Type] {
                 let mut options = options.clone();
+                if edge == Edge::Type {
+                    options.extension_alias = vec![
+                        alias(".js", &[".ts", ".tsx", ".d.ts", ".js"]),
+                        alias(".jsx", &[".tsx", ".d.ts", ".jsx"]),
+                        alias(".mjs", &[".mts", ".d.mts", ".mjs"]),
+                        alias(".cjs", &[".cts", ".d.cts", ".cjs"]),
+                    ];
+                    options.extensions =
+                        [".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts", ".js", ".jsx", ".mjs", ".cjs", ".json"]
+                            .map(String::from)
+                            .to_vec();
+                }
                 options.condition_names = conditions(host, edge).map(String::from).to_vec();
                 options.main_fields = match edge {
                     Edge::Type => vec!["types".into(), "typings".into()],
@@ -290,7 +303,12 @@ impl Resolver {
     }
 
     pub fn resolve_import(&self, from: &RepoPath, import: &crate::model::Import) -> Resolution {
-        let Some(edge) = Edge::of(import) else { return self.resolve(from, &import.specifier) };
+        let Some(mut edge) = Edge::of(import) else { return self.resolve(from, &import.specifier) };
+        if edge == Edge::Import
+            && matches!(&import.uses, crate::model::Uses::Names(names) if !names.is_empty() && names.iter().all(|n| !n.value))
+        {
+            edge = Edge::Type;
+        }
         let host = Runtime::of(from.as_str())[0];
         self.resolve_edge(from, &import.specifier, host, edge)
     }
@@ -306,7 +324,7 @@ impl Resolver {
             Err(_) => {}
         }
         if specifier.starts_with('.') {
-            return self.built_relative(from, specifier).map_or(Resolution::Unresolved, Resolution::File);
+            return self.built_relative(from, specifier, edge == Edge::Type).map_or(Resolution::Unresolved, Resolution::File);
         }
         if specifier.contains(':') {
             return Resolution::External(specifier.to_string());
@@ -322,11 +340,22 @@ impl Resolver {
 
     /// A relative import of a build output, as a root-level shim (`require('./dist/x.js')`) has:
     /// the source it is built from.
-    fn built_relative(&self, from: &RepoPath, specifier: &str) -> Option<RepoPath> {
+    fn built_relative(&self, from: &RepoPath, specifier: &str, allow_declarations: bool) -> Option<RepoPath> {
         let package = self.packages.iter().filter(|p| from.is_under(&p.dir)).max_by_key(|p| p.dir.len())?;
         let path = workspace::join(workspace::parent(from.as_str()), specifier)?;
         let in_package = if package.dir.is_empty() { path.as_str() } else { path.strip_prefix(&format!("{}/", package.dir))? };
-        self.source_of(package, in_package)
+        self.source_of(package, in_package).or_else(|| {
+            if !allow_declarations {
+                return None;
+            }
+            let stem = BUILT_EXTENSIONS.iter().find_map(|e| path.strip_suffix(e)).unwrap_or(&path);
+            DECLARATION_EXTENSIONS
+                .iter()
+                .map(|e| format!("{stem}{e}"))
+                .chain(DECLARATION_EXTENSIONS.iter().map(|e| format!("{stem}/index{e}")))
+                .find(|c| self.exists(c))
+                .map(RepoPath::new)
+        })
     }
 
     /// Whether the importer gets the workspace package `name`: it asks for a local copy, for any
@@ -376,7 +405,37 @@ impl Resolver {
                 None => entries.extend(self.source_of(package, &target).map(Entry::File)),
             }
         }
+        // Static `new URL('./...', import.meta.url)` module edges in non-test files of this package.
+        for (raw_path, text) in &self.files.files {
+            let Some(text) = text else { continue };
+            let rel_path = RepoPath::new(raw_path.trim_start_matches('/'));
+            if !workspace::is_source(&rel_path) || is_test_like_path(&rel_path) {
+                continue;
+            }
+            let owner = self.packages.iter().filter(|p| rel_path.is_under(&p.dir)).max_by_key(|p| p.dir.len());
+            if owner.is_none_or(|p| p.dir != package.dir) {
+                continue;
+            }
+            for spec in static_import_meta_url_specifiers(text) {
+                if let Some(target) = self.resolve_url_module(&rel_path, spec) {
+                    entries.push(Entry::File(target));
+                }
+            }
+        }
         entries
+    }
+
+    /// Resolves a relative specifier from `new URL('./...', import.meta.url)` to its source file,
+    /// including cross-package build outputs like `../../other/dist/mod.js`.
+    fn resolve_url_module(&self, from: &RepoPath, specifier: &str) -> Option<RepoPath> {
+        if let Resolution::File(path) = self.resolve(from, specifier) {
+            return Some(path);
+        }
+        let joined = workspace::join(workspace::parent(from.as_str()), specifier)?;
+        let joined_repo = RepoPath::new(joined.clone());
+        let target_pkg = self.packages.iter().filter(|p| joined_repo.is_under(&p.dir)).max_by_key(|p| p.dir.len())?;
+        let in_pkg = if target_pkg.dir.is_empty() { joined.as_str() } else { joined.strip_prefix(&format!("{}/", target_pkg.dir))? };
+        self.source_of(target_pkg, in_pkg)
     }
 
     /// The source file behind a workspace package's entry for `subpath` (`.` or `./button`).
@@ -447,9 +506,48 @@ impl Resolver {
             if source_dir != package.dir {
                 stems.extend(workspace::join(&package.dir, inner));
             }
+            // Vite library entrypoints emit `dist/<dir>/<dir>.js` from `<dir>/index.tsx`.
+            if let Some((parent_dir, leaf)) = inner.rsplit_once('/')
+                && parent_dir.rsplit('/').next() == leaf.split('.').next()
+            {
+                stems.extend(workspace::join(&source_dir, parent_dir));
+                if source_dir != package.dir {
+                    stems.extend(workspace::join(&package.dir, parent_dir));
+                }
+            }
         }
         stems
     }
+}
+
+fn is_test_like_path(path: &RepoPath) -> bool {
+    let name = path.file_name();
+    [".test.", ".spec.", ".bench.", ".testRun."].iter().any(|i| name.contains(i))
+}
+
+/// Static relative specifiers passed to `new URL('./...', import.meta.url)`.
+fn static_import_meta_url_specifiers(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut search = text;
+    while let Some(pos) = search.find("new URL(") {
+        let after = &search[pos + "new URL(".len()..];
+        let trimmed = after.trim_start();
+        if let Some(quote) = trimmed.as_bytes().first().copied().filter(|&b| b == b'\'' || b == b'"') {
+            let body = &trimmed[1..];
+            if let Some(end) = body.find(quote as char) {
+                let spec = &body[..end];
+                let rest = body[end + 1..].trim_start();
+                if (spec.starts_with("./") || spec.starts_with("../"))
+                    && !spec.ends_with('/')
+                    && rest.strip_prefix(',').is_some_and(|r| r.trim_start().starts_with("import.meta.url"))
+                {
+                    out.push(spec);
+                }
+            }
+        }
+        search = after;
+    }
+    out
 }
 
 /// `@scope/name/sub` → (`@scope/name`, `./sub`); `None` for anything that is not a package name.
@@ -706,5 +804,42 @@ mod tests {
         assert_eq!(resolve(&r, shim, "./build/server.js"), file("packages/vike-react/src/server.ts"));
         assert_eq!(resolve(&r, shim, "./lib/esm/server.js"), file("packages/vike-react/src/server.ts"));
         assert_eq!(resolve(&r, shim, "./dist/missing.js"), Resolution::Unresolved);
+    }
+
+    #[test]
+    fn type_imports_resolve_js_specifiers_to_declaration_files() {
+        let r = resolver(&[
+            ("src/global.d.ts", "export interface FakeExport { x: number }\n"),
+            ("src/mod.d.mts", "export type M = string\n"),
+            ("src/cjs.d.cts", "export type C = number\n"),
+            ("src/nav.tsx", ""),
+        ]);
+        assert_eq!(r.resolve_edge(&RepoPath::new("src/nav.tsx"), "./global.js", Runtime::Node, Edge::Type), file("src/global.d.ts"));
+        assert_eq!(r.resolve_edge(&RepoPath::new("src/nav.tsx"), "./mod.mjs", Runtime::Node, Edge::Type), file("src/mod.d.mts"));
+        assert_eq!(r.resolve_edge(&RepoPath::new("src/nav.tsx"), "./cjs.cjs", Runtime::Node, Edge::Type), file("src/cjs.d.cts"));
+    }
+
+    #[test]
+    fn recognizes_vite_lib_entrypoints_and_import_meta_url_edges() {
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+            ("packages/ui/package.json", r#"{ "name": "@app/ui", "exports": { "./dashboard": "./dist/dashboard/dashboard.js" } }"#),
+            ("packages/ui/dashboard/index.tsx", "export const App = () => null\n"),
+            ("packages/ui/src/cli.ts", "const host = new URL('./host-main.js', import.meta.url)\nexport const run = () => host\n"),
+            ("packages/ui/src/host-main.ts", "export const start = () => 1\n"),
+        ]);
+        let ws = Workspace::discover(&snapshot);
+        let r = Resolver::new(&snapshot, &ws);
+        let ui = ws.packages.iter().find(|p| p.dir == "packages/ui").unwrap();
+        let entry_paths: Vec<String> = r
+            .entries(ui)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::File(p) => Some(p.to_string()),
+                Entry::Prefix(_) => None,
+            })
+            .collect();
+        assert!(entry_paths.contains(&"packages/ui/dashboard/index.tsx".to_string()), "{entry_paths:?}");
+        assert!(entry_paths.contains(&"packages/ui/src/host-main.ts".to_string()), "{entry_paths:?}");
     }
 }

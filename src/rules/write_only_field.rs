@@ -1,7 +1,7 @@
 use super::phantom_option_member::{has, uses};
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
-use crate::model::{FileId, FileKind, Program};
+use crate::model::{FileId, FileKind, FunctionId, Program};
 use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
@@ -23,6 +23,7 @@ pub static RULE: Rule = Rule {
 /// serializes what it builds reads it (`front/names.rs`).
 fn run(program: &Program, out: &mut Vec<Finding>) {
     let seen: BTreeSet<&str> = program.files.iter().flat_map(|f| f.names.read.iter().chain(&f.names.quoted)).map(String::as_str).collect();
+    let serializing_fns = interprocedural_serializers(program);
     for &(file, index) in &program.frontier.closed_types {
         let facts = &program.files[file];
         if facts.kind != FileKind::Source {
@@ -36,7 +37,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         }
         for field in decl.fields.iter().filter(|f| !seen.contains(f.name.as_str())) {
             let writers: Vec<FileId> = (0..program.files.len()).filter(|&f| has(&program.files[f].names.written, &field.name)).collect();
-            if writers.is_empty() {
+            if writers.is_empty() || written_in_serializer(program, &writers, &serializing_fns, &field.name) {
                 continue;
             }
             let message = format!("`{}.{}` is written and never read", decl.name, field.name);
@@ -47,6 +48,70 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             out.push(finding);
         }
     }
+}
+
+/// Every function that directly or transitively passes arguments into a serialization sink
+/// (`JSON.stringify`, `fetch(url, init)`, `Response.json(val)`, `postMessage`, `write*`).
+fn interprocedural_serializers(program: &Program) -> Vec<bool> {
+    let n = program.calls.functions.len();
+    let mut serializes = vec![false; n];
+    for id in 0..n {
+        serializes[id] = program.calls.inner[id].iter().any(|&inner| {
+            program.function(inner).calls.iter().any(|call| {
+                (call.root.as_deref() == Some("JSON") && call.name == "stringify")
+                    || (call.name == "fetch" && call.args.len() >= 2)
+                    || (call.name == "json" && !call.args.is_empty())
+                    || call.name == "postMessage"
+                    || (call.name.starts_with("write") && call.args.len() >= 2)
+            })
+        });
+    }
+    // Propagate backwards across call edges where the callee takes a parameter and receives args.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for id in 0..n {
+            if serializes[id] {
+                continue;
+            }
+            let calls_serializer = program.calls.inner[id].iter().any(|&inner| {
+                let func = program.function(inner);
+                func.calls.iter().zip(&program.calls.targets[inner]).any(|(call, target)| {
+                    target.is_some_and(|callee| serializes[callee] && !program.function(callee).params.is_empty() && !call.args.is_empty())
+                })
+            });
+            if calls_serializer {
+                serializes[id] = true;
+                changed = true;
+            }
+        }
+    }
+    serializes
+}
+
+/// Whether a write of `field_name` occurs inside a function that transitively serializes its data.
+fn written_in_serializer(program: &Program, writers: &[FileId], serializing_fns: &[bool], field_name: &str) -> bool {
+    for &file in writers {
+        let facts = &program.files[file];
+        let Some(text) = program.snapshot.text(&facts.path) else { continue };
+        let base_fn = program.functions_of(file).start;
+        for (local_idx, func) in facts.functions.iter().enumerate() {
+            let fn_id: FunctionId = base_fn + local_idx;
+            if !serializing_fns[fn_id] {
+                continue;
+            }
+            let Some(body) = text.get(func.span.start as usize..func.span.end as usize) else { continue };
+            if body.match_indices(field_name).any(|(at, _)| {
+                let before = body[..at].chars().next_back();
+                let after = body[at + field_name.len()..].chars().next();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The declaration's body has an index signature, `[key: string]: T`, or a computed key: its
@@ -173,5 +238,17 @@ mod tests {
             "interface A {\n  /** [see] the docs */\n  // [not] a member\n  a: string[]\n  b(): [number, string]\n  c: '[x'\n}"
         ));
         assert!(!indexed("interface A { a: { [key: string]: number } }"));
+    }
+
+    #[test]
+    fn skips_a_member_serialized_interprocedurally_through_a_callee() {
+        let code = "interface NewRelease { tag_name: string; make_latest?: string; target_commitish?: string }\n\
+            function request(path: string, body: unknown) { return fetch(path, { method: 'POST', body: JSON.stringify(body) }) }\n\
+            export function create(tag: string) {\n\
+              const body: NewRelease = { tag_name: tag, make_latest: 'true', target_commitish: 'main' }\n\
+              return request('/releases', body)\n\
+            }\n\
+            export const tagOf = (r: NewRelease) => r.tag_name\n";
+        assert_eq!(found(&[("src/releases.ts", code)]), Vec::<String>::new());
     }
 }

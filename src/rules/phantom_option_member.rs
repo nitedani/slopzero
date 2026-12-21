@@ -36,6 +36,15 @@ const PARSES: &[&str] = &[
     "toml.parse(",
     "TOML.parse(",
     ".json()",
+    "require(",
+    "readJson(",
+    "readJSON(",
+    "loadJson(",
+    "loadJSON(",
+    "parseJson(",
+    "parseJSON(",
+    "readFileSync(",
+    "readFile(",
 ];
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
@@ -150,8 +159,8 @@ pub(super) fn has(names: &[String], name: &str) -> bool {
     names.binary_search_by(|n| n.as_str().cmp(name)).is_ok()
 }
 
-/// Of `names`, the types that a parse call's line, or one of the three after it, names: the parser
-/// sets their members.
+/// Of `names`, the types that a parse call, `require(...)`, JSON helper or cast from an
+/// untyped/`any`/`unknown` helper fills: external data sets their members.
 fn parsed_types<'n>(program: &Program, names: &BTreeSet<&'n str>) -> BTreeSet<&'n str> {
     let mut out = BTreeSet::new();
     for facts in &program.files {
@@ -160,6 +169,19 @@ fn parsed_types<'n>(program: &Program, names: &BTreeSet<&'n str>) -> BTreeSet<&'
         for (at, _) in lines.iter().enumerate().filter(|(_, l)| PARSES.iter().any(|p| l.contains(p))) {
             for line in &lines[at..lines.len().min(at + 4)] {
                 out.extend(names.iter().filter(|n| word_at(line, n, 0).is_some()));
+            }
+        }
+        // Casts to a candidate type from a helper call (`helper(...) as T`) or via `any`/`unknown`.
+        for cast in &facts.casts {
+            let Some(&name) = names.get(cast.target.name.as_str()) else { continue };
+            let start = cast.span.start as usize;
+            let end = cast.span.end as usize;
+            let Some(snippet) = text.get(start..end) else { continue };
+            let from_call_or_any = snippet.contains("as unknown as")
+                || snippet.contains("as any as")
+                || snippet.split(" as ").next().is_some_and(|lhs| lhs.trim_end().ends_with(')'));
+            if from_call_or_any {
+                out.insert(name);
             }
         }
     }
@@ -409,6 +431,8 @@ pub(super) mod tests {
             "import type { RunOptions } from './run'\nexport const load = (t: string) => JSON.parse(t) as RunOptions\n",
             "import type { RunOptions } from './run'\nexport async function load(r: Response) {\n  const options = (await r.json()) as\n    RunOptions\n  return options\n}\n",
             "import type { RunOptions } from './run'\nimport { readJson } from './json'\nexport const load = () => readJson<RunOptions>('run.json')\n",
+            "import type { RunOptions } from './run'\nexport const load = (p: string) => require(p) as RunOptions\n",
+            "import type { RunOptions } from './run'\nimport { readJson } from './json'\nexport const load = (p: string) => readJson(p) as RunOptions\n",
         ] {
             assert_eq!(report(&program(&[("src/run.ts", RUN), ("src/load.ts", load)]), super::run), Vec::<String>::new(), "{load}");
         }

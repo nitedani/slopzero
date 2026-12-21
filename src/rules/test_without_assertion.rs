@@ -56,8 +56,104 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             {
                 continue;
             }
+            // An `async` test that `await`s an expression outside any `try ... catch` block asserts
+            // non-rejection (any rejection fails the test runner; `try ... finally` still propagates).
+            if function.is_async && has_uncaught_await(body_text) {
+                continue;
+            }
         }
         let message = format!("the test {title} runs {} statements and asserts nothing", function.statements);
         out.push(at_function(&RULE, program, id, message));
     }
+}
+
+/// Whether `body` contains an `await` keyword outside any `try { ... } catch` block.
+/// `try { await x() } finally { cleanup() }` has no `catch`, so rejections still fail the test.
+fn has_uncaught_await(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut brace_depth: usize = 0;
+    // Depths of `try` blocks whose matching `}` is followed by `catch`.
+    let mut caught_depths: Vec<usize> = Vec::new();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    while i < bytes.len() {
+        let rest = &body[i..];
+        match bytes[i] {
+            b'/' if rest.starts_with("//") => i += rest.find('\n').unwrap_or(rest.len()),
+            b'/' if rest.starts_with("/*") => i += rest.find("*/").map_or(rest.len(), |n| n + 2),
+            q @ (b'\'' | b'"' | b'`') => {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] != q {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                i = (end + 1).min(bytes.len());
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if caught_depths.last() == Some(&brace_depth) {
+                    caught_depths.pop();
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if is_ident(bytes[i]) => {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let word = &body[start..i];
+                if word == "try" {
+                    // Find the matching `{ ... }` and check whether `catch` follows it.
+                    if let Some(open_rel) = body[i..].find('{') {
+                        let open = i + open_rel;
+                        if body[i..open].trim().is_empty() && try_block_has_catch(body, open) {
+                            caught_depths.push(brace_depth + 1);
+                        }
+                    }
+                } else if word == "await" && caught_depths.is_empty() {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Given `open` pointing to the `{` of a `try { ... }` block, returns true if `catch` immediately follows its `}`.
+fn try_block_has_catch(body: &str, open: usize) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = open;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let rest = &body[i..];
+        match bytes[i] {
+            b'/' if rest.starts_with("//") => i += rest.find('\n').unwrap_or(rest.len()),
+            b'/' if rest.starts_with("/*") => i += rest.find("*/").map_or(rest.len(), |n| n + 2),
+            q @ (b'\'' | b'"' | b'`') => {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] != q {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                i = (end + 1).min(bytes.len());
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    let after = body[i..].trim_start();
+                    return after.strip_prefix("catch").is_some_and(|r| !r.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_'));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }

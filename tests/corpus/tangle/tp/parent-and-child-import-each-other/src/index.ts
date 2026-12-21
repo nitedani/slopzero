@@ -1,4 +1,6 @@
 import { child } from './sub/child'
-// ^ tangle
+// ^ module-cycle tangle
+
+export const version = () => 1
 
 child()

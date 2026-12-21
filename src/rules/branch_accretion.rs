@@ -1,5 +1,5 @@
 use super::patch_pileup::{line_text, owner, short, surviving};
-use super::{Category, Lane, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run, lexicon};
 use crate::finding::{Finding, Witness};
 use crate::model::{DecisionKind, FileFacts, FileKind, Function, Lineage, Program, Subject};
 
@@ -44,6 +44,11 @@ fn accreted(program: &Program, facts: &FileFacts, lineage: &Lineage) -> Option<F
     if credited.len() < COMMITS {
         return None;
     }
+    let commits = &program.snapshot.history.commits;
+    // Exclude pure feature growth (0 fix/patch commits adding branches).
+    if !credited.iter().any(|(step, _)| lexicon::patches(&commits[step.commit].subject)) {
+        return None;
+    }
     let message = format!(
         "{} commits each added a branch to `{}` that is still there; its cognitive complexity is now {}",
         credited.len(),
@@ -52,7 +57,6 @@ fn accreted(program: &Program, facts: &FileFacts, lineage: &Lineage) -> Option<F
     );
     let mut finding = Finding::new(&RULE, &facts.path, function.span, &function.anchor, anchor, message);
     finding.measure = credited.len() as u32;
-    let commits = &program.snapshot.history.commits;
     for (step, branches) in credited.iter() {
         let branch = branches[0];
         let commit = &commits[step.commit];

@@ -95,7 +95,10 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                     }
                 }
                 Resolution::External(pkg)
-                    if !import.specifier.starts_with("node:") && !pkg.starts_with("node:") && !is_core_ui_runtime_package(pkg) =>
+                    if !import.specifier.starts_with("node:")
+                        && !pkg.starts_with("node:")
+                        && !is_core_ui_runtime_package(pkg)
+                        && !is_framework_host_package(facts.path.as_str(), pkg) =>
                 {
                     external_edges[file].push((pkg.clone(), edge));
                 }
@@ -171,6 +174,23 @@ fn is_production_file(program: &Program, file: FileId) -> bool {
 
 fn is_core_ui_runtime_package(pkg: &str) -> bool {
     matches!(pkg, "react" | "react-dom" | "vue" | "@vue/server-renderer" | "solid-js" | "svelte" | "preact")
+}
+
+/// Framework host packages already loaded by the framework before invoking its own hook file
+/// (e.g. `+onRenderHtml.ts` -> `vike/server`, `*.telefunc.ts` -> `telefunc`).
+fn is_framework_host_package(path: &str, pkg: &str) -> bool {
+    let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
+    if name.starts_with('+') && (pkg == "vike" || pkg.starts_with("vike-")) {
+        return true;
+    }
+    if (name.starts_with("+page") || name.starts_with("+layout") || name.starts_with("+server")) && pkg == "@sveltejs/kit" {
+        return true;
+    }
+    if name.contains(".telefunc.") && pkg == "telefunc" {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    matches!(stem, "page" | "layout" | "route" | "middleware" | "loading" | "error") && pkg == "next"
 }
 
 fn is_excluded_path(path: &str) -> bool {
@@ -381,15 +401,60 @@ fn classify_eager_import(facts: &FileFacts, index: usize, import: &Import, used_
             // Bare side-effect import (`import 'pkg'`): eager and unmovable.
             Uses::Nothing => Some(false),
             Uses::All { type_only: true } => None,
-            Uses::All { type_only: false } => Some(!used_at_load.contains(&index)),
+            Uses::All { type_only: false } => Some(!used_at_load.contains(&index) && all_deferred_consumers_async(facts, index)),
             Uses::Names(names) => {
                 if !names.iter().any(|n| n.value) {
                     return None;
                 }
-                Some(!used_at_load.contains(&index))
+                Some(!used_at_load.contains(&index) && all_deferred_consumers_async(facts, index))
             }
         },
     }
+}
+
+/// A static import can only be converted to `await import()` when every deferred consumer that
+/// uses its bindings is `async` (synchronous functions cannot await dynamic `import()`).
+fn all_deferred_consumers_async(facts: &FileFacts, import_index: usize) -> bool {
+    let mut saw_consumer = false;
+    for decl in &facts.decls {
+        let uses_deferred = decl
+            .refs
+            .iter()
+            .any(|r| r.value && !r.at_load && matches!(&r.target, RefTarget::Import { import, .. } if *import == import_index));
+        if !uses_deferred {
+            continue;
+        }
+        saw_consumer = true;
+        if let Some(local_fn) = decl.function {
+            let f = &facts.functions[local_fn];
+            if !is_async_fn(f) {
+                return false;
+            }
+        } else {
+            // Non-function top-level declaration (e.g. class or object literal holding methods):
+            // check the functions inside its span that reference this import.
+            let inner: Vec<_> = facts.functions.iter().filter(|f| decl.span.contains(f.span)).collect();
+            if inner.is_empty() {
+                return false;
+            }
+            let direct: Vec<_> = inner
+                .iter()
+                .copied()
+                .filter(|f| {
+                    f.calls.iter().any(|c| matches!(&c.callee, crate::model::Callee::Import { import, .. } if *import == import_index))
+                })
+                .collect();
+            let check_set = if direct.is_empty() { &inner } else { &direct };
+            if !check_set.iter().all(|f| is_async_fn(f)) {
+                return false;
+            }
+        }
+    }
+    saw_consumer
+}
+
+fn is_async_fn(f: &crate::model::Function) -> bool {
+    f.is_async || f.returns.as_deref().is_some_and(|r| r.starts_with("Promise<") || r.starts_with("PromiseLike<"))
 }
 
 fn reachable_from_roots(n: usize, roots: &BTreeSet<FileId>, internal_edges: &[Vec<(FileId, ImportEdge)>]) -> Vec<bool> {

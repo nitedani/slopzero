@@ -1,10 +1,26 @@
-export function deferred<T>(): { promise: Promise<T>; settle: (value: T) => void; fail: (error: Error) => void } {
+export function createLoader() {
   // ^ impossible-states
-  let settle: ((value: T) => void) | undefined
-  let fail: ((error: Error) => void) | undefined
-  const promise = new Promise<T>((resolve, reject) => {
-    settle = (value) => resolve(value)
-    fail = (error) => reject(error)
-  })
-  return { promise, settle: (value) => settle?.(value), fail: (error) => fail?.(error) }
+  let loading = false
+  let error: string | null = null
+  let data: string | null = null
+
+  function start() {
+    loading = true
+    error = null
+    data = null
+  }
+
+  function fail(reason: string) {
+    loading = false
+    error = reason
+    data = null
+  }
+
+  function finish(value: string) {
+    loading = false
+    error = null
+    data = value
+  }
+
+  return { start, fail, finish, status: () => (loading ? 'loading' : (error ?? data ?? 'idle')) }
 }

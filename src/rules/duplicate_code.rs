@@ -1,7 +1,8 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
-use crate::model::{CloneMember, Program, RepoPath};
+use crate::model::{CloneMember, FileId, Program, RepoPath};
+use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "duplicate-code",
@@ -28,7 +29,24 @@ fn witness(program: &Program, member: &CloneMember) -> Witness {
 }
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
+    if program.clones.is_empty() {
+        return;
+    }
+    let adapter_pairs = super::sibling_adapter_clone::reported_file_pairs(program);
     for class in &program.clones {
+        // Suppress per-site duplicate-code cascades when all duplicated sites belong to an
+        // already-reported `sibling-adapter-clone` pair.
+        if !adapter_pairs.is_empty() {
+            let files: BTreeSet<FileId> = class.members.iter().map(|m| program.calls.functions[m.function].0).collect();
+            if files.len() >= 2 {
+                let list: Vec<FileId> = files.into_iter().collect();
+                let all_covered =
+                    list.iter().enumerate().all(|(i, &a)| list[i + 1..].iter().all(|&b| adapter_pairs.contains(&(a.min(b), a.max(b)))));
+                if all_covered {
+                    continue;
+                }
+            }
+        }
         let (first, rest) = class.members.split_first().expect("a class has members");
         let message = format!("this code appears {} times; first in `{}`", class.members.len(), program.function(first.function).label());
         let anchor = &program.function(first.function).anchor;

@@ -8,11 +8,20 @@ use crate::rules::Rule;
 
 /// Changelogs, licenses and community files hold other people's words and the project's history.
 const SKIPPED_PREFIXES: &[&str] = &["changelog", "history", "license", "licence", "contributing", "code_of_conduct"];
+/// Vendored, fixture, dataset and snapshot directories whose Markdown files are external corpora.
+const SKIPPED_DIRS: &[&str] =
+    &["fixtures", "testdata", "vendor", "third_party", "third-party", "snapshots", "__snapshots__", "node_modules"];
 
-/// Whether slopzero reads `path` as a Markdown document.
+/// Whether slopzero reads `path` as an authored Markdown document.
 pub fn is_doc(path: &RepoPath) -> bool {
     let name = path.file_name().to_ascii_lowercase();
-    name.ends_with(".md") && !SKIPPED_PREFIXES.iter().any(|p| name.starts_with(p))
+    if !name.ends_with(".md") || SKIPPED_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return false;
+    }
+    !path.as_str().split('/').rev().skip(1).any(|dir| {
+        let lower = dir.to_ascii_lowercase();
+        lower.starts_with('.') || SKIPPED_DIRS.contains(&lower.as_str()) || lower.ends_with("-snapshots") || lower.ends_with("_snapshots")
+    })
 }
 
 /// What a rule that reads Markdown runs on each document.
@@ -324,43 +333,56 @@ fn is_delimiter_row(text: &str) -> bool {
 
 /// Whether a code span opens in `text` and never closes.
 pub fn has_unclosed_code_span(text: &str) -> bool {
-    let runs = backtick_runs(text);
-    let mut i = 0;
-    while i < runs.len() {
-        let Some(close) = runs[i + 1..].iter().position(|r| r.1 == runs[i].1) else { return true };
-        i += close + 2;
-    }
-    false
+    scan_code_spans(text).1
 }
 
-/// Each run of backticks not escaped with `\`: its offset and length.
-fn backtick_runs(text: &str) -> Vec<(usize, usize)> {
+/// CommonMark §6.1 code spans: outside a code span, `\` escapes ASCII punctuation (so `\`` does
+/// not open a span); inside a code span, backslashes are literal and never escape `` ` ``.
+fn scan_code_spans(text: &str) -> (Vec<(usize, usize)>, bool) {
     let bytes = text.as_bytes();
-    let mut runs = Vec::new();
+    let mut spans = Vec::new();
+    let mut unclosed = false;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i += if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) { 2 } else { 1 };
             continue;
         }
-        let length = bytes[i..].iter().take_while(|b| **b == b'`').count();
-        if length > 0 {
-            runs.push((i, length));
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
         }
-        i += length.max(1);
+        let open_len = bytes[i..].iter().take_while(|b| **b == b'`').count();
+        let mut j = i + open_len;
+        let mut closed = None;
+        while j < bytes.len() {
+            if bytes[j] != b'`' {
+                j += 1;
+                continue;
+            }
+            let run_len = bytes[j..].iter().take_while(|b| **b == b'`').count();
+            if run_len == open_len {
+                closed = Some(j + run_len);
+                break;
+            }
+            j += run_len;
+        }
+        if let Some(end) = closed {
+            spans.push((i, end));
+            i = end;
+        } else {
+            unclosed = true;
+            i += open_len;
+        }
     }
-    runs
+    (spans, unclosed)
 }
 
 /// `text` with its code spans blanked to spaces, byte for byte.
 pub fn without_code(text: &str) -> String {
     let mut out = text.as_bytes().to_vec();
-    let runs = backtick_runs(text);
-    let mut i = 0;
-    while i < runs.len() {
-        let Some(close) = runs[i + 1..].iter().position(|r| r.1 == runs[i].1).map(|p| i + 1 + p) else { break };
-        blank(&mut out, runs[i].0, runs[close].0 + runs[close].1);
-        i = close + 1;
+    for (start, end) in scan_code_spans(text).0 {
+        blank(&mut out, start, end);
     }
     String::from_utf8(out).expect("blanking whole characters keeps UTF-8")
 }
@@ -420,10 +442,29 @@ pub fn author_text(text: &str) -> String {
 }
 
 pub fn clauses(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.split(['.', ';', '!', '?', '\n']).filter_map(move |part| {
-        let phrase = part.trim_matches(|c: char| c.is_whitespace() || c == '*');
-        (!phrase.is_empty()).then(|| (phrase.as_ptr() as usize - text.as_ptr() as usize, phrase))
-    })
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let split = match c {
+            ';' | '!' | '?' | '\n' => true,
+            // Only split on `.` followed by whitespace or end-of-string, never inside `package.json`, `path.join()`, or `v1.2.3`.
+            '.' => chars.peek().is_none_or(|(_, next)| next.is_whitespace()),
+            _ => false,
+        };
+        if split {
+            let phrase = text[start..at].trim_matches(|c: char| c.is_whitespace() || c == '*');
+            if !phrase.is_empty() {
+                out.push((phrase.as_ptr() as usize - text.as_ptr() as usize, phrase));
+            }
+            start = at + c.len_utf8();
+        }
+    }
+    let phrase = text[start..].trim_matches(|c: char| c.is_whitespace() || c == '*');
+    if !phrase.is_empty() {
+        out.push((phrase.as_ptr() as usize - text.as_ptr() as usize, phrase));
+    }
+    out.into_iter()
 }
 
 fn find(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
@@ -499,5 +540,37 @@ mod tests {
     #[test]
     fn counts_words() {
         assert_eq!(words("It's a cutting-edge v2 \u{2014} 42 times."), 5);
+    }
+
+    #[test]
+    fn commonmark_code_span_backslash_does_not_escape_closing_backtick() {
+        assert!(!has_unclosed_code_span("| `C:\\Windows\\` | value |"));
+        assert!(!has_unclosed_code_span("`C:\\Windows\\` and `D:\\a\\`"));
+        assert!(!has_unclosed_code_span(r"\`escaped outside\`"));
+        assert!(has_unclosed_code_span("`unclosed \\"));
+        let masked = prose("Path `C:\\Windows\\` stays closed.");
+        assert!(!masked.contains("Windows"), "{masked}");
+        assert!(masked.contains("stays closed."), "{masked}");
+    }
+
+    #[test]
+    fn clauses_do_not_split_inside_dotted_identifiers() {
+        let found: Vec<&str> = super::clauses("Edit package.json and call path.join() on v1.2.3. Next sentence!").map(|(_, s)| s).collect();
+        assert_eq!(found, ["Edit package.json and call path.join() on v1.2.3", "Next sentence"]);
+    }
+
+    #[test]
+    fn excludes_vendored_snapshot_and_dotdir_markdown() {
+        assert!(super::is_doc(&RepoPath::new("README.md")));
+        assert!(super::is_doc(&RepoPath::new("docs/guide.md")));
+        for skipped in [
+            "data/skill-snapshots/foo/README.md",
+            ".agents/skills/demo/SKILL.md",
+            "fixtures/sample.md",
+            "testdata/doc.md",
+            "vendor/pkg/README.md",
+        ] {
+            assert!(!super::is_doc(&RepoPath::new(skipped)), "{skipped}");
+        }
     }
 }

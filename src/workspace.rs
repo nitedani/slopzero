@@ -11,10 +11,28 @@ pub(crate) mod tsconfig;
 
 const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
-const TEST_PREFIXES: &[&str] = &["test-", "testing.", "fixtures.", "fake.", "vitest.setup.", "jest.setup.", "setupTests."];
+const TEST_PREFIXES: &[&str] =
+    &["test-", "testRun.", "e2e-test.", "testing.", "fixtures.", "fake.", "vitest.setup.", "jest.setup.", "setupTests."];
 const TEST_INFIXES: &[&str] = &[".test.", ".spec.", ".bench.", ".testRun."];
 /// Directories of test or benchmark code; any directory whose name starts with `e2e` too.
 const TEST_DIRS: &[&str] = &["__tests__", "__mocks__", "test", "tests", "bench", "benchmarks", "perf-measures"];
+/// Subdirectories inside `test/` or `tests/` that hold embedded app or server code under test.
+const APP_SUBDIRS_IN_TEST: &[&str] = &["pages", "app", "routes", "server", "components", "renderer", "layouts", "client", "src"];
+/// Specifier prefixes or names indicating a file imports a test framework.
+const TEST_FRAMEWORKS: &[&str] = &[
+    "vitest",
+    "jest",
+    "@jest/",
+    "@playwright/test",
+    "playwright",
+    "node:test",
+    "bun:test",
+    "@brillout/test-e2e",
+    "mocha",
+    "ava",
+    "tap",
+    "@testing-library/",
+];
 const STORY_INFIXES: &[&str] = &[".stories.", ".story."];
 const GENERATED_SUFFIXES: &[&str] = &[".gen.ts", ".generated.ts", ".generated.tsx"];
 const GENERATED_MARKERS: &[&str] =
@@ -54,6 +72,8 @@ pub struct Workspace {
     pub errors: Vec<(RepoPath, String)>,
     /// The source files a manifest's `bin` runs, which `with_bins` fills.
     bins: BTreeSet<RepoPath>,
+    /// Files imported only by test files that also import a test framework.
+    test_helpers: BTreeSet<RepoPath>,
 }
 
 impl Workspace {
@@ -111,7 +131,8 @@ impl Workspace {
         }
         packages.sort_by(|a, b| a.dir.cmp(&b.dir));
         let (generated_globs, generated_files) = generated(snapshot);
-        Workspace { packages, generated_globs, generated_files, errors, bins: BTreeSet::new() }
+        let test_helpers = discover_test_helpers(snapshot, &packages);
+        Workspace { packages, generated_globs, generated_files, errors, bins: BTreeSet::new(), test_helpers }
     }
 
     /// Records the source file of each manifest `bin` target, as `source_of` finds it.
@@ -155,7 +176,9 @@ impl Workspace {
             FileKind::Declaration
         } else if TEST_INFIXES.iter().any(|i| name.contains(i))
             || TEST_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-            || path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
+            || self.test_helpers.contains(path)
+            || (path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
+                && !self.is_app_code_under_test_dir(path, text))
         {
             FileKind::Test
         } else if STORY_INFIXES.iter().any(|i| name.contains(i)) {
@@ -166,8 +189,130 @@ impl Workspace {
             FileKind::Source
         }
     }
+    /// App, page or server code inside a `test/` fixture app that carries no test-runner evidence.
+    fn is_app_code_under_test_dir(&self, path: &RepoPath, text: &str) -> bool {
+        let segments: Vec<&str> = path.as_str().split('/').collect();
+        let Some((file_name, dir_segments)) = segments.split_last() else { return false };
+        // Only relax `test`/`tests` directories, never `__tests__`, `__mocks__`, `bench`, or `e2e*`.
+        let Some(test_pos) = dir_segments.iter().rposition(|&d| matches!(d, "test" | "tests")) else {
+            return false;
+        };
+        if dir_segments
+            .iter()
+            .any(|&d| matches!(d, "__tests__" | "__mocks__" | "bench" | "benchmarks" | "perf-measures") || d.starts_with("e2e"))
+        {
+            return false;
+        }
+        let in_nested_pkg =
+            self.package_of(path).is_some_and(|p| !p.dir.is_empty() && p.dir.split('/').any(|seg| matches!(seg, "test" | "tests")));
+        let under_app_subdir = dir_segments[test_pos + 1..].iter().any(|d| APP_SUBDIRS_IN_TEST.contains(d));
+        let is_framework_entry = file_name.starts_with('+') || file_name.contains(".telefunc.") || file_name.contains(".page.");
+        (in_nested_pkg || under_app_subdir || is_framework_entry) && !has_test_evidence(text)
+    }
 }
 
+/// Whether source text imports a test framework or invokes top-level test-runner blocks.
+fn has_test_evidence(text: &str) -> bool {
+    has_test_framework_import(text)
+        || text.lines().any(|line| {
+            let t = line.trim_start();
+            ["describe(", "describe.", "it(", "it.", "test(", "test.", "testRun("].iter().any(|p| t.starts_with(p))
+        })
+}
+
+fn has_test_framework_import(text: &str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with("import ") || trimmed.contains("require(") || trimmed.contains("from ")) {
+            continue;
+        }
+        for quote in ['\'', '"'] {
+            let mut rest = trimmed;
+            while let Some(start) = rest.find(quote) {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find(quote) else { break };
+                let spec = &after[..end];
+                if TEST_FRAMEWORKS.iter().any(|fw| spec == *fw || spec.starts_with(fw) && fw.ends_with('/')) {
+                    return true;
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    false
+}
+
+/// Finds non-entry source files that import a test framework and are only imported by test files.
+fn discover_test_helpers(snapshot: &Snapshot, packages: &[Package]) -> BTreeSet<RepoPath> {
+    let is_explicit_test = |path: &RepoPath| {
+        let name = path.file_name();
+        TEST_INFIXES.iter().any(|i| name.contains(i))
+            || TEST_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+            || path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
+    };
+    let mut test_importers: BTreeSet<RepoPath> = BTreeSet::new();
+    let mut non_test_importers: BTreeSet<RepoPath> = BTreeSet::new();
+    let source_paths: BTreeSet<&RepoPath> = snapshot.paths().iter().filter(|p| is_source(p)).collect();
+    for (path, text) in snapshot.texts() {
+        if !is_source(path) {
+            continue;
+        }
+        let from_test = is_explicit_test(path);
+        let dir = parent(path.as_str());
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if !(trimmed.starts_with("import ")
+                || trimmed.starts_with("export ")
+                || trimmed.contains("require(")
+                || trimmed.contains("import("))
+            {
+                continue;
+            }
+            for quote in ['\'', '"'] {
+                let mut rest = trimmed;
+                while let Some(start) = rest.find(quote) {
+                    let after = &rest[start + 1..];
+                    let Some(end) = after.find(quote) else { break };
+                    let spec = &after[..end];
+                    if (spec.starts_with("./") || spec.starts_with("../"))
+                        && let Some(joined) = join(dir, spec)
+                    {
+                        let stem = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]
+                            .iter()
+                            .find_map(|ext| joined.strip_suffix(ext))
+                            .unwrap_or(&joined);
+                        for ext in SOURCE_EXTENSIONS {
+                            let cand = RepoPath::new(format!("{stem}.{ext}"));
+                            if source_paths.contains(&cand) {
+                                if from_test {
+                                    test_importers.insert(cand);
+                                } else {
+                                    non_test_importers.insert(cand);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    rest = &after[end + 1..];
+                }
+            }
+        }
+    }
+    test_importers
+        .into_iter()
+        .filter(|path| {
+            !non_test_importers.contains(path)
+                && !is_explicit_test(path)
+                && !path.file_name().starts_with("index.")
+                && snapshot.text(path).is_some_and(|t| has_test_framework_import(t))
+                && packages
+                    .iter()
+                    .filter(|p| path.is_under(&p.dir))
+                    .max_by_key(|p| p.dir.len())
+                    .is_some_and(|p| ["exports", "main", "module", "bin"].iter().any(|f| !p.manifest[*f].is_null()))
+        })
+        .collect()
+}
 /// The directory holding every build of a package: `lib` for an `outDir` of `lib/esm`.
 fn build_root(out_dir: &str) -> &str {
     match out_dir.rsplit_once('/') {
@@ -176,10 +321,11 @@ fn build_root(out_dir: &str) -> &str {
     }
 }
 
-/// A published manifest with an entry point is a library; anything else is an app.
+/// A published manifest with a library entry point (`exports`/`main`/`module`) is a library; a
+/// `"bin"`-only CLI or private package is an app.
 fn profile(manifest: &Value) -> Profile {
     let published = manifest["private"].as_bool() != Some(true);
-    let entry = ["exports", "main", "module", "bin"].iter().any(|f| !manifest[*f].is_null());
+    let entry = ["exports", "main", "module"].iter().any(|f| !manifest[*f].is_null());
     if published && entry { Profile::Library } else { Profile::App }
 }
 
@@ -483,11 +629,21 @@ mod tests {
         let ws = workspace(&[
             ("lib/package.json", r#"{ "name": "lib", "exports": "./index.js" }"#),
             ("cli/package.json", r#"{ "name": "cli", "bin": "./cli.js" }"#),
+            ("both/package.json", r#"{ "name": "both", "main": "./index.js", "bin": "./cli.js" }"#),
             ("private/package.json", r#"{ "name": "p", "private": true, "main": "./index.js" }"#),
             ("app/package.json", r#"{ "name": "app", "dependencies": {} }"#),
         ]);
         let profiles: Vec<_> = ws.packages.iter().map(|p| (p.dir.as_str(), p.profile)).collect();
-        assert_eq!(profiles, [("app", Profile::App), ("cli", Profile::Library), ("lib", Profile::Library), ("private", Profile::App)]);
+        assert_eq!(
+            profiles,
+            [
+                ("app", Profile::App),
+                ("both", Profile::Library),
+                ("cli", Profile::App),
+                ("lib", Profile::Library),
+                ("private", Profile::App),
+            ]
+        );
     }
 
     #[test]
@@ -508,5 +664,28 @@ mod tests {
         assert_eq!(ws.kind(&RepoPath::new("packages/router/lib/components.tsx"), "export const A = 1"), FileKind::Source);
         assert_eq!(ws.kind(&RepoPath::new("packages/router/lib/components.d.ts"), "export declare const A: 1"), FileKind::Declaration);
         assert_eq!(ws.kind(&RepoPath::new("packages/app/dist/index.js"), "export const A = 1"), FileKind::Generated);
+    }
+
+    #[test]
+    fn classifies_app_code_under_test_and_test_helpers() {
+        let ws = workspace(&[
+            ("package.json", r#"{ "name": "docpress", "exports": "./src/index.js" }"#),
+            ("src/index.ts", "export const ok = 1\n"),
+            ("demo/test-dev.test.ts", "import { run } from './helper.js'\nrun()\n"),
+            ("demo/helper.ts", "import { test } from '@brillout/test-e2e'\nexport function run() { test('ok', () => {}) }\n"),
+            ("test/playground/package.json", r#"{ "name": "playground", "private": true }"#),
+        ]);
+        assert_eq!(kind_of(&ws, "test/playground/pages/index/+Page.tsx", "export function Page() { return null }"), FileKind::Source);
+        assert_eq!(kind_of(&ws, "test/sentry/pages/home.tsx", "export const Home = () => null"), FileKind::Source);
+        assert_eq!(
+            kind_of(&ws, "test/playground/pages/e2e-test.ts", "import { test } from '@brillout/test-e2e'\ntest('a', () => {})"),
+            FileKind::Test
+        );
+        assert_eq!(kind_of(&ws, "test/sentry/.testRun.ts", "export function testRun() {}"), FileKind::Test);
+        assert_eq!(kind_of(&ws, "demo/testRun.ts", "export function testRun() {}"), FileKind::Test);
+        assert_eq!(
+            kind_of(&ws, "demo/helper.ts", "import { test } from '@brillout/test-e2e'\nexport function run() { test('ok', () => {}) }\n"),
+            FileKind::Test
+        );
     }
 }

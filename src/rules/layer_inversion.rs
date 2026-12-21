@@ -51,6 +51,13 @@ fn bypass(program: &Program, from: &RepoPath, import: &Import, to: &RepoPath) ->
     let name = package.name.as_deref()?;
     let exports = package.manifest.get("exports")?;
     let subpath = if import.specifier.starts_with('.') {
+        // A relative import that stays inside the importer's package lexically (e.g. a tracked
+        // in-repo symlink) is not reaching across package boundaries past `exports`.
+        if let Some(lexical) = crate::workspace::join(crate::workspace::parent(from.as_str()), &import.specifier)
+            && workspace.package_of(&RepoPath::new(lexical)).map(|p| p.dir.as_str()) == own.map(|p| p.dir.as_str())
+        {
+            return None;
+        }
         None
     } else {
         Some(format!(".{}", import.specifier.strip_prefix(name)?.strip_prefix('/').map(|s| format!("/{s}"))?))
@@ -68,4 +75,36 @@ fn exported(exports: &Value, subpath: &str) -> bool {
         Some((prefix, suffix)) => subpath.starts_with(prefix) && subpath.ends_with(suffix),
         None => key == subpath,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::snapshot::{Location, Snapshot};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn symlink_inside_same_package_is_not_an_exports_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("packages/vike/src/utils")).unwrap();
+        fs::create_dir_all(root.join("docs/utils")).unwrap();
+        fs::write(root.join("package.json"), r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#).unwrap();
+        fs::write(root.join("packages/vike/package.json"), r#"{ "name": "vike", "exports": { ".": "./src/index.ts" } }"#).unwrap();
+        fs::write(root.join("packages/vike/src/index.ts"), "export const ok = 1\n").unwrap();
+        fs::write(root.join("packages/vike/src/utils/PROJECT_VERSION.ts"), "export const PROJECT_VERSION = '1.0.0'\n").unwrap();
+        symlink("../../packages/vike/src/utils/PROJECT_VERSION.ts", root.join("docs/utils/PROJECT_VERSION.ts")).unwrap();
+        fs::write(
+            root.join("docs/+docpress.tsx"),
+            "import { PROJECT_VERSION } from './utils/PROJECT_VERSION'\nexport default PROJECT_VERSION\n",
+        )
+        .unwrap();
+        let location = Location { root: root.to_path_buf(), prefix: String::new(), in_git: false };
+        let snapshot = Snapshot::from_worktree(&location).unwrap();
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
+        let layer_findings: Vec<_> = analysis.findings.iter().filter(|f| f.rule.name() == "layer-inversion").collect();
+        assert!(layer_findings.is_empty(), "{layer_findings:?}");
+    }
 }

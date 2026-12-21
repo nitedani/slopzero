@@ -1,0 +1,6 @@
+{
+  "name": "my-plugin",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

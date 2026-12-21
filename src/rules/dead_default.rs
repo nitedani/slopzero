@@ -3,7 +3,7 @@
 
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Span, Witness};
-use crate::model::{ArgShape, FileKind, Function, FunctionId, Param, Program};
+use crate::model::{ArgShape, FileKind, Function, FunctionId, Param, Profile, Program};
 
 pub static RULE: Rule = Rule {
     id: "dead-default",
@@ -56,10 +56,27 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     }
 }
 
-/// A closed function of production code that only calls reach.
+/// A closed, non-public function of production code that only internal calls reach.
 fn reportable(program: &Program, id: FunctionId) -> bool {
-    let file = program.calls.functions[id].0;
-    program.frontier.closed[id] && program.files[file].kind == FileKind::Source && program.demand.renders[id].is_empty()
+    let (file, _) = program.calls.functions[id];
+    let facts = &program.files[file];
+    let function = program.function(id);
+    if !program.frontier.closed[id] || facts.kind != FileKind::Source || !program.demand.renders[id].is_empty() {
+        return false;
+    }
+    if !function.exported_as.is_empty() {
+        if program.roots.contains(&file) {
+            return false;
+        }
+        // In a published library without an `exports` map, any exported module can be deep-imported.
+        if let Some(pkg) = program.workspace.package_of(&facts.path)
+            && pkg.profile == Profile::Library
+            && pkg.manifest["exports"].is_null()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// `name = value`, not `name?: T`: the model marks both optional, the source tells them apart.
@@ -85,4 +102,45 @@ fn defaulted(param: &Param, text: &str, function: &Function) -> bool {
         from = found + name.len();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::snapshot::Snapshot;
+
+    fn dead_defaults(files: &[(&str, &str)]) -> Vec<String> {
+        let snapshot = Snapshot::from_texts(files);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
+        analysis
+            .findings
+            .into_iter()
+            .filter(|f| f.rule.name() == "dead-default")
+            .map(|f| format!("{}:{} {}", f.path, f.span.line, f.message))
+            .collect()
+    }
+
+    #[test]
+    fn skips_public_exported_functions_and_fires_on_closed_internal_functions() {
+        // Publicly re-exported function: open in frontier, never reported.
+        let open_findings = dead_defaults(&[
+            ("package.json", r#"{ "name": "lib", "exports": { ".": "./src/index.ts" } }"#),
+            (
+                "src/index.ts",
+                "export { plugin } from './plugin'\nimport { plugin } from './plugin'\nexport const p1 = plugin({ a: 1 })\nexport const p2 = plugin({ a: 2 })\n",
+            ),
+            ("src/plugin.ts", "export function plugin(opts: { a?: number } = {}) { return opts.a ?? 0 }\n"),
+        ]);
+        assert!(open_findings.is_empty(), "{open_findings:?}");
+
+        // Closed internal function: reported when every caller passes a literal.
+        let closed_findings = dead_defaults(&[
+            ("package.json", r#"{ "name": "app", "private": true }"#),
+            ("src/index.ts", "import { open } from './open'\nopen()\n"),
+            ("src/open.ts", "import { connect } from './connect'\nexport function open() { return [connect('a', 1), connect('b', 2)] }\n"),
+            ("src/connect.ts", "export function connect(url: string, retries = 3) { return `${url}:${retries}` }\n"),
+        ]);
+        assert_eq!(closed_findings, ["src/connect.ts:1 all 2 calls pass `retries`, so its default never applies"]);
+    }
 }

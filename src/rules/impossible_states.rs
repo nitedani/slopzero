@@ -1,6 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
-use crate::model::{FileKind, MachineKind, Program, SlotDomain};
+use crate::model::{FileFacts, FileId, FileKind, MachineKind, Program, SlotDomain, StateMachine, StateSlot};
 use crate::program::relations::{Participant, UseRole};
 
 pub static RULE: Rule = Rule {
@@ -27,6 +27,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     let index = &program.machines;
     for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
         for (m, machine) in facts.machines.iter().enumerate() {
+            if is_static_readonly_display_table(program, (file, m), machine) {
+                continue;
+            }
             for group in index.groups(program, (file, m)) {
                 let reachable = &group.reachable;
                 let excluded = group.excluded.as_u64().unwrap_or(u64::MAX);
@@ -34,6 +37,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                     continue;
                 }
                 let slots: Vec<_> = group.slots.iter().map(|&s| &machine.slots[s]).collect();
+                if is_deferred_promise_pair(program, facts, machine, &slots) || is_optional_di_bag(program, machine, &slots) {
+                    continue;
+                }
                 let names = group.names(machine);
                 let never = group.never(machine).map_or_else(String::new, |never| format!("; never {never}"));
                 let message = format!(
@@ -104,4 +110,88 @@ fn domain(domain: &SlotDomain, type_text: &str) -> String {
         SlotDomain::Nullable => format!("{type_text} or nothing"),
         SlotDomain::Bool | SlotDomain::Literals(_) => type_text.to_string(),
     }
+}
+
+/// Synchronous `Promise` executor deferred pairs (`let resolve, reject; new Promise((res, rej) => { resolve = res; reject = rej })`)
+/// are always initialized atomically before `new Promise(...)` returns.
+fn is_deferred_promise_pair(program: &Program, facts: &FileFacts, machine: &StateMachine, slots: &[&StateSlot]) -> bool {
+    if !matches!(machine.kind, MachineKind::Closure | MachineKind::Module) || slots.len() < 2 {
+        return false;
+    }
+    if !slots.iter().all(|s| s.domain == SlotDomain::Nullable) {
+        return false;
+    }
+    let Some(text) = program.snapshot.text(&facts.path) else { return false };
+    let Some(body) = text.get(machine.span.start as usize..machine.span.end as usize) else { return false };
+    let Some(promise_pos) = body.find("new Promise") else { return false };
+    // Every non-empty batch writes all slots in this group together inside the synchronous executor.
+    let after_promise = &body[promise_pos..];
+    let assigned_in_promise = slots.iter().all(|s| {
+        let assign = format!("{} =", s.name);
+        let assign_tight = format!("{}=", s.name);
+        after_promise.contains(&assign) || after_promise.contains(&assign_tight)
+    });
+    if !assigned_in_promise {
+        return false;
+    }
+    // Verify no slot is assigned before `new Promise` (other than its `let` declaration).
+    let before_promise = &body[..promise_pos];
+    let assigned_outside = slots.iter().any(|s| {
+        before_promise.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with("let ") && !trimmed.starts_with("var ") && trimmed.contains(&format!("{} =", s.name))
+        })
+    });
+    !assigned_outside
+}
+
+/// Optional DI dependency bags (`*Deps`, `*Dependencies`, `*Options`, `*Config`, or all-callable
+/// optional bags passed as function parameters) are not state machines.
+fn is_optional_di_bag(program: &Program, machine: &StateMachine, slots: &[&StateSlot]) -> bool {
+    if machine.kind != MachineKind::ObjectType || slots.is_empty() || !slots.iter().all(|s| s.domain == SlotDomain::Nullable) {
+        return false;
+    }
+    let all_callable = slots.iter().all(|s| s.type_text.contains("=>"));
+    if all_callable {
+        return true;
+    }
+    let bag_name = ["Deps", "Dependencies", "Services", "Injected", "Mocks", "Overrides", "Options", "Config"]
+        .iter()
+        .any(|suffix| machine.name.ends_with(suffix));
+    let used_as_param = program.files.iter().any(|f| {
+        f.functions.iter().any(|func| {
+            func.params.iter().any(|p| {
+                p.type_text.as_deref().is_some_and(|t| {
+                    t.match_indices(&machine.name).any(|(at, _)| {
+                        let before = t[..at].chars().next_back();
+                        let after = t[at + machine.name.len()..].chars().next();
+                        !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                            && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    })
+                })
+            })
+        })
+    });
+    bag_name && used_as_param
+}
+
+/// Pure static read-only display literal arrays (`const rows: Row[] = [...]`): an object type that
+/// is never mutated and has zero runtime construction sites inside any function body.
+fn is_static_readonly_display_table(program: &Program, owner: (FileId, usize), machine: &StateMachine) -> bool {
+    if machine.kind != MachineKind::ObjectType {
+        return false;
+    }
+    let mut saw_construct = false;
+    for p in program.machines.participants(owner) {
+        if matches!(p.role, UseRole::Mutate | UseRole::Escape) {
+            return false;
+        }
+        if p.role == UseRole::Construct {
+            saw_construct = true;
+            if program.function_at(&program.files[p.file].path, p.span).is_some() {
+                return false;
+            }
+        }
+    }
+    saw_construct
 }

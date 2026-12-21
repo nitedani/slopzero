@@ -43,6 +43,14 @@ fn churned(program: &Program, facts: &FileFacts, lineage: &Lineage) -> Option<Fi
         return None;
     }
     let changes: Vec<_> = lineage.steps.iter().filter(|s| !s.added.members.is_empty() || !s.removed.members.is_empty()).collect();
+    // Public `*Options` / `*Config` objects naturally grow backwards-compatibly by adding optional
+    // fields across feature releases; only flag when members are churned/removed or non-options.
+    let is_options_bag = ["Options", "Config", "Settings", "Props", "Params"].iter().any(|suffix| decl.name.ends_with(suffix));
+    let purely_additive_optional =
+        changes.iter().all(|s| s.removed.members.is_empty() && s.added.members.iter().all(|(_, optional)| *optional));
+    if is_options_bag && purely_additive_optional {
+        return None;
+    }
     let optional = decl.fields.iter().filter(|f| f.optional).count();
     let members = decl.members.len().max(decl.fields.len());
     let mostly_optional = optional >= OPTIONAL || optional >= HALF_FROM && optional * 2 >= members;

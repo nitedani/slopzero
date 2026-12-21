@@ -18,7 +18,8 @@ pub static RULE: Rule = Rule {
     run: Run::Program(run),
     rewitness: None,
 };
-use crate::model::{EdgeKind, ExportSource, FileKind, Program};
+use crate::model::{EdgeKind, ExportSource, FileKind, Program, Resolution};
+use std::collections::BTreeSet;
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     // Modules reached through dynamic `import()` are intentional code-splitting / lazy-loading
@@ -39,13 +40,34 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         {
             continue;
         }
+        // Exempt modules containing real code of their own (functions, classes, or live local
+        // value exports), not pure pass-through hop files.
+        let has_real_code = !facts.functions.is_empty()
+            || facts.types.iter().any(|t| matches!(t.kind, crate::model::TypeKind::Class { .. }))
+            || facts.exports.iter().enumerate().any(|(exp_idx, e)| {
+                matches!(e.source, ExportSource::Local { .. }) && !e.type_only && program.referrers.contains_key(&(file, exp_idx))
+            });
+        if has_real_code {
+            continue;
+        }
         let package = program.workspace.package_of(&facts.path).map(|p| &p.dir);
         for (index, export) in facts.exports.iter().enumerate() {
-            let ExportSource::Reexport { .. } = export.source else { continue };
+            let ExportSource::Reexport { import, ref name } = export.source else { continue };
             if export.type_only {
                 continue;
             }
+            // Exempt renaming hops (`export { internalName as publicName }`).
+            if name != &export.name {
+                continue;
+            }
             let Some(referrers) = program.referrers.get(&(file, index)) else { continue };
+            // Exempt external-dependency / asset centralizing seams with fan-in >= 2.
+            let external_or_asset =
+                matches!(program.resolutions[file][import], Resolution::External(_) | Resolution::Builtin | Resolution::Asset);
+            let distinct_importers: BTreeSet<_> = referrers.iter().map(|r| r.file).collect();
+            if external_or_asset && (distinct_importers.len() >= 2 || referrers.len() >= 2) {
+                continue;
+            }
             let internal = !referrers.is_empty()
                 && referrers
                     .iter()

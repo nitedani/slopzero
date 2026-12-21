@@ -75,14 +75,24 @@ fn piled_up_function(program: &Program, facts: &FileFacts, lineage: &Lineage) ->
         .filter(|pair| pair[0].statements * 2 >= pair[1].statements * 3 && pair[0].statements > pair[1].statements)
         .map(|pair| pair[0].commit)
         .collect();
-    let credited: Vec<_> =
-        surviving(lineage, &facts.decisions, anchor, PATCHES).into_iter().filter(|(step, _)| !features.contains(&step.commit)).collect();
+    let credited: Vec<_> = surviving(lineage, &facts.decisions, anchor, PATCHES)
+        .into_iter()
+        .filter(|(step, _)| !features.contains(&step.commit))
+        .filter_map(|(step, decisions)| {
+            let kept: Vec<_> =
+                decisions.into_iter().filter(|d| !is_option_resolution_fallback(program, &facts.path, function, d)).collect();
+            (!kept.is_empty()).then_some((step, kept))
+        })
+        .collect();
     let survivors: usize = credited.iter().map(|(_, decisions)| decisions.len()).sum();
     if credited.len() < PATCH_COMMITS || survivors < PATCH_COMMITS {
         return None;
     }
     let commits = &program.snapshot.history.commits;
     let named = credited.iter().filter(|(step, _)| lexicon::patches(&commits[step.commit].subject)).count();
+    if named == 0 {
+        return None;
+    }
     let message = format!(
         "{} commits each added a guard, catch or fallback to `{name}` that is still there ({survivors} in all; {named} of the commits are named as fixes)",
         credited.len()
@@ -158,6 +168,28 @@ fn kind_name(kind: DecisionKind) -> &'static str {
         DecisionKind::Fallback => "fallback",
         DecisionKind::Branch => "branch",
     }
+}
+
+/// Normal option resolution (`opts.x ?? default`, `options?.x ?? default`) is parameter defaulting,
+/// not a defensive patch mark.
+fn is_option_resolution_fallback(program: &Program, path: &RepoPath, function: &Function, decision: &Decision) -> bool {
+    if decision.kind != DecisionKind::Fallback {
+        return false;
+    }
+    let Some(text) = program.snapshot.text(path) else { return false };
+    let Some(expr) = text.get(decision.span.start as usize..decision.span.end as usize) else { return false };
+    let Some((lhs, _)) = expr.split_once("??").or_else(|| expr.split_once("||")) else { return false };
+    let lhs = lhs.trim();
+    let root = lhs.split(['.', '?', '[']).next().unwrap_or("").trim();
+    if root.is_empty() || root == lhs {
+        return false;
+    }
+    let is_param = function.params.iter().any(|p| p.name.as_deref() == Some(root));
+    let is_opts_name = matches!(
+        root.to_ascii_lowercase().as_str(),
+        "opts" | "options" | "config" | "cfg" | "settings" | "props" | "params" | "defaults" | "userconfig" | "useroptions"
+    );
+    is_param || is_opts_name
 }
 
 /// Files whose commits name them patched again and again and that carry the marks of patching,

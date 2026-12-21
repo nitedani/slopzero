@@ -3,7 +3,8 @@ use super::temporal_coupling::kept_in_step;
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Span, Witness};
 use crate::history::Commit;
-use crate::model::{ExportSource, FileFacts, FileKind, Program, RepoPath};
+use crate::model::{EdgeKind, ExportSource, FileFacts, FileKind, Program, RepoPath, TypeKind};
+use crate::workspace;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub static RULE: Rule = Rule {
@@ -47,8 +48,10 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             }
         }
     }
-    let mut seeds: Vec<((&RepoPath, &RepoPath), usize)> =
-        pairs.into_iter().filter(|((a, b), n)| *n >= COMMITS && !kept_in_step(program, a, b)).collect();
+    let mut seeds: Vec<((&RepoPath, &RepoPath), usize)> = pairs
+        .into_iter()
+        .filter(|((a, b), n)| *n >= COMMITS && !kept_in_step(program, a, b) && !sibling_implementations(program, a, b))
+        .collect();
     seeds.sort_by_key(|(pair, n)| (std::cmp::Reverse(*n), *pair));
     let mut grouped: BTreeSet<&RepoPath> = BTreeSet::new();
     for ((a, b), _) in seeds {
@@ -78,7 +81,7 @@ fn grow<'p>(program: &Program, commits: &[(&Commit, BTreeSet<&'p RepoPath>)], mu
     let mut candidates: Vec<(&RepoPath, usize)> = near.into_iter().collect();
     candidates.sort_by_key(|(path, n)| (std::cmp::Reverse(*n), *path));
     for (candidate, _) in candidates {
-        if group.iter().any(|g| kept_in_step(program, g, candidate)) {
+        if group.iter().any(|g| kept_in_step(program, g, candidate) || sibling_implementations(program, g, candidate)) {
             continue;
         }
         group.push(candidate);
@@ -125,4 +128,34 @@ fn is_barrel(facts: &FileFacts) -> bool {
         && facts.functions.is_empty()
         && (!facts.stars.is_empty() || !facts.exports.is_empty())
         && facts.exports.iter().all(|e| !matches!(e.source, ExportSource::Local { .. }))
+}
+
+/// Two files that are sibling implementations of the same interface or contract type (e.g.
+/// `format/json.ts`, `format/marked.ts`, `format/plain.ts` implementing `Format`), so evolving
+/// the shared contract naturally touches all of them.
+fn sibling_implementations(program: &Program, a: &RepoPath, b: &RepoPath) -> bool {
+    let (Some(fa), Some(fb)) = (program.file(a), program.file(b)) else { return false };
+    // Case 1: classes in `a` and `b` explicitly implement/extend the same interface/base.
+    let shares_implemented =
+        program.implementers.values().any(|impls| impls.iter().any(|(f, _)| *f == fa) && impls.iter().any(|(f, _)| *f == fb));
+    if shares_implemented {
+        return true;
+    }
+    // Case 2: files in the same directory that both import a shared contract/type module.
+    if workspace::parent(a.as_str()) != workspace::parent(b.as_str()) {
+        return false;
+    }
+    let type_targets = |file: usize| -> BTreeSet<usize> {
+        program
+            .imports
+            .of(file)
+            .filter_map(|(_, to, kind)| {
+                let defines_contract = program.files[to].types.iter().any(|t| matches!(t.kind, TypeKind::Interface | TypeKind::Alias));
+                (kind == EdgeKind::Type || defines_contract).then_some(to)
+            })
+            .collect()
+    };
+    let ta = type_targets(fa);
+    let tb = type_targets(fb);
+    !ta.is_disjoint(&tb)
 }

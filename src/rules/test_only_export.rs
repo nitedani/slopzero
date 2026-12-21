@@ -1,6 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
-use crate::model::{FileKind, Liveness, Program};
+use crate::model::{ExportSource, FileKind, Liveness, Program, RepoPath};
+use crate::workspace;
 
 pub static RULE: Rule = Rule {
     id: "test-only-export",
@@ -28,6 +29,13 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             if !referrers.iter().all(|r| is_test(r.file)) {
                 continue;
             }
+            // An internal helper used inside its own module and exported solely for co-located
+            // `*.spec.*`/`*.test.*` unit tests is idiomatic TypeScript testing, not a public leak.
+            if matches!(export.source, ExportSource::Local { used_locally: true })
+                && referrers.iter().all(|r| is_colocated_test(&facts.path, &program.files[r.file].path))
+            {
+                continue;
+            }
             let message = format!("only tests import `{}`", export.name);
             let mut finding = Finding::new(&RULE, &facts.path, export.span, &export.anchor, "", message);
             finding.content = export.content;
@@ -38,4 +46,17 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             out.push(finding);
         }
     }
+}
+
+/// Whether `test_path` is co-located with `source_path`: in the same directory, or in a child
+/// directory named after `source_path`'s stem (e.g. `foo.ts` and `foo/bar.spec.ts`).
+fn is_colocated_test(source_path: &RepoPath, test_path: &RepoPath) -> bool {
+    let src_dir = workspace::parent(source_path.as_str());
+    let test_dir = workspace::parent(test_path.as_str());
+    if src_dir == test_dir {
+        return true;
+    }
+    let stem = source_path.file_name().split('.').next().unwrap_or("");
+    let child_dir = if src_dir.is_empty() { stem.to_string() } else { format!("{src_dir}/{stem}") };
+    test_dir == child_dir || test_path.is_under(&child_dir)
 }

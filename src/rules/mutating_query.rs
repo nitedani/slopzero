@@ -61,7 +61,13 @@ fn is_benign_query_write_target(text: &str) -> bool {
 /// itself: its own writes, then what its summary proves it changes of its parameters and `this`
 /// through the functions it calls.
 fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
-    if let Some(own) = nonlocal_writes(&program.files, &program.calls, id).into_iter().find(|w| !is_benign_query_write_target(&w.text)) {
+    let facts = &program.files[program.calls.functions[id].0];
+    let function = program.function(id);
+    let text = program.snapshot.text(&facts.path).map_or("", AsRef::as_ref);
+    if let Some(own) = nonlocal_writes(&program.files, &program.calls, id)
+        .into_iter()
+        .find(|w| !is_benign_query_write_target(&w.text) && !is_epoch_cache_revalidation(text, function.span, w.span))
+    {
         return Some((own.span, format!("`{}`", own.text)));
     }
     let summary = &program.summaries[id];
@@ -71,8 +77,11 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
             f.writes.iter().filter(|w| w.memo_guarded).map(|w| w.span).chain(f.calls.iter().filter(|c| c.memo_guarded).map(|c| c.span))
         })
         .collect();
-    let changed = |m: &Mutation| m.span.filter(|s| m.kind != MutationKind::None && !memo.iter().any(|g| g.contains(*s)));
-    let function = program.function(id);
+    let changed = |m: &Mutation| {
+        m.span.filter(|s| {
+            m.kind != MutationKind::None && !memo.iter().any(|g| g.contains(*s)) && !is_epoch_cache_revalidation(text, function.span, *s)
+        })
+    };
     let mut found: Vec<(Span, String)> = Vec::new();
     for (i, param) in summary.params.iter().enumerate() {
         if let Some(span) = changed(&param.mutates) {
@@ -87,6 +96,95 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
         found.push((span, "`this`".to_string()));
     }
     found.into_iter().min_by_key(|(span, _)| span.start)
+}
+
+/// Epoch-stamped cache revalidation (`if (drops !== state.drops) { cache.clear(); drops = state.drops; }`):
+/// an idempotent guard comparing a stamp against a source epoch whose body resets the cache and
+/// updates the stamp to match, reaching a fixed point on the next call.
+fn is_epoch_cache_revalidation(text: &str, fn_span: Span, write_span: Span) -> bool {
+    let (fn_start, fn_end) = (fn_span.start as usize, fn_span.end as usize);
+    let write_start = write_span.start as usize;
+    if write_start < fn_start || write_span.end as usize > fn_end {
+        return false;
+    }
+    let Some(prefix) = text.get(fn_start..write_start) else { return false };
+    let bytes = prefix.as_bytes();
+    let mut depth = 0i32;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    let open_abs = fn_start + i;
+                    let Some(close_abs) = matching_brace(text, open_abs, fn_end) else { continue };
+                    let header = prefix[..i].trim_end();
+                    if let Some((lhs, rhs)) = epoch_if_condition(header) {
+                        let block = &text[open_abs + 1..close_abs];
+                        let syncs_stamp = block.contains(&format!("{lhs} = {rhs}"))
+                            || block.replace(' ', "").contains(&format!("{}={}", lhs.replace(' ', ""), rhs.replace(' ', "")));
+                        if syncs_stamp && !matches!(rhs, "true" | "false" | "null" | "undefined") {
+                            return true;
+                        }
+                    }
+                } else {
+                    depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn matching_brace(text: &str, open: usize, limit: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < limit.min(bytes.len()) {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn epoch_if_condition(header: &str) -> Option<(&str, &str)> {
+    let close = header.rfind(')')?;
+    if !header[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    for (idx, b) in header[..=close].bytes().enumerate().rev() {
+        match b {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
+    let before = header[..open].trim_end();
+    if !before.ends_with("if") || before[..before.len() - 2].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let cond = header[open + 1..close].trim();
+    let (lhs, rhs) = cond.split_once("!==").or_else(|| cond.split_once("!="))?;
+    let (lhs, rhs) = (lhs.trim(), rhs.trim());
+    (!lhs.is_empty() && !rhs.is_empty() && !lhs.contains([' ', '(', '&', '|']) && !rhs.contains(['&', '|'])).then_some((lhs, rhs))
 }
 
 /// A method of a class that extends another: its name is the base class's, such as React's

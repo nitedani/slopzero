@@ -18,7 +18,7 @@ pub static RULE: Rule = Rule {
     run: Run::Program(run),
     rewitness: None,
 };
-use crate::model::{FileKind, FunctionId, Program};
+use crate::model::{FileKind, FunctionId, Liveness, Program};
 use std::collections::BTreeMap;
 
 const MIN_SITES: usize = 3;
@@ -27,7 +27,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     let mut sites: BTreeMap<(FunctionId, FunctionId), Vec<(FunctionId, usize)>> = BTreeMap::new();
     for caller in 0..program.calls.functions.len() {
         let (file, _) = program.calls.functions[caller];
-        if program.files[file].kind != FileKind::Source {
+        if program.files[file].kind != FileKind::Source || program.liveness[file] == Liveness::TestOnly {
             continue;
         }
         // A ritual is steps, one statement after the other: `f(g())`, `a() && b()` and `<A x={b()} />` compose.
@@ -44,6 +44,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 && b != caller
                 && !checks(program, a)
                 && !checks(program, b)
+                && !logging(program, a)
+                && !logging(program, b)
+                && !(program.summaries[a].effects.is_pure() && program.summaries[b].effects.is_pure())
                 && !pairs.iter().any(|p| (p.0, p.1) == (a, b))
             {
                 pairs.push((a, b, at));
@@ -87,4 +90,14 @@ fn hook(program: &Program, id: FunctionId) -> bool {
 fn checks(program: &Program, id: FunctionId) -> bool {
     let name = program.function(id).label();
     name == "invariant" || name.starts_with("assert") || name.starts_with("expect")
+}
+
+/// Logging or notice helpers (`logTitle`, `print*`, `notice`, `clearNotice`) precede unrelated calls.
+fn logging(program: &Program, id: FunctionId) -> bool {
+    let name = program.function(id).label();
+    name == "log"
+        || name == "notice"
+        || name == "clearNotice"
+        || name.strip_prefix("log").is_some_and(|r| r.starts_with(char::is_uppercase))
+        || name.strip_prefix("print").is_some_and(|r| r.starts_with(char::is_uppercase))
 }

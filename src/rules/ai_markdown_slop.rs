@@ -23,6 +23,9 @@ pub static RULE: Rule = Rule {
 
 const MIN_EMOJI_ITEMS: usize = 2;
 const MIN_LEAD_INS: usize = 3;
+/// Concise single-clause `- **Term**: description` README definition lists need a longer wall.
+const MIN_CONCISE_DEFINITIONS: usize = 5;
+const MAX_CONCISE_DEF_WORDS: usize = 20;
 /// A file's prose is dashed when it holds this many em-dashes, two in one sentence or one for
 /// every [`WORDS_PER_EM_DASH`] words.
 const MIN_EM_DASHES: usize = 4;
@@ -73,7 +76,7 @@ fn lists(doc: &Markdown, out: &mut Vec<Finding>) {
             _ => false,
         };
         let content = markdown::item_content(line.text).filter(|_| line.kind == Kind::Item);
-        let lead = content.filter(|_| markdown::is_bullet(line.text)).and_then(lead_in);
+        let lead = content.filter(|_| markdown::is_bullet(line.text)).and_then(lead_in_info);
         if !continues || content.is_some() && lead.is_none() {
             report_lead_ins(doc, &lead_ins, out);
             lead_ins.clear();
@@ -87,8 +90,8 @@ fn lists(doc: &Markdown, out: &mut Vec<Finding>) {
         if let Some(mark) = content.trim_start_matches(['[', ' ', 'x', ']']).chars().next().filter(|c| is_decorative(*c)) {
             emoji.push((i, mark.to_string()));
         }
-        if let Some(lead) = lead {
-            lead_ins.push((i, format!("**{lead}**")));
+        if let Some((lead, concise_def)) = lead {
+            lead_ins.push((i, format!("**{lead}**"), concise_def));
         }
     }
     report_lead_ins(doc, &lead_ins, out);
@@ -106,9 +109,12 @@ fn report_emoji(doc: &Markdown, items: &[(usize, String)], out: &mut Vec<Finding
     }
 }
 
-fn report_lead_ins(doc: &Markdown, items: &[(usize, String)], out: &mut Vec<Finding>) {
-    if items.len() >= MIN_LEAD_INS {
-        out.push(list_finding(doc, items, format!("{} bullets in a row open with a bold lead-in", items.len())));
+fn report_lead_ins(doc: &Markdown, items: &[(usize, String, bool)], out: &mut Vec<Finding>) {
+    let all_concise_defs = items.iter().all(|(_, _, concise)| *concise);
+    let min = if all_concise_defs { MIN_CONCISE_DEFINITIONS } else { MIN_LEAD_INS };
+    if items.len() >= min {
+        let plain: Vec<(usize, String)> = items.iter().map(|(i, label, _)| (*i, label.clone())).collect();
+        out.push(list_finding(doc, &plain, format!("{} bullets in a row open with a bold lead-in", items.len())));
     }
 }
 
@@ -123,16 +129,27 @@ fn list_finding(doc: &Markdown, items: &[(usize, String)], message: String) -> F
 
 /// `Fast` of `**Fast.** Text`, `**Fast:** text`, `**Fast**: text` or `**Fast** — text`, but not a
 /// reference list's term such as ``**`--diff`**: text``.
+#[cfg_attr(not(test), allow(dead_code))]
 fn lead_in(content: &str) -> Option<&str> {
+    lead_in_info(content).map(|(lead, _)| lead)
+}
+
+/// Like [`lead_in`], also reporting whether the item is a concise single-clause colon definition
+/// (`**Term**: short single-sentence description`) rather than a punctuated or verbose AI lead-in.
+fn lead_in_info(content: &str) -> Option<(&str, bool)> {
     let rest = content.strip_prefix("**").or_else(|| content.strip_prefix("__"))?;
     let close = rest.find(&content[..2])?;
-    let (lead, after) = (rest[..close].trim_end(), &rest[close + 2..]);
-    let punctuated = lead.ends_with(['.', ':', '!', '?'])
-        || after.starts_with([':', '.'])
-        || after.trim_start().starts_with(['\u{2014}', '\u{2013}', '-']);
+    let (raw_lead, after) = (rest[..close].trim_end(), &rest[close + 2..]);
+    let inside_punct = raw_lead.ends_with(['.', ':', '!', '?']);
+    let punctuated = inside_punct || after.starts_with([':', '.']) || after.trim_start().starts_with(['\u{2014}', '\u{2013}', '-']);
     let text = after.trim_start_matches([':', '.', '\u{2014}', '\u{2013}', '-']).trim();
-    let lead = lead.trim_end_matches(['.', ':', '!', '?']);
-    (!lead.is_empty() && punctuated && !text.is_empty() && !is_term(lead)).then_some(lead)
+    let lead = raw_lead.trim_end_matches(['.', ':', '!', '?']);
+    if lead.is_empty() || !punctuated || text.is_empty() || is_term(lead) {
+        return None;
+    }
+    let concise_def =
+        !inside_punct && after.starts_with(':') && sentences(text).len() <= 1 && markdown::words(text) <= MAX_CONCISE_DEF_WORDS;
+    Some((lead, concise_def))
 }
 
 /// A code span, a flag, a path or an identifier: what an API, CLI or config reference lists.

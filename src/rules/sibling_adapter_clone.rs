@@ -34,6 +34,38 @@ struct Body {
 }
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
+    for (left_name, right_name, pairs) in clone_groups(program) {
+        let (first, _, _) = pairs[0];
+        let path = &program.files[first].path;
+        let message = format!("`{left_name}` and `{right_name}` share at least 60% of their code in {} paired files", pairs.len());
+        let mut finding = Finding::at_file(&RULE, path, message);
+        finding.content = xxhash_rust::xxh3::xxh3_64(format!("{left_name}\n{right_name}").as_bytes());
+        finding.measure = pairs.len() as u32;
+        for (left, right, percentage) in pairs {
+            let left = &program.files[left].path;
+            let right = &program.files[right].path;
+            let note = format!("`{left}` ↔ `{right}`: {percentage}% similar");
+            finding.witness.push(Witness { path: right.clone(), span: finding.span, note });
+        }
+        out.push(finding);
+    }
+}
+
+/// Every ordered pair `(min, max)` of files that belong to a reported `sibling-adapter-clone` group,
+/// used by `duplicate-code` to suppress per-site duplicate cascades across already-reported forks.
+pub(super) fn reported_file_pairs(program: &Program) -> BTreeSet<(FileId, FileId)> {
+    let mut paired = BTreeSet::new();
+    for (_, _, pairs) in clone_groups(program) {
+        for (left, right, _) in pairs {
+            paired.insert((left.min(right), left.max(right)));
+        }
+    }
+    paired
+}
+
+type CloneGroup = (String, String, Vec<(FileId, FileId, usize)>);
+
+fn clone_groups(program: &Program) -> Vec<CloneGroup> {
     let bodies: Vec<_> = program
         .files
         .iter()
@@ -67,6 +99,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     }
 
     let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
     for groups in std::iter::once(packages).chain(directories.into_values()) {
         let mut groups = groups.iter().filter(|(_, group)| group.len() >= 3);
         while let Some((&left_name, left)) = groups.next() {
@@ -75,23 +108,14 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 if pairs.len() < 3 || pairs.iter().all(|&(left, right, _)| seen.contains(&(left.min(right), left.max(right)))) {
                     continue;
                 }
-                let (first, _, _) = pairs[0];
-                let path = &program.files[first].path;
-                let message = format!("`{left_name}` and `{right_name}` share at least 60% of their code in {} paired files", pairs.len());
-                let mut finding = Finding::at_file(&RULE, path, message);
-                finding.content = xxhash_rust::xxh3::xxh3_64(format!("{left_name}\n{right_name}").as_bytes());
-                finding.measure = pairs.len() as u32;
-                for (left, right, percentage) in pairs {
+                for &(left, right, _) in &pairs {
                     seen.insert((left.min(right), left.max(right)));
-                    let left = &program.files[left].path;
-                    let right = &program.files[right].path;
-                    let note = format!("`{left}` ↔ `{right}`: {percentage}% similar");
-                    finding.witness.push(Witness { path: right.clone(), span: finding.span, note });
                 }
-                out.push(finding);
+                result.push((left_name.to_string(), right_name.to_string(), pairs));
             }
         }
     }
+    result
 }
 
 fn basename(dir: &str) -> &str {
