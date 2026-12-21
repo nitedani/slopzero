@@ -84,7 +84,8 @@ fn quoted_capture(cx: &Cx, call: &oxc_ast::ast::CallExpression, ty: &TSType) -> 
     if !matches!(ty, TSType::TSStringKeyword(_)) || super::callee_chain(&call.callee) != ["JSON", "parse"] {
         return false;
     }
-    let Some(Expression::ComputedMemberExpression(index)) = call.arguments.first().and_then(|a| a.as_expression()).map(Expression::get_inner_expression)
+    let Some(Expression::ComputedMemberExpression(index)) =
+        call.arguments.first().and_then(|a| a.as_expression()).map(Expression::get_inner_expression)
     else {
         return false;
     };
@@ -110,22 +111,30 @@ fn validated_next(cx: &Cx, cast: NodeId) -> bool {
     let at = cx.semantic.nodes().kind(declaration).span();
     let Some(next) = statements.iter().find(|s| s.span().start >= at.end) else { return false };
     let checks_binding = |call: &oxc_ast::ast::CallExpression| {
-        call.arguments.iter().filter_map(|a| a.as_expression()).any(|a| matches!(a.get_inner_expression(), Expression::Identifier(id) if id.name == binding.name))
+        call.arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .any(|a| matches!(a.get_inner_expression(), Expression::Identifier(id) if id.name == binding.name))
     };
     let validator = |call: &oxc_ast::ast::CallExpression| {
         super::callee_name(&call.callee).is_some_and(|name| {
             let name = name.to_ascii_lowercase();
-            ["assert", "validate", "check", "verify", "ensure", "invariant", "expect", "parse", "is", "has"].iter().any(|p| name.starts_with(p))
+            ["assert", "validate", "check", "verify", "ensure", "invariant", "expect", "parse", "is", "has"]
+                .iter()
+                .any(|p| name.starts_with(p))
         }) && checks_binding(call)
     };
     match next {
         Statement::IfStatement(guard) => {
             let exits = |s: &Statement| match s {
                 Statement::ThrowStatement(_) | Statement::ReturnStatement(_) => true,
-                Statement::BlockStatement(b) => b.body.last().is_some_and(|l| matches!(l, Statement::ThrowStatement(_) | Statement::ReturnStatement(_))),
+                Statement::BlockStatement(b) => {
+                    b.body.last().is_some_and(|l| matches!(l, Statement::ThrowStatement(_) | Statement::ReturnStatement(_)))
+                }
                 _ => false,
             };
-            exits(&guard.consequent) && cx.in_span(guard.test.span()).any(|n| matches!(n.kind(), AstKind::CallExpression(c) if validator(c)))
+            exits(&guard.consequent)
+                && cx.in_span(guard.test.span()).any(|n| matches!(n.kind(), AstKind::CallExpression(c) if validator(c)))
         }
         Statement::ExpressionStatement(e) => {
             matches!(e.expression.get_inner_expression(), Expression::CallExpression(c) if validator(c))

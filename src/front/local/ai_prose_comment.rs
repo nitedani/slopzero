@@ -176,18 +176,18 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// The comment's one phrase when it says nothing else: no second sentence, parenthetical or
-/// `, …` clause that adds a constraint to what the code already shows. A `.` inside a name
-/// (`package.json`) does not end it.
+/// The comment's first sentence when it says nothing more than a phrase: no parenthetical or `, …` clause that adds a
+/// constraint to what the code already shows. A `.` inside a name (`package.json`) does not end it.
 fn only_phrase(text: &str) -> Option<(usize, &str)> {
-    let phrase = text.trim_matches(|c: char| c.is_whitespace() || c == '*' || c == '/');
-    let at = phrase.as_ptr() as usize - text.as_ptr() as usize;
-    let phrase = phrase.strip_suffix('.').unwrap_or(phrase);
-    let sentence_end = phrase
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '*' || c == '/');
+    let at = trimmed.as_ptr() as usize - text.as_ptr() as usize;
+    let end = trimmed
         .char_indices()
-        .any(|(i, c)| matches!(c, ';' | '!' | '?' | '\n') || c == '.' && phrase[i + 1..].starts_with(char::is_whitespace));
+        .find(|&(i, c)| matches!(c, ';' | '!' | '?' | '\n') || c == '.' && trimmed[i + 1..].starts_with(char::is_whitespace))
+        .map_or(trimmed.len(), |(i, _)| i);
+    let phrase = trimmed[..end].trim_end_matches('.');
     let continues = phrase.contains(['(', ',', ':', '\u{2014}']) || phrase.contains(" - ");
-    (!sentence_end && !continues && !phrase.is_empty()).then_some((at, phrase))
+    (!continues && !phrase.is_empty()).then_some((at, phrase))
 }
 
 fn action(kind: AstKind<'_>, source: &str) -> Option<(&'static str, Vec<String>)> {

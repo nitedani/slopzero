@@ -80,7 +80,7 @@ fn runs_once(cx: &Cx, function: NodeId, listener: NodeId) -> bool {
             matches!(cx.parent(reference.node_id()).1, AstKind::CallExpression(c) if c.callee.get_inner_expression().span() == nodes.kind(reference.node_id()).span())
                 && cx.enclosing_function(reference.node_id()).is_none()
         };
-        if references.len() == 1 && at_load(&references[0]) {
+        if references.len() == 1 && at_load(references[0]) {
             return true;
         }
     }

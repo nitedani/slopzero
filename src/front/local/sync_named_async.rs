@@ -1,7 +1,7 @@
 use super::Cx;
+use super::words;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use super::words;
 use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
@@ -37,9 +37,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 
 /// Node's verbs for the call that comes in a synchronous variant: `readFileSync`, `execSync`.
 const VERBS: &[&str] = &[
-    "access", "append", "call", "chmod", "close", "compile", "copy", "create", "decode", "delete", "encode", "exec", "execute", "exists", "fetch",
-    "find", "get", "hash", "invoke", "link", "list", "load", "lookup", "make", "mkdir", "move", "open", "parse", "query", "read", "remove",
-    "rename", "request", "resolve", "run", "save", "send", "set", "spawn", "stat", "write",
+    "access", "append", "call", "chmod", "close", "compile", "copy", "create", "decode", "delete", "encode", "exec", "execute", "exists",
+    "fetch", "find", "get", "hash", "invoke", "link", "list", "load", "lookup", "make", "mkdir", "move", "open", "parse", "query", "read",
+    "remove", "rename", "request", "resolve", "run", "save", "send", "set", "spawn", "stat", "write",
 ];
 
 /// `Sync` is the modifier of a verb (`readFileSync`) or of a function named without it (`loadConfig` and `loadConfigSync`

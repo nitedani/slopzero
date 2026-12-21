@@ -52,7 +52,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let Some(typed) = annotation.and_then(|a| own_type(cx, a)) else { continue };
         // After `typeof x === 'object'` only the object members of the declared type are left.
         let narrowed = dominated(cx, node.id(), None, &|test, yes| {
-            narrows(cx, test, &binary.right, yes, &|test, subject, yes| is_typeof_object(cx, test, subject, yes))
+            narrows(test, &binary.right, yes, &|test, subject, yes| is_typeof_object(cx, test, subject, yes))
         });
         if narrowed && annotation.is_some_and(|a| provable_objects(cx, &a.type_annotation) < 2) {
             continue;

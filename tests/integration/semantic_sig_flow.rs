@@ -130,7 +130,7 @@ fn s4_mixed_positional_options_moves_options_last() {
         ),
         (
             "src/send.ts",
-            "export function send(body: string, { retries }: { retries: number }, timeout: number) {\n\
+            "export function send(body: string, { retries }: { retries?: number }, timeout: number) {\n\
                return `${body}:${retries}:${timeout}`\n\
              }\n",
         ),

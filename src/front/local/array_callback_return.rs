@@ -125,9 +125,9 @@ fn declares_method(cx: &Cx, at: NodeId, receiver: &Expression, method: &str) -> 
                     if let Some(Expression::NewExpression(n)) = d.init.as_ref().map(Expression::get_inner_expression)
                         && let Expression::Identifier(class) = n.callee.get_inner_expression()
                     {
-                        return class.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|s| {
-                            matches!(nodes.kind(scoping.symbol_declaration(s)), AstKind::Class(c) if class_has(&c.body.body, method))
-                        });
+                        return class.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(
+                            |s| matches!(nodes.kind(scoping.symbol_declaration(s)), AstKind::Class(c) if class_has(&c.body.body, method)),
+                        );
                     }
                 }
                 _ => {}

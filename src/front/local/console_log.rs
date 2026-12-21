@@ -40,10 +40,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let Expression::StaticMemberExpression(callee) = call.callee.get_inner_expression() else { continue };
         if callee.property.name == "log"
             && matches!(callee.object.get_inner_expression(), Expression::Identifier(id) if id.name == "console")
+            && !in_printer(cx, node.id())
         {
-            if !in_printer(cx, node.id()) {
-                out.push(cx.finding(&RULE, node.id(), "`console.log` in source code".to_string()));
-            }
+            out.push(cx.finding(&RULE, node.id(), "`console.log` in source code".to_string()));
         }
     }
 }

@@ -97,7 +97,9 @@ fn names_something(cx: &Cx, node: NodeId) -> bool {
             super::callee_name(&call.callee),
             Some("require" | "setAttribute" | "getAttribute" | "hasAttribute" | "removeAttribute" | "toggleAttribute")
         ),
-        AstKind::BinaryExpression(b) if b.operator.is_equality() && (compares_outside_union(cx, &b.left) || compares_outside_union(cx, &b.right)) => {
+        AstKind::BinaryExpression(b)
+            if b.operator.is_equality() && (compares_outside_union(cx, &b.left) || compares_outside_union(cx, &b.right)) =>
+        {
             true
         }
         AstKind::BinaryExpression(b) => {

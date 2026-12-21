@@ -61,9 +61,7 @@ fn guarded_array_cast(cx: &Cx, node: NodeId, expr: &Expression, ty: &TSType) -> 
     let is_array_ty = matches!(ty, TSType::TSArrayType(_))
         || matches!(ty, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if matches!(n.name.as_str(), "Array" | "ReadonlyArray")));
     is_array_ty
-        && dominated(cx, node, None, &|test, yes| {
-            narrows(cx, test, expr, yes, &|test, subject, yes| yes && is_array_call(cx, test, subject))
-        })
+        && dominated(cx, node, None, &|test, yes| narrows(test, expr, yes, &|test, subject, yes| yes && is_array_call(cx, test, subject)))
 }
 
 /// `typeof x === 'object'` dominates the cast of the same identifier `x` to `Record<string, unknown>`.
@@ -76,24 +74,16 @@ fn guarded_unknown_record(cx: &Cx, node: NodeId, expr: &Expression, ty: &TSType)
         ));
     is_rec
         && matches!(expr.get_inner_expression(), Expression::Identifier(_))
-        && dominated(cx, node, None, &|test, yes| {
-            narrows(cx, test, expr, yes, &|test, subject, yes| is_typeof_object(cx, test, subject, yes))
-        })
+        && dominated(cx, node, None, &|test, yes| narrows(test, expr, yes, &|test, subject, yes| is_typeof_object(cx, test, subject, yes)))
 }
 
 /// Whether `test` being `yes` makes `check` hold for `subject`, through `!`, `&&` and `||`.
-pub(super) fn narrows(
-    cx: &Cx,
-    test: &Expression,
-    subject: &Expression,
-    yes: bool,
-    check: &dyn Fn(&Expression, &Expression, bool) -> bool,
-) -> bool {
+pub(super) fn narrows(test: &Expression, subject: &Expression, yes: bool, check: &dyn Fn(&Expression, &Expression, bool) -> bool) -> bool {
     let test = test.get_inner_expression();
     match test {
-        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => narrows(cx, &u.argument, subject, !yes, check),
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => narrows(&u.argument, subject, !yes, check),
         Expression::LogicalExpression(l) if l.operator == if yes { LogicalOperator::And } else { LogicalOperator::Or } => {
-            narrows(cx, &l.left, subject, yes, check) || narrows(cx, &l.right, subject, yes, check)
+            narrows(&l.left, subject, yes, check) || narrows(&l.right, subject, yes, check)
         }
         _ => check(test, subject, yes),
     }

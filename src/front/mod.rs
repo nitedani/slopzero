@@ -35,6 +35,7 @@ mod retry_protocol;
 pub(crate) mod retry_snapshot;
 pub mod rewrite;
 mod seams;
+pub(crate) mod shadow_reads;
 mod state;
 mod suppress;
 mod transaction;

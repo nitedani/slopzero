@@ -62,7 +62,11 @@ fn patch_diff(patch: &Value) -> String {
 #[test]
 fn high_frequency_vike_telefunc_s1_moves_are_oracle_verified() {
     let cases: &[(&str, &str, &str)] = &[
-        ("hoist-regex", "export function hasFoo(s: string) {\n  return /foo/i.test(s);\n}\n", "+const FOO_RE = /foo/i;"),
+        (
+            "hoist-regex",
+            "export function hasFoo(lines: string[]) {\n  return lines.filter((s) => /(foo)+/i.test(s));\n}\n",
+            "+const FOO_RE = /(foo)+/i;",
+        ),
         (
             "hoistable-inner-function",
             "export function outer(x: number) {\n  function helper(n: number) {\n    const a = n + 1;\n    const b = a * 2;\n    const c = b - 3;\n    return c;\n  }\n  return helper(x);\n}\n",

@@ -699,7 +699,9 @@ fn overwritten_before_read(cx: &Cx, sym: SymbolId, tests: &[Span]) -> bool {
     }
     seen && by_test.values().all(|refs| {
         let first = refs.iter().min_by_key(|r| r.0);
-        first.is_some_and(|(_, write_only, value)| *write_only && !refs.iter().any(|r| value.is_some_and(|v| v.contains_inclusive(Span::new(r.0, r.0)))))
+        first.is_some_and(|(_, write_only, value)| {
+            *write_only && !refs.iter().any(|r| value.is_some_and(|v| v.contains_inclusive(Span::new(r.0, r.0))))
+        })
     })
 }
 

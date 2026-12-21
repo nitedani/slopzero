@@ -3,12 +3,10 @@ declare function render(): { abort(): void; streamEnd: Promise<void> }
 declare function parse(response: Response): Promise<string[]>
 
 export async function fresh(url: string) {
-  return await fetch(url).then((response) => response.text()).catch(() => '')
+  return await fetch(url).catch(() => undefined)
 }
-export function abortOnEnd() {
-  const html = render()
-  void html.streamEnd.then(() => html.abort()).finally(() => track('end'))
-}
+const html = render()
+void html.streamEnd.then(() => html.abort()).finally(() => track('end'))
 export class Pages {
   private readonly pages = new Map<string, Promise<string[]>>()
   load(name: string) {

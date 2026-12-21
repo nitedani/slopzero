@@ -49,7 +49,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 /// A `beforeunload` handler that only asks the user to confirm leaving, when something is unsaved, owns no resource.
 fn prompts_conditionally(cx: &Cx, kind: AstKind) -> bool {
     let handler = match kind {
-        AstKind::CallExpression(c) => c.arguments.get(1).map(|a| oxc_span::GetSpan::span(a)),
+        AstKind::CallExpression(c) => c.arguments.get(1).map(oxc_span::GetSpan::span),
         AstKind::AssignmentExpression(e) => Some(oxc_span::GetSpan::span(&e.right)),
         _ => None,
     };

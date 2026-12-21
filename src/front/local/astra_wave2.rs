@@ -7,7 +7,7 @@ use crate::config::{Filters, Policy};
 use crate::finding::Finding;
 use crate::front::FilePolicy;
 use crate::front::react::Hooks;
-use crate::model::{FileKind, JsxRuntime, Program};
+use crate::model::{FileKind, JsxRuntime, Program, RepoPath};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -974,30 +974,35 @@ const SSR_FRAMEWORK_DEPS: &[&str] = &[
     "nuxt",
 ];
 
-fn program_uses_ssr(program: &Program) -> bool {
+/// Whether the package that owns `path` renders on a server: it depends on an SSR framework, or one of its own files
+/// calls a server renderer. A file outside every package falls back to the whole repository.
+fn uses_ssr(program: &Program, path: &RepoPath) -> bool {
     // Standalone test fixtures without a package manifest still exercise the rule.
     if program.workspace.packages.is_empty() {
         return true;
     }
-    if program.workspace.packages.iter().any(|pkg| SSR_FRAMEWORK_DEPS.iter().any(|dep| pkg.dependency(dep).is_some())) {
-        return true;
-    }
-    program.files.iter().any(|f| {
-        f.kind == FileKind::Source
-            && program.snapshot.text(&f.path).is_some_and(|t| {
-                t.contains("react-dom/server")
-                    || t.contains("renderToString")
-                    || t.contains("renderToPipeableStream")
-                    || t.contains("renderToReadableStream")
-                    || t.contains("hydrateRoot")
-            })
-    })
+    let package = program.workspace.package_of(path);
+    let in_scope = |p: &RepoPath| package.is_none_or(|pkg| p.is_under(&pkg.dir));
+    let framework = |pkg: &crate::workspace::Package| SSR_FRAMEWORK_DEPS.iter().any(|dep| pkg.dependency(dep).is_some());
+    let declared = match package {
+        Some(pkg) => framework(pkg),
+        None => program.workspace.packages.iter().any(framework),
+    };
+    declared
+        || program.files.iter().any(|f| {
+            f.kind == FileKind::Source
+                && in_scope(&f.path)
+                && program.snapshot.text(&f.path).is_some_and(|t| {
+                    t.contains("react-dom/server")
+                        || t.contains("renderToString")
+                        || t.contains("renderToPipeableStream")
+                        || t.contains("renderToReadableStream")
+                        || t.contains("hydrateRoot")
+                })
+        })
 }
 
 fn check_program_ssr_nondeterministic_render(program: &Program, out: &mut Vec<Finding>) {
-    if !program_uses_ssr(program) {
-        return;
-    }
     let Ok(default_policy) = Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }) else {
         return;
     };
@@ -1010,10 +1015,12 @@ fn check_program_ssr_nondeterministic_render(program: &Program, out: &mut Vec<Fi
             continue;
         }
         let Some(text) = program.snapshot.text(&facts.path) else { continue };
-        if text.contains("@react-three/") || text.contains("from 'three'") || text.contains("from \"three\"") {
+        if !(text.contains("Math.random") || text.contains("randomUUID") || text.contains("Date.now") || text.contains("new Date"))
+            || !uses_ssr(program, &facts.path)
+        {
             continue;
         }
-        if !(text.contains("Math.random") || text.contains("randomUUID") || text.contains("Date.now") || text.contains("new Date")) {
+        if text.contains("@react-three/") || text.contains("from 'three'") || text.contains("from \"three\"") {
             continue;
         }
         let source_type = SourceType::from_path(p).unwrap_or_default();

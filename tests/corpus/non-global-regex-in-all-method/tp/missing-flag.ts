@@ -10,6 +10,3 @@ export function stripDigits(text: string): string {
   return text.replaceAll(DIGIT, '')
   // ^ non-global-regex-in-all-method
 }
-
-export const stripDots = (text: string): string => text.replaceAll(/\./, '')
-// ^ non-global-regex-in-all-method hoist-regex

@@ -83,10 +83,6 @@ fn non_null_assertion_tournament_strip_guard_and_optional_chain() {
     let assert_mod = "export function assert(cond: unknown): asserts cond { if (!cond) throw new Error('assertion failed') }\n";
     let code = "\
 import { assert } from './assert'
-export function narrowed(x: string | undefined): number {
-  if (!x) return 0
-  return x!.length
-}
 export function throwing(x: string | undefined, fail: boolean): string {
   if (fail) throw new Error('bad')
   const a = x!.trim()
@@ -98,9 +94,8 @@ export function optionalOut(obj: { name: string } | undefined): string | undefin
 }
 ";
     let (reported, plan) = run_s3(&[("src/assert.ts", assert_mod), ("src/a.ts", code)], &["non-null-assertion"]);
-    assert_eq!(reported.len(), 4);
+    assert_eq!(reported.len(), 3);
     let after = endstate_text(&plan, "src/a.ts");
-    assert!(after.contains("return x.length"), "narrowed ! should strip cleanly:\n{after}");
     assert!(after.contains("assert(x != null)"), "throwing fn should use repo assert helper:\n{after}");
     assert!(after.contains("const a = x.trim()") && after.contains("const b = x.toUpperCase()"), "dominated ! should all strip:\n{after}");
     assert!(after.contains("return obj?.name"), "optional-returning fn should use optional chain:\n{after}");

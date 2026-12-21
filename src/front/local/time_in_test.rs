@@ -77,7 +77,8 @@ fn is_helper_definition(cx: &Cx, at: NodeId, call: &oxc_ast::ast::CallExpression
 
 /// `setTimeout(() => reject(new Error('timed out')), 45_000)`: a safety net that fires only when the test is already failing.
 fn is_deadline(call: &oxc_ast::ast::CallExpression) -> bool {
-    let Some(Expression::ArrowFunctionExpression(f)) = call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression)
+    let Some(Expression::ArrowFunctionExpression(f)) =
+        call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression)
     else {
         return false;
     };

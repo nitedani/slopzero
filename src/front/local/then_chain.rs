@@ -54,7 +54,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             AstKind::ArrowFunctionExpression(f) => f.r#async,
             _ => false,
         });
-        if keeps_promise(cx, node.id(), &parent, method, async_function) {
+        if keeps_promise(cx, node.id(), &parent, method, chained) {
             continue;
         }
         let single_then = method == "then" && call.arguments.len() == 1 && !matches!(parent, AstKind::AwaitExpression(_)) && async_function;
@@ -64,20 +64,20 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// The chain is not a step-by-step `await` in disguise: its promise is awaited with a `.catch` or
-/// `.finally` on it, is stored or passed on unawaited, or is discarded where `await` is not available.
-fn keeps_promise(cx: &Cx, call: NodeId, parent: &AstKind, method: &str, async_function: bool) -> bool {
+/// The chain is not a step-by-step `await` in disguise: its promise is awaited with a lone `.catch` or
+/// `.finally` on it, is stored or passed on unawaited, or is discarded at module top level, where `await` is not available.
+fn keeps_promise(cx: &Cx, call: NodeId, parent: &AstKind, method: &str, chained: bool) -> bool {
     let span = cx.semantic.nodes().kind(call).span();
     match parent {
-        AstKind::AwaitExpression(_) => method != "then",
+        AstKind::AwaitExpression(_) => method != "then" && !chained,
         AstKind::VariableDeclarator(_)
         | AstKind::AssignmentExpression(_)
         | AstKind::ObjectProperty(_)
         | AstKind::ArrayExpression(_)
         | AstKind::NewExpression(_) => true,
         AstKind::CallExpression(outer) => outer.callee.get_inner_expression().span() != span,
-        AstKind::ExpressionStatement(_) => !async_function,
-        AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => !async_function,
+        AstKind::ExpressionStatement(_) => cx.enclosing_function(call).is_none(),
+        AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => cx.enclosing_function(call).is_none(),
         _ => false,
     }
 }

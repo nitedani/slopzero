@@ -77,6 +77,8 @@ fn acts_between(cx: &Cx, declarator: oxc_semantic::NodeId, assertion: oxc_span::
     let Some(statements) = cx.sibling_statements(declaration) else { return false };
     let from = cx.semantic.nodes().kind(declaration).span().end;
     statements.iter().filter(|s| s.span().start >= from && s.span().end <= assertion.start).any(|s| {
-        cx.in_span(s.span()).any(|n| matches!(n.kind(), AstKind::CallExpression(c) if super::assertion(c).is_none()) || matches!(n.kind(), AstKind::NewExpression(_)))
+        cx.in_span(s.span()).any(|n| {
+            matches!(n.kind(), AstKind::CallExpression(c) if super::assertion(c).is_none()) || matches!(n.kind(), AstKind::NewExpression(_))
+        })
     })
 }

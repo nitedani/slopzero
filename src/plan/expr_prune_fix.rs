@@ -245,14 +245,14 @@ mod tests {
 
     #[test]
     fn hoist_regex_synthesizes_clean_edits_and_allows_describing_const_return() {
-        let src = "export function clean(s: string) {\n  const out = s.replace(/foo/i, 'bar');\n  return out;\n}\n";
+        let src = "export function clean(lines: string[]) {\n  const out = lines.map((line) => line.replace(/(foo)+/i, 'bar'));\n  return out;\n}\n";
         let (_, reported, moves) = run_seeds(&[("src/a.ts", src)]);
         assert!(reported.iter().all(|r| r.finding.rule.name() != "single-use-alias"), "describing const-before-return must not be flagged");
 
         let regex_mv = moves.iter().find(|m| reported[m.aims[0]].finding.rule.name() == "hoist-regex").expect("hoist-regex move");
         let after_regex = apply_move(src, regex_mv);
-        assert!(after_regex.starts_with("const FOO_RE = /foo/i;"), "{after_regex}");
-        assert!(after_regex.contains("s.replace(FOO_RE, 'bar')"), "{after_regex}");
+        assert!(after_regex.starts_with("const FOO_RE = /(foo)+/i;"), "{after_regex}");
+        assert!(after_regex.contains("line.replace(FOO_RE, 'bar')"), "{after_regex}");
     }
 
     #[test]

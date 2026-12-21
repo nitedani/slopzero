@@ -84,14 +84,10 @@ pub fn score(cx: &Cx, function: NodeId) -> u32 {
             AstKind::ContinueStatement(s) => u32::from(s.label.is_some()),
             AstKind::LogicalExpression(e) if !e.operator.is_coalesce() => {
                 if let Some((top, spine)) = dispatch_chain(cx, id) {
-                    if spine.contains(&id) {
-                        if top == id { nested() } else { 0 }
-                    } else {
-                        0
-                    }
+                    if spine.contains(&id) { if top == id { nested() } else { 0 } } else { 0 }
                 } else {
-                let continues = matches!(cx.parent(id).1, AstKind::LogicalExpression(p) if p.operator == e.operator);
-                u32::from(!continues)
+                    let continues = matches!(cx.parent(id).1, AstKind::LogicalExpression(p) if p.operator == e.operator);
+                    u32::from(!continues)
                 }
             }
             AstKind::CallExpression(call) => {
@@ -175,7 +171,10 @@ fn arm_subject<'a>(cx: &Cx<'_, 'a>, arm: &Expression<'a>, spine: &mut Vec<NodeId
         }
         Expression::BinaryExpression(b) if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality) => {
             let literal = |e: &Expression| {
-                matches!(e.get_inner_expression(), Expression::StringLiteral(_) | Expression::NumericLiteral(_) | Expression::BooleanLiteral(_))
+                matches!(
+                    e.get_inner_expression(),
+                    Expression::StringLiteral(_) | Expression::NumericLiteral(_) | Expression::BooleanLiteral(_)
+                )
             };
             let subject = if literal(&b.right) {
                 &b.left
