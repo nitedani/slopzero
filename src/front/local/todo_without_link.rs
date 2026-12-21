@@ -23,7 +23,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             let before = body[..i].chars().next_back();
             let after = body[i + 4..].chars().next();
             let quoted = before == Some('`') && after == Some('`');
+            let line = body[..i].rsplit('\n').next().unwrap_or("");
+            let opens_line = line.chars().all(|c| c.is_whitespace() || matches!(c, '*' | '/' | '-'));
+            let marker = opens_line || matches!(after, Some(':' | '('));
             !quoted
+                && marker
                 && before.is_none_or(|c| !c.is_alphanumeric() && c != '/' && c != '_')
                 && after.is_none_or(|c| !c.is_alphanumeric() && c != '/' && c != '_')
         });

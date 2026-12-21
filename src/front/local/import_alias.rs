@@ -100,7 +100,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let AstKind::ImportSpecifier(s) = node.kind() else { continue };
         let ModuleExportName::IdentifierName(imported) = &s.imported else { continue };
         let (imported, local) = (imported.name.as_str(), s.local.name.as_str());
-        if imported == local || imported == "default" || is_strict_assert(cx, node.id(), imported, local) {
+        if imported == local
+            || imported == "default"
+            || is_strict_assert(cx, node.id(), imported, local)
+            || names_more(imported, local, type_only(cx, node.id(), s))
+        {
             continue;
         }
         let collides = scoping.symbol_ids().any(|symbol| scoping.symbol_name(symbol) == imported)
@@ -110,6 +114,22 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.finding(&RULE, node.id(), format!("`{imported}` is renamed to `{local}` with nothing to collide with")));
         }
     }
+}
+
+/// The local name says more than the imported one: it keeps every word of `imported`, in order, and
+/// adds a qualifier (`parse as parseYaml`, `spawn as nodeSpawn`), or it drops a `Client` or
+/// `Server` prefix from an imported type (`ClientRoutes as Routes`).
+fn names_more(imported: &str, local: &str, type_only: bool) -> bool {
+    let (imported, local) = (super::words(imported), super::words(local));
+    let mut rest = local.iter();
+    let kept_in_order = imported.iter().all(|word| rest.any(|w| w == word));
+    kept_in_order && local.len() > imported.len()
+        || type_only
+            && matches!(imported.split_first(), Some((prefix, tail)) if matches!(prefix.as_str(), "client" | "server") && *tail == local[..])
+}
+
+fn type_only(cx: &Cx, specifier: NodeId, s: &oxc_ast::ast::ImportSpecifier) -> bool {
+    s.import_kind.is_type() || matches!(cx.parent(specifier).1, AstKind::ImportDeclaration(d) if d.import_kind.is_type())
 }
 
 /// `import { strict as assert } from 'node:assert'` is how Node documents strict assertions.

@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::ast::{ComputedMemberExpression, Expression, IdentifierReference, Statement, TSType, TSTypeName};
+use oxc_ast::ast::{AssignmentOperator, ComputedMemberExpression, Expression, IdentifierReference, Statement, TSType, TSTypeName};
 use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{ContentEq, GetSpan};
@@ -33,11 +33,117 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         {
             continue;
         }
+        if guarded(cx, node.id(), assertion.expression.get_inner_expression()) {
+            continue;
+        }
         let message = match absent_when(&assertion.expression) {
             Some(when) => format!("`!` asserts this is present without checking, and it is absent {when}"),
             None => "`!` asserts this is present without checking".to_string(),
         };
         out.push(cx.finding(&RULE, node.id(), message));
+    }
+}
+
+/// A guard on the asserted expression itself dominates the assertion.
+fn guarded(cx: &Cx, assertion: NodeId, subject: &Expression) -> bool {
+    let wanted = subject.get_inner_expression().span().source_text(cx.text());
+    dominated(cx, assertion, Some(wanted), &|test, yes| proves_present(cx, test, subject, wanted, yes))
+}
+
+/// An enclosing `if (x)`, `x && …` or `x ? … : …` makes `proves(test, true)` hold at `node`, or an
+/// earlier statement in an enclosing block returns when `proves(test, false)`, calls `assert(test)`
+/// with `proves(test, true)`, or fills `fills` with `x ??= v`.
+pub(super) fn dominated(cx: &Cx, node: NodeId, fills: Option<&str>, proves: &dyn Fn(&Expression, bool) -> bool) -> bool {
+    let span = cx.semantic.nodes().kind(node).span();
+    cx.ancestors(node).take_while(|(_, kind)| !super::is_function(kind)).any(|(_, kind)| match kind {
+        AstKind::IfStatement(s) => {
+            if s.consequent.span().contains_inclusive(span) {
+                proves(&s.test, true)
+            } else {
+                s.alternate.as_ref().is_some_and(|a| a.span().contains_inclusive(span) && proves(&s.test, false))
+            }
+        }
+        AstKind::ConditionalExpression(c) => {
+            (c.consequent.span().contains_inclusive(span) && proves(&c.test, true))
+                || (c.alternate.span().contains_inclusive(span) && proves(&c.test, false))
+        }
+        AstKind::LogicalExpression(l) => {
+            l.right.span().contains_inclusive(span)
+                && match l.operator {
+                    LogicalOperator::And => proves(&l.left, true),
+                    LogicalOperator::Or => proves(&l.left, false),
+                    LogicalOperator::Coalesce => false,
+                }
+        }
+        AstKind::BlockStatement(b) => established_before(cx, &b.body, span, fills, proves),
+        AstKind::FunctionBody(b) => established_before(cx, &b.statements, span, fills, proves),
+        _ => false,
+    })
+}
+
+fn established_before(
+    cx: &Cx,
+    statements: &[Statement],
+    span: oxc_span::Span,
+    fills: Option<&str>,
+    proves: &dyn Fn(&Expression, bool) -> bool,
+) -> bool {
+    statements.iter().take_while(|s| s.span().end <= span.start).any(|s| match s {
+        Statement::IfStatement(s) if exits(&s.consequent) => proves(&s.test, false),
+        Statement::ExpressionStatement(s) => match s.expression.get_inner_expression() {
+            Expression::CallExpression(c) => {
+                matches!(super::root_name(&c.callee), Some("assert" | "assertUsage" | "invariant"))
+                    && matches!(super::callee_name(&c.callee), Some("assert" | "ok" | "assertUsage" | "invariant"))
+                    && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| proves(e, true))
+            }
+            Expression::AssignmentExpression(a) => {
+                matches!(a.operator, AssignmentOperator::LogicalNullish | AssignmentOperator::LogicalOr)
+                    && fills.is_some_and(|wanted| a.left.span().source_text(cx.text()) == wanted)
+            }
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// Whether `test` being `yes` means `subject` is neither `null` nor `undefined`.
+fn proves_present(cx: &Cx, test: &Expression, subject: &Expression, wanted: &str, yes: bool) -> bool {
+    let test = test.get_inner_expression();
+    let text = |e: &Expression| e.get_inner_expression().span().source_text(cx.text());
+    if text(test) == wanted {
+        return yes;
+    }
+    match test {
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => proves_present(cx, &u.argument, subject, wanted, !yes),
+        Expression::LogicalExpression(e) if e.operator == if yes { LogicalOperator::And } else { LogicalOperator::Or } => {
+            proves_present(cx, &e.left, subject, wanted, yes) || proves_present(cx, &e.right, subject, wanted, yes)
+        }
+        Expression::BinaryExpression(b) => {
+            let (side, other) = if text(&b.left) == wanted { (&b.left, &b.right) } else { (&b.right, &b.left) };
+            text(side) == wanted
+                && other.get_inner_expression().is_null_or_undefined()
+                && match b.operator {
+                    BinaryOperator::Inequality | BinaryOperator::StrictInequality => yes,
+                    BinaryOperator::Equality | BinaryOperator::StrictEquality => !yes,
+                    _ => false,
+                }
+        }
+        // `map.has(key)` proves `map.get(key)!`.
+        Expression::CallExpression(has) => {
+            let Expression::CallExpression(get) = subject.get_inner_expression() else { return false };
+            let (Expression::StaticMemberExpression(has_m), Expression::StaticMemberExpression(get_m)) =
+                (has.callee.get_inner_expression(), get.callee.get_inner_expression())
+            else {
+                return false;
+            };
+            yes && has_m.property.name == "has"
+                && get_m.property.name == "get"
+                && text(&has_m.object) == text(&get_m.object)
+                && has.arguments.len() == 1
+                && get.arguments.len() == 1
+                && has.arguments[0].span().source_text(cx.text()) == get.arguments[0].span().source_text(cx.text())
+        }
+        _ => false,
     }
 }
 

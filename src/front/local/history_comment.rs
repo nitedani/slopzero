@@ -19,6 +19,8 @@ pub static RULE: Rule = Rule {
 
 const PHRASES: &[&str] =
     &["previously", "was renamed", "was moved", "was changed", "this pr", "in this pr", "in this commit", "we now", "we changed"];
+/// Words that make `it was moved` a state of the running program or of git, not a note on an edit.
+const TEMPORAL: &[&str] = &["before", "once", "when", "whenever", "after", "until", "if", "unless", "while"];
 const NARRATIVE: &[&str] = &["was wrong", "was too narrow", "was too wide", "stopped being", "used to"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
@@ -57,7 +59,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             let found = PHRASES
                 .iter()
                 .copied()
-                .find(|p| has_phrase(&lower, p))
+                .find(|p| edit_note(&lower, p))
                 .or_else(|| ["no longer", "used to"].into_iter().find(|p| with_subject(&lower, p)));
             if let Some(found) = found {
                 let message = format!("this comment tells history (`{found}`); describe the current behavior");
@@ -65,6 +67,27 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
         }
     }
+}
+
+/// `phrase` tells what an edit did: `previously` opens a sentence, and `was moved` is no temporal clause.
+fn edit_note(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(i, _)| {
+        let before = &text[..i];
+        let after = text[i + phrase.len()..].chars().next();
+        if !before.chars().next_back().is_none_or(|c| !c.is_alphanumeric()) || after.is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        match phrase {
+            "previously" => {
+                let sentence = before.trim_end_matches(|c: char| c.is_whitespace() || c == '*' || c == '/');
+                sentence.is_empty() || sentence.ends_with(['.', ';', ':', '(', ',', '!', '?'])
+            }
+            "was renamed" | "was moved" | "was changed" => {
+                !before.split_whitespace().rev().take(3).any(|w| TEMPORAL.contains(&w.trim_matches(|c: char| !c.is_alphanumeric())))
+            }
+            _ => true,
+        }
+    })
 }
 
 fn with_subject(text: &str, phrase: &str) -> bool {
@@ -75,7 +98,7 @@ fn with_subject(text: &str, phrase: &str) -> bool {
         }
         let mut words = before.split_whitespace().rev();
         match words.next() {
-            Some("this" | "it" | "we") => true,
+            Some("this" | "we") => true,
             Some(word) if word.starts_with('`') && word.ends_with('`') => true,
             Some("code" | "function" | "class" | "method" | "module" | "handler" | "component") => words.next() == Some("this"),
             _ => false,

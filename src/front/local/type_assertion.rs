@@ -1,10 +1,12 @@
 use super::Cx;
 use super::double_cast::{cast, inner_cast};
+use super::non_null_assertion::dominated;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
-use oxc_ast::ast::{Expression, Statement, TSType, TSTypeName};
+use oxc_ast::ast::{Expression, TSType, TSTypeName};
+use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
+use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 pub static RULE: Rule = Rule {
     id: "type-assertion",
@@ -54,68 +56,81 @@ fn is_unknown_widening(ty: &TSType) -> bool {
     }
 }
 
-fn guarded_array_cast(cx: &Cx, node: oxc_semantic::NodeId, expr: &Expression, ty: &TSType) -> bool {
+/// `Array.isArray(x)` dominates the cast of the same `x` to an array type.
+fn guarded_array_cast(cx: &Cx, node: NodeId, expr: &Expression, ty: &TSType) -> bool {
     let is_array_ty = matches!(ty, TSType::TSArrayType(_))
         || matches!(ty, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if matches!(n.name.as_str(), "Array" | "ReadonlyArray")));
-    if !is_array_ty {
-        return false;
-    }
-    let expr_text = expr.get_inner_expression().span().source_text(cx.text()).trim();
-    if expr_text.is_empty() {
-        return false;
-    }
-    let at = cx.semantic.nodes().kind(node).span().start;
-    let mentions_is_array = |test: &Expression| {
-        let s = test.span().source_text(cx.text());
-        s.contains("Array.isArray") && s.contains(expr_text)
-    };
-    cx.ancestors(node).any(|(_, kind)| match kind {
-        AstKind::IfStatement(i) => mentions_is_array(&i.test),
-        AstKind::ConditionalExpression(c) => mentions_is_array(&c.test),
-        AstKind::LogicalExpression(l) => mentions_is_array(&l.left),
-        AstKind::BlockStatement(b) => {
-            b.body.iter().take_while(|s| s.span().end <= at).any(|s| matches!(s, Statement::IfStatement(i) if mentions_is_array(&i.test)))
-        }
-        AstKind::FunctionBody(b) => b
-            .statements
-            .iter()
-            .take_while(|s| s.span().end <= at)
-            .any(|s| matches!(s, Statement::IfStatement(i) if mentions_is_array(&i.test))),
-        _ => false,
-    })
+    is_array_ty
+        && dominated(cx, node, None, &|test, yes| {
+            narrows(cx, test, expr, yes, &|test, subject, yes| yes && is_array_call(cx, test, subject))
+        })
 }
 
-fn guarded_unknown_record(cx: &Cx, node: oxc_semantic::NodeId, expr: &Expression, ty: &TSType) -> bool {
+/// `typeof x === 'object'` dominates the cast of the same identifier `x` to `Record<string, unknown>`.
+fn guarded_unknown_record(cx: &Cx, node: NodeId, expr: &Expression, ty: &TSType) -> bool {
     let is_rec = matches!(ty, TSType::TSTypeReference(r)
     if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "Record")
         && matches!(
             r.type_arguments.as_ref().map(|a| a.params.as_slice()).unwrap_or_default(),
             [TSType::TSStringKeyword(_), TSType::TSUnknownKeyword(_)]
         ));
-    if !is_rec {
+    is_rec
+        && matches!(expr.get_inner_expression(), Expression::Identifier(_))
+        && dominated(cx, node, None, &|test, yes| {
+            narrows(cx, test, expr, yes, &|test, subject, yes| is_typeof_object(cx, test, subject, yes))
+        })
+}
+
+/// Whether `test` being `yes` makes `check` hold for `subject`, through `!`, `&&` and `||`.
+fn narrows(cx: &Cx, test: &Expression, subject: &Expression, yes: bool, check: &dyn Fn(&Expression, &Expression, bool) -> bool) -> bool {
+    let test = test.get_inner_expression();
+    match test {
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => narrows(cx, &u.argument, subject, !yes, check),
+        Expression::LogicalExpression(l) if l.operator == if yes { LogicalOperator::And } else { LogicalOperator::Or } => {
+            narrows(cx, &l.left, subject, yes, check) || narrows(cx, &l.right, subject, yes, check)
+        }
+        _ => check(test, subject, yes),
+    }
+}
+
+fn is_array_call(cx: &Cx, test: &Expression, subject: &Expression) -> bool {
+    let Expression::CallExpression(call) = test else { return false };
+    super::callee_chain(&call.callee) == ["Array", "isArray"]
+        && call.arguments.first().and_then(|a| a.as_expression()).is_some_and(|arg| same_value(cx, arg, subject))
+}
+
+/// `typeof x === 'object'` when `yes`, `typeof x !== 'object'` when not, in either operand order.
+fn is_typeof_object(cx: &Cx, test: &Expression, subject: &Expression, yes: bool) -> bool {
+    let Expression::BinaryExpression(b) = test else { return false };
+    let equal = match b.operator {
+        BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
+        BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
+        _ => return false,
+    };
+    if equal != yes {
         return false;
     }
-    let Expression::Identifier(target_id) = expr.get_inner_expression() else { return false };
-    let target_name = target_id.name.as_str();
-    let at = cx.semantic.nodes().kind(node).span().start;
-    let mentions_typeof_object = |test: &Expression| {
-        let s = test.span().source_text(cx.text());
-        s.contains("typeof") && s.contains(target_name) && s.contains("object")
-    };
-    cx.ancestors(node).any(|(_, kind)| match kind {
-        AstKind::IfStatement(i) => mentions_typeof_object(&i.test),
-        AstKind::ConditionalExpression(c) => mentions_typeof_object(&c.test),
-        AstKind::LogicalExpression(l) => mentions_typeof_object(&l.left),
-        AstKind::BlockStatement(b) => b
-            .body
-            .iter()
-            .take_while(|s| s.span().end <= at)
-            .any(|s| matches!(s, Statement::IfStatement(i) if mentions_typeof_object(&i.test))),
-        AstKind::FunctionBody(b) => b
-            .statements
-            .iter()
-            .take_while(|s| s.span().end <= at)
-            .any(|s| matches!(s, Statement::IfStatement(i) if mentions_typeof_object(&i.test))),
-        _ => false,
-    })
+    let is_object = |e: &Expression| matches!(e.get_inner_expression(), Expression::StringLiteral(s) if s.value == "object");
+    fn typeof_of<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
+        match e.get_inner_expression() {
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => Some(u.argument.get_inner_expression()),
+            _ => None,
+        }
+    }
+    [(&b.left, &b.right), (&b.right, &b.left)]
+        .into_iter()
+        .any(|(a, other)| is_object(other) && typeof_of(a).is_some_and(|operand| same_value(cx, operand, subject)))
+}
+
+/// The same binding when both are identifiers, else the same text.
+fn same_value(cx: &Cx, a: &Expression, b: &Expression) -> bool {
+    let (a, b) = (a.get_inner_expression(), b.get_inner_expression());
+    match (a, b) {
+        (Expression::Identifier(x), Expression::Identifier(y)) => {
+            let scoping = cx.semantic.scoping();
+            let symbol = |id: &oxc_ast::ast::IdentifierReference| id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
+            x.name == y.name && symbol(x) == symbol(y)
+        }
+        _ => a.span().source_text(cx.text()) == b.span().source_text(cx.text()),
+    }
 }

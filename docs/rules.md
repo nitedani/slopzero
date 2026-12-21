@@ -193,7 +193,7 @@ What one file's syntax, scopes and control flow show.
 | `hoistable-inner-function` | P4 | local | readability | A named inner function of five or more lines that uses nothing of the function around it |
 | `identity-mapper` | P4 | local | readability | `.map(x => x)`, `.filter(() => true)`, `.then(x => x)` |
 | `import-alias` | P4 | local | readability | `import { a as b }` when nothing in the file is named `a`, no other module's `a` is imported and `a` is no global such as `setTimeout`; `import { strict as assert } from 'node:assert'` aside |
-| `long-comment` | P4 | local | comments | A comment over `max` (4) lines on a declaration that is not exported |
+| `long-comment` | P4 | local | comments | A comment over `max` (12) lines on a declaration that is not exported |
 | `narration-comment` | P4 | local | comments | "This function…", "Here we…", or a comment repeating the next line's words |
 | `non-null-assertion` | P4 | local | types | `x!` |
 | `redundant-array-pass` | P4 | local | readability | An unnecessary intermediate array when `.some(f)` or `.flatMap(f)` preserves callback effects and evaluation order |

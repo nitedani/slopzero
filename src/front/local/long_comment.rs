@@ -14,7 +14,7 @@ pub static RULE: Rule = Rule {
     lane: Lane::Local,
     shadows: &[],
     suppressible: true,
-    max: Some(4),
+    max: Some(12),
     run: Run::Local(check),
     rewitness: None,
 };
@@ -38,12 +38,28 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let lines = group.iter().flat_map(|(_, body)| comment_lines(body)).filter(|l| !l.is_empty()).count();
         let deprecated = group.iter().any(|(_, body)| body.contains("@deprecated"));
-        if lines > max && !deprecated && documents_private_declaration(cx, last) {
+        let reasoning = group.iter().any(|(_, body)| carries_reasoning(body));
+        if lines > max && !deprecated && !(reasoning && !cx.strict()) && documents_private_declaration(cx, last) {
             let message = format!("this comment runs {lines} lines on a declaration that is not exported");
             let body: Vec<&str> = group.iter().map(|(_, b)| *b).collect();
             out.push(cx.text_finding(&RULE, first.span.start, last.span.end, &body.join("\n"), message));
         }
     }
+}
+
+/// A link, a list, a `@see` or a stated invariant: text the code cannot show, whatever its length.
+fn carries_reasoning(body: &str) -> bool {
+    let list_items = comment_lines(body)
+        .iter()
+        .filter(|l| {
+            l.starts_with(['-', '*']) && l[1..].starts_with(' ') || l.split_once(". ").is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+        })
+        .count();
+    let lower = body.to_lowercase();
+    super::has_url(body)
+        || body.contains("@see")
+        || list_items >= 2
+        || ["invariant", "must ", "never ", "always ", "guarantee"].iter().any(|word| lower.contains(word))
 }
 
 fn adjacent(cx: &Cx, a: &Comment, b: &Comment) -> bool {

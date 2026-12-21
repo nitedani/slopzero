@@ -30,17 +30,33 @@ const PHRASES: &[&str] = &[
     "defensive",
     "defensively",
 ];
+/// A coverage tool's comment names the line it skips; the words after `--` are its note.
+const COVERAGE_DIRECTIVES: &[&str] = &["v8 ignore", "c8 ignore", "istanbul ignore", "node:coverage"];
 const FALLBACKS: &[&str] = &["??", "||", "?.", "catch"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for (comment, body) in cx.prose() {
         let lower = body.to_lowercase();
+        if COVERAGE_DIRECTIVES.iter().any(|d| lower.trim_start().starts_with(d)) {
+            continue;
+        }
         let Some(phrase) = PHRASES.iter().find(|p| has_phrase(&lower, p)) else { continue };
-        if guards(cx, comment) {
+        if guards(cx, comment) && !states_reason(&lower, phrase) {
             let message = format!("this comment excuses a guard as `{phrase}`");
             out.push(cx.comment_finding(&RULE, comment, message));
         }
     }
+}
+
+/// `defensive: a glob can match a dangling symlink`: the word is a label, and a clause that names the case follows it.
+fn states_reason(lower: &str, phrase: &str) -> bool {
+    if !phrase.starts_with("defensive") {
+        return false;
+    }
+    lower.match_indices(phrase).any(|(i, _)| {
+        let after = lower[i + phrase.len()..].trim_start();
+        after.starts_with([':', '-', '—', ',', ';', '(']) && after.split_whitespace().skip(1).count() >= 3
+    })
 }
 
 /// The comment sits on an `if`, a `return`, a `try`, a `catch`, or a line with a fallback operator.
