@@ -6,8 +6,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-const FILE: &str = ".github/workflows/slopzero.yml";
-const WORKFLOW: &str = include_str!("../../.github/workflows/slopzero.yml");
+const FILES: [(&str, &str); 2] = [
+    (".github/workflows/slopzero.yml", include_str!("../../.github/workflows/slopzero.yml")),
+    (".github/workflows/slopzero-comment.yml", include_str!("../../.github/workflows/slopzero-comment.yml")),
+];
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub(super) enum Setup {
@@ -19,7 +21,9 @@ pub(super) fn init(path: &Path, setup: Setup) -> Result<ExitCode, String> {
     let location = snapshot::locate(path)?;
     let root = &location.root;
     if matches!(setup, Setup::Link) {
-        println!("{}", editor(root)?);
+        for url in editors(root)? {
+            println!("{url}");
+        }
         return Ok(ExitCode::SUCCESS);
     }
     for name in [".github", ".github/workflows"] {
@@ -31,17 +35,22 @@ pub(super) fn init(path: &Path, setup: Setup) -> Result<ExitCode, String> {
             fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
     }
-    let file = root.join(FILE);
-    let mut out = fs::File::create_new(&file).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => format!("{} already exists. Your workflow is unchanged.", file.display()),
-        _ => format!("cannot create {}: {e}", file.display()),
-    })?;
-    out.write_all(WORKFLOW.as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-    println!("Wrote {FILE}. Commit it to the default branch to review ready pull requests.");
+    for (rel, _) in FILES {
+        let file = root.join(rel);
+        if file.exists() {
+            return Err(format!("{} already exists. Your workflow is unchanged.", file.display()));
+        }
+    }
+    for (rel, content) in FILES {
+        let file = root.join(rel);
+        let mut out = fs::File::create_new(&file).map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+        out.write_all(content.as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    }
+    println!("Wrote {} and {}. Commit them to the default branch to review ready pull requests (including forks).", FILES[0].0, FILES[1].0);
     Ok(ExitCode::SUCCESS)
 }
 
-fn editor(root: &Path) -> Result<String, String> {
+fn editors(root: &Path) -> Result<Vec<String>, String> {
     let remote = snapshot::git(root, &["remote", "get-url", "origin"])?;
     let slug = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
         .iter()
@@ -58,7 +67,10 @@ fn editor(root: &Path) -> Result<String, String> {
     let head = snapshot::git(root, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
         .map_err(|_| "origin has no default branch recorded locally. Use --init-github to write the workflow locally.")?;
     let branch = head.trim().strip_prefix("refs/remotes/origin/").ok_or("invalid origin/HEAD")?;
-    Ok(format!("https://github.com/{slug}/new/{}?filename={FILE}&value={}", encode(branch), encode(WORKFLOW)))
+    Ok(FILES
+        .iter()
+        .map(|(file, content)| format!("https://github.com/{slug}/new/{}?filename={file}&value={}", encode(branch), encode(content)))
+        .collect())
 }
 
 fn encode(value: &str) -> String {

@@ -79,7 +79,7 @@ Run `slopzero`. The third sale leaves stock at `-1`. Guard the decrement with `i
 
 ## CI and coding agents
 
-Run `slopzero --init-github` (or copy [.github/workflows/slopzero.yml](.github/workflows/slopzero.yml)) to scan pull requests against the base branch and update a single PR comment with no secrets or GitHub App.
+Run `slopzero --init-github` (or copy [.github/workflows/slopzero.yml](.github/workflows/slopzero.yml) and [.github/workflows/slopzero-comment.yml](.github/workflows/slopzero-comment.yml)) to scan pull requests against the base branch and update a single PR comment (including fork PRs) with no secrets, GitHub App, or `pull_request_target` policy override.
 
 For coding agents, `slopzero --format html > report.html` generates a shareable report with the full `--format json` payload embedded gzip+base64 inside `<script type="application/gzip+base64" id="slopzero-data-gz">` ([CLI reference](docs/cli.md#output)).
 

@@ -24,11 +24,11 @@ The base supplies the configuration and allowlist (`--allow` cannot be combined 
 
 ## GitHub Actions
 
-Copy [the workflow](../.github/workflows/slopzero.yml) to `.github/workflows/slopzero.yml` on your default branch. To create it locally, run `slopzero --init-github`. To open a prefilled GitHub editor, follow the link from `slopzero --init-github=link`.
+Copy [slopzero.yml](../.github/workflows/slopzero.yml) and [slopzero-comment.yml](../.github/workflows/slopzero-comment.yml) into `.github/workflows/` on your default branch, or run `slopzero --init-github` to write both files locally (`slopzero --init-github=link` prints prefilled GitHub editor links).
 
 When a pull request is ready, `github-actions[bot]` updates one comment and links to the scanned lines. New commits trigger another review. The workflow saves the full JSON report as an artifact. Findings alone do not fail the job.
 
-The read-only job runs the latest published Linux binary against the two GitHub revisions. It never checks out or executes the proposed code. A separate job has permission to update the comment. The workflow uses the repository’s built-in token.
+Same-repo pull requests scan and comment directly on `pull_request`. Fork pull requests trigger `slopzero-comment.yml` via `workflow_run` on the default branch, which re-runs the checksum-verified Linux binary against the two GitHub revisions without checking out fork code or downloading untrusted artifacts. Both workflows use only the built-in repository token and need no `pull_request_target` policy override.
 
 ## Output
 
