@@ -55,7 +55,7 @@ def fit_frame(page, frame):
     assert size == [0, 0, 0], (page.viewport_size, height, size)
 
 
-def desktop_findings_and_patch(page, browser, binary, root):
+def desktop_unified_workspace(page, browser, binary, root):
     errors = attach_error_guards(page)
     (root / "package.json").write_text('{"name":"studio","private":true,"main":"main.ts","type":"module"}')
     (root / "main.ts").write_text(
@@ -95,10 +95,10 @@ def desktop_findings_and_patch(page, browser, binary, root):
     page.set_viewport_size({"width": 1440, "height": 900})
     page.emulate_media(color_scheme="light")
     page.goto(url)
-    page.locator(".shell .side .row").first.wait_for()
+    page.locator(".shell .side .file-item").first.wait_for()
     wait_ready(page)
 
-    # Embedded payloads remain gzip+base64 and untouched.
+    # Embedded payloads remain gzip+base64 and untouched; XSS never executes.
     html_text = report_path.read_text(encoding="utf-8")
     assert 'type="application/gzip+base64" id="slopzero-data-gz"' in html_text
     assert 'type="application/gzip+base64" id="slopzero-view-gz"' in html_text
@@ -107,62 +107,17 @@ def desktop_findings_and_patch(page, browser, binary, root):
     data = page_data(page)
     assert len(data["findings"]) >= 4
 
-    # Top bar identity + Findings / Patch tabs + Dark/Light toggle.
-    top_text = page.locator("header.top").inner_text()
-    assert "slopzero" in top_text
-    assert "Findings" in top_text and "Patch" in top_text
+    # Defaults directly to the unified Patch + Issues view grouped by file.
+    assert page.locator(".strip .tab.on").filter(has_text="With patch").count() == 1
+    assert "Verified patch" in page.locator(".reader").inner_text()
+    assert "Clears " in page.locator(".side-summary").inner_text()
+    assert page.locator(".reader .code .t-kw").count() > 0
+
+    # Top bar theme toggle & Split/Unified paired-row diff view.
     page.get_by_role("button", name="Dark", exact=True).click()
     assert page.locator("#app").evaluate("n => n.style.colorScheme") == "dark"
     page.get_by_role("button", name="Light", exact=True).click()
     assert page.locator("#app").evaluate("n => n.style.colorScheme") == "light"
-
-    # Lens filter tabs and search input.
-    all_rows = page.locator(".side .row").count()
-    assert all_rows >= 4
-    page.locator(".strip .tab").filter(has_text="Correctness").click()
-    corr_rows = page.locator(".side .row").count()
-    assert 0 < corr_rows < all_rows
-    page.locator(".strip .tab").filter(has_text="All").click()
-    assert page.locator(".side .row").count() == all_rows
-
-    page.keyboard.press("/")
-    assert page.locator("#q-app").evaluate("el => el === document.activeElement")
-    page.locator("#q-app").fill("deadHelper")
-    assert page.locator(".side .row").count() >= 1
-    page.keyboard.press("Escape")
-    assert page.locator(".side .row").count() == all_rows
-
-    # Reader pane: syntax highlighting, Next/Previous, j/k keyboard nav, Copy for agent, #f-N hash.
-    assert page.locator(".reader .code .t-kw").count() > 0
-    first_foot = page.locator(".reader .reader-foot").inner_text()
-    page.get_by_role("button", name="Next", exact=True).click()
-    second_foot = page.locator(".reader .reader-foot").inner_text()
-    assert second_foot != first_foot
-    page.get_by_role("button", name="Previous", exact=True).click()
-    assert page.locator(".reader .reader-foot").inner_text() == first_foot
-    page.keyboard.press("j")
-    assert page.locator(".reader .reader-foot").inner_text() == second_foot
-    page.keyboard.press("k")
-    assert page.locator(".reader .reader-foot").inner_text() == first_foot
-
-    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
-        configurable: true, value: {writeText: async text => { window.copiedText = text; }}
-    })""")
-    page.locator(".reader").get_by_role("button", name="Copy for agent", exact=True).click()
-    page.wait_for_function("() => typeof window.copiedText === 'string' && window.copiedText.length > 0")
-    assert "Copied" in page.locator(".reader .reader-nav").inner_text()
-
-    target_f = data["findings"][-1]
-    page.goto(url + f"#f-{target_f['index']}")
-    page.locator(".reader .reader-foot").wait_for()
-    assert f"{target_f['path']}:{target_f['span']['line']}" in page.locator(".reader .reader-foot").inner_text()
-
-    # Patch view: file checklist, Split/Unified toggle, Copy patch & Download patch applying cleanly with git apply.
-    page.locator(".top .tab").filter(has_text="Patch").click()
-    page.locator(".bar-patch").wait_for()
-    wait_ready(page)
-    assert "Clears " in page.locator(".bar-patch h1").inner_text()
-    assert page.locator(".diff-grid .t-kw").count() > 0
 
     page.get_by_role("button", name="Split view", exact=True).click()
     assert page.locator(".diff-grid-split .split-row").count() >= 1
@@ -176,12 +131,47 @@ def desktop_findings_and_patch(page, browser, binary, root):
     page.get_by_role("button", name="Unified view", exact=True).click()
     assert page.locator(".diff-grid-split").count() == 0
 
-    # Uncheck first file and confirm copy/download match subset and apply cleanly with git apply --check.
-    cbs = page.locator(".side-files input[type='checkbox']")
-    total_files = cbs.count()
-    assert total_files >= 2
+    # Filter tabs (All files, Correctness) and search input + keyboard nav.
+    page.locator(".strip .tab").filter(has_text="All files").click()
+    all_files = page.locator(".side .file-item").count()
+    assert all_files >= 2
+    page.locator(".strip .tab").filter(has_text="Correctness").click()
+    assert page.locator(".side .file-item").count() >= 1
+    page.locator(".strip .tab").filter(has_text="With patch").click()
+
+    page.keyboard.press("/")
+    assert page.locator("#q-app").evaluate("el => el === document.activeElement")
+    page.locator("#q-app").fill("extra.ts")
+    assert page.locator(".side .file-item").count() == 1
+    page.keyboard.press("Escape")
+    assert page.locator(".side .file-item").count() >= 2
+
+    # Select first file, then Next/Previous & j/k navigate files cleanly.
+    page.locator(".side .file-btn").first.click()
+    first_path = page.locator(".reader .reader-path").inner_text()
+    page.get_by_role("button", name="Next", exact=True).click()
+    second_path = page.locator(".reader .reader-path").inner_text()
+    assert second_path != first_path
+    page.get_by_role("button", name="Previous", exact=True).click()
+    assert page.locator(".reader .reader-path").inner_text() == first_path
+    page.keyboard.press("j")
+    assert page.locator(".reader .reader-path").inner_text() == second_path
+    page.keyboard.press("k")
+    assert page.locator(".reader .reader-path").inner_text() == first_path
+
+    # Copy for agent copies file issues.
+    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async text => { window.copiedText = text; }}
+    })""")
+    page.locator(".reader").get_by_role("button", name="Copy for agent", exact=True).click()
+    page.wait_for_function("() => typeof window.copiedText === 'string' && window.copiedText.length > 0")
+
+    # Uncheck first patched file -> Copy patch & Download patch match subset and apply cleanly with git apply --check.
+    cbs = page.locator(".side input.file-cb[type='checkbox']")
+    total_patched = cbs.count()
+    assert total_patched >= 2
     cbs.first.uncheck()
-    assert f"{total_files - 1} file" in page.locator(".bar-patch").inner_text()
+    assert f"{total_patched - 1} file" in page.locator(".side-summary").inner_text()
 
     page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
         configurable: true, value: {writeText: async text => { window.copiedPatch = text; }}
@@ -202,23 +192,29 @@ def desktop_findings_and_patch(page, browser, binary, root):
     download.save_as(str(dl_path))
     assert dl_path.read_text() == subset_patch
 
-    # Unchecking every file disables Copy/Download cleanly.
-    for i in range(total_files):
+    # Unchecking all patched files disables Copy/Download cleanly.
+    for i in range(total_patched):
         if cbs.nth(i).is_checked():
             cbs.nth(i).uncheck()
     assert page.get_by_role("button", name="Copy patch", exact=True).is_disabled()
     assert page.get_by_role("button", name="Download patch", exact=True).is_disabled()
 
-    # Phone responsive viewports: list -> reader -> Back with zero horizontal overflow.
+    # #f-N hash navigates to the file holding finding N.
+    target_f = data["findings"][-1]
+    page.goto(url + f"#f-{target_f['index']}")
+    page.locator(".reader .reader-path").wait_for()
+    assert target_f["path"] in page.locator(".reader .reader-path").inner_text()
+
+    # Phone responsive viewports: file list -> file reader -> Back with zero horizontal overflow.
     for vp in ({"width": 390, "height": 900}, {"width": 320, "height": 568}):
         page.set_viewport_size(vp)
         page.goto(url)
-        page.locator(".shell.v-list .side .row").first.wait_for()
+        page.locator(".shell.v-list .side .file-item").first.wait_for()
         wait_ready(page)
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), vp
         assert not page.locator(".reader").is_visible()
-        page.locator(".side .row").first.click()
-        page.locator(".shell.v-reader .reader .panel").wait_for()
+        page.locator(".side .file-btn").first.click()
+        page.locator(".shell.v-reader .reader .panel").first.wait_for()
         wait_ready(page)
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), vp
         page.get_by_role("button", name="Back", exact=True).click()
@@ -277,35 +273,35 @@ def embedded_inline_modes(page, binary, root):
             page.locator("iframe").evaluate("(f, s) => f.srcdoc = s", src)
             frame = page.frame_locator("iframe")
             frame.locator("html.embedded").wait_for()
-            frame.locator(".panel .row").first.wait_for()
+            frame.locator(".panel .inline-file").first.wait_for()
             fit_frame(page, frame)
             scheme = frame.locator("#app").evaluate("n => n.style.colorScheme")
             assert scheme == ("dark" if dark_host else "light"), (dark_host, scheme)
-            assert root.name in frame.locator(".bar-inline").inner_text()
-            # Header padding clears the 32px top-right fullscreen overlay button.
+            if width >= 520:
+                assert root.name in frame.locator(".bar-inline").inner_text()
             pad_r = frame.locator(".bar-inline").evaluate("n => parseFloat(getComputedStyle(n).paddingRight)")
             assert pad_r >= 52, pad_r
-            # Accordion open by default on first row, toggleable, Show more expands rows.
-            assert frame.locator(".tabs.in").count() == 1
-            frame.locator(".panel .row").first.click()
-            assert frame.locator(".tabs.in").count() == 0
-            fit_frame(page, frame)
-            frame.locator(".panel .row").first.click()
-            assert frame.locator(".tabs.in").count() == 1
-            fit_frame(page, frame)
-            more = frame.get_by_role("button", name="Show more", exact=True)
-            if more.count() > 0:
-                more.click()
+            # Defaults to Patch view open on first file; Issues tab switches cleanly with zero overflow.
+            assert frame.locator(".inline-drawer").count() == 1
+            issues_tab = frame.locator(".inline-drawer .tabs.in .tab").filter(has_text="Issues")
+            if issues_tab.count() > 0:
+                issues_tab.click()
+                frame.locator(".inline-issue").first.wait_for()
                 fit_frame(page, frame)
-                frame.get_by_role("button", name="Show less", exact=True).click()
-                fit_frame(page, frame)
+            # Collapse and re-open file row cleanly.
+            frame.locator(".inline-file .file-btn").first.click()
+            assert frame.locator(".inline-drawer").count() == 0
+            fit_frame(page, frame)
+            frame.locator(".inline-file .file-btn").first.click()
+            assert frame.locator(".inline-drawer").count() == 1
+            fit_frame(page, frame)
     assert page.url == "about:blank" and not errors, errors
 
 
 def proof_and_empty_reports(page, binary, root):
     errors = attach_error_guards(page)
 
-    # 1. Cross-file proof finding with trace steps renders frames without duplicates or overflow.
+    # 1. Cross-file proof finding renders trace frames + failing input grouped under its file.
     proof_dir = root / "proof"
     proof_dir.mkdir()
     (proof_dir / "package.json").write_text('{"name":"proof-app","private":true,"main":"main.ts","type":"module"}')
@@ -324,15 +320,13 @@ def proof_and_empty_reports(page, binary, root):
     page.set_viewport_size({"width": 1440, "height": 900})
     page.emulate_media(color_scheme="light")
     page.goto(proof_path.as_uri())
-    page.locator(".side .row").first.wait_for()
-    # Select the null-deref-on-feasible-path finding and verify trace frames + failing input render cleanly.
-    null_grp = page.locator(".side > div").filter(has_text="null-deref-on-feasible-path").first
-    null_grp.locator(".row").first.click()
-    assert page.locator(".reader .panel .fr").count() >= 2
+    page.locator(".strip .tab").filter(has_text="All files").click()
+    page.locator(".side .file-btn").filter(has_text="read.ts").first.click()
     assert "Failing input:" in page.locator(".reader").inner_text()
+    assert page.locator(".reader .panel .fr").count() >= 2
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
-    # 2. Clean 0-finding report renders gracefully in standalone and embedded modes.
+    # 2. Clean 0-finding report renders gracefully.
     empty_dir = root / "clean"
     empty_dir.mkdir()
     (empty_dir / "package.json").write_text('{"name":"clean-app","private":true,"main":"index.ts","type":"module"}')
@@ -355,9 +349,8 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(channel="chrome", args=launch_args)
         page = browser.new_page(offline=True)
         try:
-            root = Path(tmp)
             with tempfile.TemporaryDirectory() as d1:
-                desktop_findings_and_patch(page, browser, binary, Path(d1))
+                desktop_unified_workspace(page, browser, binary, Path(d1))
             with tempfile.TemporaryDirectory() as d2:
                 embedded_inline_modes(page, binary, Path(d2))
             with tempfile.TemporaryDirectory() as d3:

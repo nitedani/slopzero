@@ -26,7 +26,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.of_kind(AstType::Class) {
         let AstKind::Class(class) = node.kind() else { continue };
         let Some(symbol) = class.id.as_ref().and_then(|id| id.symbol_id.get()) else { continue };
-        if class.heritage.is_some()
+        if class.declare
+            || class.heritage.is_some()
             || !class.implements.is_empty()
             || !class.decorators.is_empty()
             || class.r#abstract
@@ -58,16 +59,19 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => continue,
         };
         // Every use calls a method straight away: `C.m()` or `new C().m()`.
-        let called = scoping.get_resolved_references(symbol).filter(|r| !r.is_type()).all(|r| {
-            let (user, kind) = cx.parent(r.node_id());
-            let object = match kind {
-                AstKind::NewExpression(_) => (user, kind),
-                _ => (r.node_id(), nodes.kind(r.node_id())),
-            };
-            matches!(cx.parent(object.0).1, AstKind::StaticMemberExpression(m) if m.object.without_parentheses().span() == object.1.span())
-                && matches!(cx.parent(cx.parent(object.0).0).1, AstKind::CallExpression(c) if matches!(&c.callee, Expression::StaticMemberExpression(_)))
-        });
-        if called && scoping.get_resolved_references(symbol).next().is_some() {
+        let mut value_refs = scoping.get_resolved_references(symbol).filter(|r| !r.is_type()).peekable();
+        let has_value_ref = value_refs.peek().is_some();
+        let called = has_value_ref
+            && value_refs.all(|r| {
+                let (user, kind) = cx.parent(r.node_id());
+                let object = match kind {
+                    AstKind::NewExpression(_) => (user, kind),
+                    _ => (r.node_id(), nodes.kind(r.node_id())),
+                };
+                matches!(cx.parent(object.0).1, AstKind::StaticMemberExpression(m) if m.object.without_parentheses().span() == object.1.span())
+                    && matches!(cx.parent(cx.parent(object.0).0).1, AstKind::CallExpression(c) if matches!(&c.callee, Expression::StaticMemberExpression(_)))
+            });
+        if called {
             out.push(cx.finding(&RULE, node.id(), format!("this class has {shape} and is only used to call them")));
         }
     }

@@ -37,6 +37,7 @@ fn encode_gzip_base64(value: &Value) -> String {
 /// `#slopzero-data-gz` so `#slopzero-data-gz` stays 1:1 identical to `--format json`.
 fn view_data(report: &Report, data: &Value) -> Value {
     let mut paths = BTreeSet::new();
+    let mut rules: BTreeMap<&str, &str> = BTreeMap::new();
     let mut lines = BTreeMap::new();
     let mut sources = BTreeMap::new();
     let mut pool_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -45,6 +46,7 @@ fn view_data(report: &Report, data: &Value) -> Value {
     let mut ctx = Vec::new();
     for (_, r) in report.listed() {
         let f = &r.finding;
+        rules.entry(f.rule.rule().id).or_insert_with(|| f.rule.rule().summary);
         paths.insert(f.path.as_str());
         paths.extend(f.witness.iter().map(|w| w.path.as_str()));
         let mut intern_pool = |line: &str| -> usize {
@@ -132,6 +134,7 @@ fn view_data(report: &Report, data: &Value) -> Value {
         "branch": report.branch,
         "head": report.commit.as_deref().map(|s| &s[..s.len().min(7)]),
         "identity": identity(report),
+        "rules": rules,
         "paths": suffixes(all),
         "rows": rows,
         "pool": pool,
@@ -265,6 +268,34 @@ pub(super) fn render(report: &Report) -> String {
     render_shell(&report.repo, &identity(report), &out, &data, &view)
 }
 
+fn bundle_report_js() -> String {
+    let mut out = String::from("'use strict';\n");
+    for src in [include_str!("report-model.js"), include_str!("report-render.js"), include_str!("report.js")] {
+        let mut skipping_import = false;
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            if trimmed == "'use strict';" {
+                continue;
+            }
+            if skipping_import {
+                if trimmed.contains("from './report-") {
+                    skipping_import = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("import ") {
+                if !trimmed.contains("from './report-") {
+                    skipping_import = true;
+                }
+                continue;
+            }
+            out.push_str(line.strip_prefix("export ").unwrap_or(line));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn render_shell(repo: &str, identity: &str, body: &str, data: &Value, view: &Value) -> String {
     let mut page = format!(
         include_str!("index.html"),
@@ -280,7 +311,8 @@ fn render_shell(repo: &str, identity: &str, body: &str, data: &Value, view: &Val
         view = encode_gzip_base64(view),
     );
     let at = page.rfind(" src=\"report.js\">").expect("module entry");
-    page.replace_range(at..at + " src=\"report.js\">".len(), concat!(">", include_str!("report.js")));
+    let bundled = format!(">{}", bundle_report_js());
+    page.replace_range(at..at + " src=\"report.js\">".len(), &bundled);
     page
 }
 

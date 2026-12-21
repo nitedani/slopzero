@@ -768,6 +768,7 @@ impl Checks {
             }
         }
         if let Some(configured) = self.configs.get(&file_id) {
+            let before = diagnostics.len();
             let mut context = RuleContext {
                 source_file: file,
                 program: project,
@@ -778,6 +779,8 @@ impl Checks {
             };
             if let Err(error) = lint(configured, &mut context) {
                 *output = Err(error);
+            } else {
+                filter_tsrs_with_checker(context.checker, file, &mut context.diagnostics, before);
             }
         }
     }
@@ -1032,6 +1035,164 @@ fn local_filter_drop(rule: &'static Rule, frame: &Frame, semantic: &Semantic, no
         || (std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(semantic, range).is_some_and(|c| rejects_caught(semantic, c)))
         || (std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(semantic, n)))
         || (std::ptr::eq(rule, &UNSAFE_TYPE_ASSERTION) && node.is_some_and(|n| guarded_unknown_record_cast(semantic, n)))
+}
+
+/// Refines `tsrs_lint` diagnostics while `tsrs_checker::Checker` is still live.
+///
+/// `no-unsafe-class-instance-assignment` only checks single-inheritance pointer identity via
+/// `get_base_types`, so it misflags classes that explicitly `implements` a class/base interface
+/// (e.g. `class Duplex extends ReadableBase implements WritableBase` passed to `Writable`) and
+/// ambient `.d.ts` re-export wrappers (e.g. `class _ScrollSmoother extends ScrollSmoother {}`).
+fn filter_tsrs_with_checker(
+    checker: &mut tsrs_checker::Checker,
+    file: tsrs_core::P<tsrs_ast::SourceFile>,
+    diagnostics: &mut Vec<Frame>,
+    start: usize,
+) {
+    let mut keep = vec![true; diagnostics.len()];
+    for (idx, frame) in diagnostics.iter().enumerate().skip(start) {
+        if frame.rule.as_deref() != Some("no-unsafe-class-instance-assignment") {
+            continue;
+        }
+        let Some(range) = frame.range else { continue };
+        if is_valid_class_relationship(checker, file, range) {
+            keep[idx] = false;
+        }
+    }
+    let mut i = 0;
+    diagnostics.retain(|_| {
+        let ok = keep[i];
+        i += 1;
+        ok
+    });
+}
+
+fn tsrs_node_at_range(file: tsrs_core::P<tsrs_ast::SourceFile>, range: Range) -> Option<tsrs_core::P<tsrs_ast::Node>> {
+    let mut cur = tsrs_astnav::get_token_at_position(file, range.pos);
+    let pos = range.pos.into();
+    let end = range.end.into();
+    loop {
+        if cur.pos() <= pos && cur.end() == end {
+            return Some(tsrs_ast::skip_parentheses(cur));
+        }
+        if cur.end() > end {
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn tsrs_class_target(t: tsrs_core::P<tsrs_checker::Type>) -> Option<tsrs_core::P<tsrs_checker::Type>> {
+    if !t.flags().intersects(tsrs_checker::TypeFlags::Object) {
+        return None;
+    }
+    let target = if t.object_flags().intersects(tsrs_checker::ObjectFlags::Reference) { t.target()? } else { t };
+    target.object_flags().intersects(tsrs_checker::ObjectFlags::Class).then_some(target)
+}
+
+fn collect_class_ancestors(
+    checker: &mut tsrs_checker::Checker,
+    t: tsrs_core::P<tsrs_checker::Type>,
+    include_implements: bool,
+    out: &mut Vec<tsrs_core::P<tsrs_checker::Type>>,
+    seen: &mut std::collections::HashSet<tsrs_core::P<tsrs_checker::Type>>,
+) {
+    if !seen.insert(t) {
+        return;
+    }
+    if t.flags().intersects(tsrs_checker::TypeFlags::UnionOrIntersection) {
+        for &part in t.types() {
+            collect_class_ancestors(checker, part, include_implements, out, seen);
+        }
+        return;
+    }
+    let Some(class_t) = tsrs_class_target(t) else { return };
+    out.push(class_t);
+    for &base in checker.get_base_types(class_t) {
+        collect_class_ancestors(checker, base, include_implements, out, seen);
+    }
+    if !include_implements {
+        return;
+    }
+    let Some(sym) = class_t.symbol() else { return };
+    for &decl in sym.declarations() {
+        let clauses = match decl.kind() {
+            tsrs_ast::Kind::ClassDeclaration => decl.as_class_declaration().heritage_clauses(),
+            tsrs_ast::Kind::ClassExpression => decl.as_class_expression().heritage_clauses(),
+            tsrs_ast::Kind::InterfaceDeclaration => decl.as_interface_declaration().heritage_clauses(),
+            _ => None,
+        };
+        let Some(clauses) = clauses else { continue };
+        for &clause in clauses.nodes() {
+            if clause.kind() != tsrs_ast::Kind::HeritageClause {
+                continue;
+            }
+            for &ty_node in clause.as_heritage_clause().types().nodes() {
+                let impl_ty = checker.get_type_from_type_node_exported(ty_node);
+                collect_class_ancestors(checker, impl_ty, true, out, seen);
+            }
+        }
+    }
+}
+
+fn class_is_ambient(t: tsrs_core::P<tsrs_checker::Type>) -> bool {
+    t.symbol().is_some_and(|sym| {
+        !sym.declarations().is_empty()
+            && sym.declarations().iter().all(|&d| tsrs_ast::get_source_file_of_node(d).is_some_and(|sf| sf.is_declaration_file()))
+    })
+}
+
+fn is_valid_class_relationship(checker: &mut tsrs_checker::Checker, file: tsrs_core::P<tsrs_ast::SourceFile>, range: Range) -> bool {
+    let Some(node) = tsrs_node_at_range(file, range) else { return false };
+    let Some(contextual) = checker.get_contextual_type_exported(node, tsrs_checker::ContextFlags::None) else {
+        return false;
+    };
+    let source = checker.get_type_at_location(node);
+
+    // Must actually be a class instance; plain objects, anonymous types, and plain interfaces stay flagged.
+    let mut source_extends = Vec::new();
+    collect_class_ancestors(checker, source, false, &mut source_extends, &mut std::collections::HashSet::new());
+    if source_extends.is_empty() {
+        return false;
+    }
+
+    let mut source_all = Vec::new();
+    collect_class_ancestors(checker, source, true, &mut source_all, &mut std::collections::HashSet::new());
+    let source_all_set: std::collections::HashSet<tsrs_core::P<tsrs_checker::Type>> = source_all.iter().copied().collect();
+
+    let mut target_parts = Vec::new();
+    if contextual.is_union() {
+        for &part in contextual.types() {
+            if checker.is_type_assignable_to(source, part) {
+                target_parts.push(part);
+            }
+        }
+    } else {
+        target_parts.push(contextual);
+    }
+    if target_parts.is_empty() {
+        return false;
+    }
+
+    target_parts.into_iter().all(|target| {
+        let mut target_chain = Vec::new();
+        collect_class_ancestors(checker, target, false, &mut target_chain, &mut std::collections::HashSet::new());
+        if target_chain.is_empty() {
+            return true;
+        }
+        // 1. Source explicitly extends or implements target (e.g. `class MyWritable implements Writable`).
+        if target_chain.first().is_some_and(|t| source_all_set.contains(t)) {
+            return true;
+        }
+        // 2. Source explicitly implements a base class of target (e.g. `Duplex implements WritableBase`
+        //    passed to `Writable extends WritableBase`), or both share an ambient `.d.ts` class hierarchy
+        //    (e.g. `PassThrough -> ReadableBase` vs `Readable -> ReadableBase`, or `.d.ts` wrapper
+        //    `class _ScrollSmoother extends ScrollSmoother {}`).
+        let shares_base = target_chain.iter().skip(1).any(|t| source_all_set.contains(t));
+        let ambient_pair =
+            target_chain.first().is_some_and(|&t| class_is_ambient(t)) && source_extends.first().is_some_and(|&s| class_is_ambient(s));
+        shares_base && (ambient_pair || source_all.len() > source_extends.len())
+    })
 }
 
 /// `JSON.stringify` is typed `: string` in TypeScript's `lib.es5.d.ts`, even though it returns
