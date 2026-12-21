@@ -8,6 +8,7 @@ use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::ast::{Expression, IfStatement, Statement, TSSignature, TSType, TSTypeName};
 use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
+use oxc_span::GetSpan;
 use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
 
 pub static RULE: Rule = Rule {
@@ -34,6 +35,13 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         if commented(cx, statement) || in_boundary(cx, node.id()) || in_event_handler(cx, node.id()) {
+            continue;
+        }
+        if registered_listener(cx, node.id())
+            || recursive_base_case(cx, node.id(), &statement.test)
+            || documented_absence(cx, node.id(), &statement.consequent)
+            || tests_state_slot(cx, node.id(), &statement.test)
+        {
             continue;
         }
         let message = "this guard leaves silently when the value is missing".to_string();
@@ -160,6 +168,85 @@ fn in_event_handler(cx: &Cx, node: NodeId) -> bool {
             if matches!(&attr.name, oxc_ast::ast::JSXAttributeName::Identifier(id) if id.name.starts_with("on"))),
         _ => false,
     }
+}
+
+const LISTENER_REGISTRARS: &[&str] = &["once", "addListener", "prependListener", "prependOnceListener"];
+
+/// The enclosing function is named, and that name is passed to `addEventListener`, `on` or the like.
+fn registered_listener(cx: &Cx, node: NodeId) -> bool {
+    let Some(symbol) = cx.enclosing_function(node).and_then(|f| cx.function_symbol(f)) else { return false };
+    cx.semantic.scoping().get_resolved_references(symbol).any(|r| {
+        matches!(cx.parent(r.node_id()).1, AstKind::CallExpression(call)
+            if super::callee_name(&call.callee).is_some_and(|name| lexicon::LISTENS.contains(&name) || LISTENER_REGISTRARS.contains(&name)))
+    })
+}
+
+/// `walk(node?: Node) { if (!node) return; walk(node.next) }`: the guard ends the recursion on a parameter.
+fn recursive_base_case(cx: &Cx, node: NodeId, test: &Expression) -> bool {
+    let Some(function) = cx.enclosing_function(node) else { return false };
+    let own = cx.semantic.nodes().kind(function).span();
+    let tested = tested_symbols(cx, test);
+    let on_parameter = tested.iter().any(|symbol| super::is_parameter(cx, *symbol));
+    if !on_parameter {
+        return false;
+    }
+    if let Some(symbol) = cx.function_symbol(function) {
+        return cx.semantic.scoping().get_resolved_references(symbol).any(|r| {
+            let site = cx.semantic.nodes().kind(r.node_id()).span();
+            own.contains_inclusive(site)
+                && matches!(cx.parent(r.node_id()).1, AstKind::CallExpression(call) if call.callee.get_inner_expression().span() == site)
+        });
+    }
+    let Some(name) = cx.function_name(function) else { return false };
+    cx.in_span(own).any(|n| {
+        matches!(n.kind(), AstKind::CallExpression(call)
+            if matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+                if m.property.name == name && matches!(m.object.get_inner_expression(), Expression::ThisExpression(_))))
+    })
+}
+
+/// `return null` or `return undefined` in a function whose declared result admits it: "no match" is a documented outcome.
+fn documented_absence(cx: &Cx, node: NodeId, exit: &Statement) -> bool {
+    fn explicit(statement: &Statement) -> bool {
+        match statement {
+            Statement::BlockStatement(b) => b.body.last().is_some_and(explicit),
+            Statement::ReturnStatement(r) => r.argument.is_some(),
+            _ => false,
+        }
+    }
+    fn admits(ty: &TSType) -> bool {
+        match ty {
+            TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "Promise") => {
+                r.type_arguments.as_ref().is_some_and(|a| a.params.iter().any(admits))
+            }
+            other => admits_missing(other),
+        }
+    }
+    let Some(function) = cx.enclosing_function(node) else { return false };
+    let returns = match cx.semantic.nodes().kind(function) {
+        AstKind::Function(f) => f.return_type.as_ref(),
+        AstKind::ArrowFunctionExpression(f) => f.return_type.as_ref(),
+        _ => None,
+    };
+    explicit(exit) && returns.is_some_and(|r| admits(&r.type_annotation))
+}
+
+/// `if (pending === null) return` where `pending` lives outside the function: a helper that does nothing twice.
+fn tests_state_slot(cx: &Cx, node: NodeId, test: &Expression) -> bool {
+    let Some(function) = cx.enclosing_function(node) else { return false };
+    let own = cx.semantic.nodes().kind(function).span();
+    let tested = tested_symbols(cx, test);
+    !tested.is_empty() && tested.iter().all(|symbol| !own.contains_inclusive(cx.semantic.scoping().symbol_span(*symbol)))
+}
+
+fn tested_symbols(cx: &Cx, test: &Expression) -> Vec<oxc_semantic::SymbolId> {
+    let scoping = cx.semantic.scoping();
+    cx.in_span(test.span())
+        .filter_map(|n| match n.kind() {
+            AstKind::IdentifierReference(id) => id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A comment inside the guard, or ending on the line just above it.

@@ -8,7 +8,7 @@
 
 use super::words;
 use crate::finding::{Finding, Span, TraceStep};
-use crate::model::{Callee, FileFacts, FileId, FileKind, Function, MutationKind, Origin, Program};
+use crate::model::{Callee, FileFacts, FileId, FileKind, Function, MutationKind, Origin, Owner, Program, TypeKind};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -133,6 +133,13 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             if !public && declared.is_some() {
                 continue;
             }
+            let type_text = function.params.get(i).and_then(|p| p.type_text.as_deref());
+            if type_text.is_some_and(host_handle)
+                || type_text.is_some_and(|ty| encapsulates(program, ty)) && function.calls.iter().any(|c| c.span == span)
+                || declared.is_some_and(|param| registers(facts, function, param))
+            {
+                continue;
+            }
             let label = declared.or_else(|| receiver(text, span));
             if label.is_some_and(|l| words(l).last().is_some_and(|last| WRITABLE_PARAMETERS.contains(&last.as_str()))) {
                 continue;
@@ -148,6 +155,39 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             out.push(finding);
         }
     }
+}
+
+/// The parameter is a DOM node or event, or another host object whose purpose is to be written to.
+fn host_handle(type_text: &str) -> bool {
+    type_text.split('|').filter(|part| !matches!(*part, "null" | "undefined")).all(|part| {
+        let name = part.split('<').next().unwrap_or(part);
+        (name.starts_with("HTML") || name.starts_with("SVG")) && name.ends_with("Element")
+            || name.ends_with("Event")
+            || matches!(name, "Element" | "Node" | "Document" | "DocumentFragment" | "ShadowRoot" | "Window" | "AbortController")
+    })
+}
+
+/// The parameter is an instance of a class that keeps private state, and the change is a method call on it:
+/// the method writes the class's own members, which the caller never reaches.
+fn encapsulates(program: &Program, type_text: &str) -> bool {
+    let name = type_text.split(['|', '<']).next().unwrap_or(type_text);
+    program
+        .files
+        .iter()
+        .flat_map(|f| &f.types)
+        .any(|t| t.name == name && matches!(t.kind, TypeKind::Class { .. }) && !t.private_members.is_empty())
+}
+
+/// The function is a method of a class that stores the parameter in one of its own collections, so
+/// the class owns the record and the change is its contract: `this.records.set(key, record)`.
+fn registers(facts: &FileFacts, function: &Function, param: &str) -> bool {
+    const STORING: &[&str] = &["set", "add", "push", "unshift"];
+    let Some(class) = &function.class else { return false };
+    facts.functions.iter().filter(|f| f.class.as_ref() == Some(class)).any(|f| {
+        f.calls
+            .iter()
+            .any(|c| c.receiver == Owner::This && STORING.contains(&c.name.as_str()) && c.args.iter().any(|a| a.as_deref() == Some(param)))
+    })
 }
 
 /// Whether another module can call the function: an export, or a method of an exported class that

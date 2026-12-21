@@ -6,8 +6,9 @@ use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{BindingPattern, Expression};
-use oxc_syntax::operator::UnaryOperator;
+use oxc_ast::ast::{BindingPattern, Expression, TSLiteral, TSType};
+use oxc_semantic::SymbolId;
+use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 
 pub static RULE: Rule = Rule {
     id: "boolean-naming",
@@ -49,6 +50,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 if !negated_name(&id.name) || declared.is_some_and(|s| double_negative(scoping.symbol_name(s))) {
                     continue;
                 }
+                // `!noReason` on a `string | null` flips presence, not a negative flag.
+                if !declared.is_some_and(|s| is_boolean(cx, s)) {
+                    continue;
+                }
                 let message = format!("`!{}` negates a negative; name the flag for what is true", id.name);
                 out.push(cx.finding(&RULE, node.id(), message));
                 continue;
@@ -59,6 +64,44 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             let message = format!("`{name}` is a double negative; name it for what is true");
             out.push(cx.finding(&RULE, node.id(), message));
         }
+    }
+}
+
+/// The binding is declared a `boolean`, or starts as a boolean value.
+fn is_boolean(cx: &Cx, symbol: SymbolId) -> bool {
+    let scoping = cx.semantic.scoping();
+    match cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) {
+        AstKind::FormalParameter(p) => {
+            p.type_annotation.as_ref().is_some_and(|a| boolean_type(&a.type_annotation))
+                || p.initializer.as_ref().is_some_and(|e| boolean_value(e))
+        }
+        AstKind::VariableDeclarator(d) => match &d.type_annotation {
+            Some(a) => boolean_type(&a.type_annotation),
+            None => d.init.as_ref().is_some_and(boolean_value),
+        },
+        _ => false,
+    }
+}
+
+fn boolean_type(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSBooleanKeyword(_) => true,
+        TSType::TSLiteralType(l) => matches!(l.literal, TSLiteral::BooleanLiteral(_)),
+        TSType::TSUnionType(u) => u.types.iter().all(boolean_type),
+        _ => false,
+    }
+}
+
+fn boolean_value(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::BooleanLiteral(_) => true,
+        Expression::UnaryExpression(u) => u.operator == UnaryOperator::LogicalNot,
+        Expression::BinaryExpression(b) => {
+            b.operator.is_compare() || b.operator.is_equality() || matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof)
+        }
+        Expression::LogicalExpression(l) => boolean_value(&l.left) && boolean_value(&l.right),
+        Expression::CallExpression(c) => matches!(c.callee.get_inner_expression(), Expression::Identifier(id) if id.name == "Boolean"),
+        _ => false,
     }
 }
 

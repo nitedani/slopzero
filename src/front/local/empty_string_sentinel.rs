@@ -122,6 +122,9 @@ fn formats_text(cx: &Cx, node: NodeId) -> bool {
             return true;
         }
     }
+    if cx.function_symbol(fn_id).is_some_and(|symbol| callers_print_result(cx, symbol)) {
+        return true;
+    }
     let fn_span = cx.semantic.nodes().kind(fn_id).span();
     cx.in_span(fn_span).any(|n| {
         cx.enclosing_function(n.id()) == Some(fn_id)
@@ -130,4 +133,36 @@ fn formats_text(cx: &Cx, node: NodeId) -> bool {
                 s.starts_with("`<") || s.starts_with("\"<") || s.starts_with("'<")
             }))
     })
+}
+
+/// Every use of the function in this file builds text from its result: `${f(x)}`, `a + f(x)`,
+/// `[f(x), g(y)].join('')`, `items.map(f).join('')`. There `undefined` would print as `undefined`, and
+/// `''` is the identity of the text being built.
+fn callers_print_result(cx: &Cx, symbol: oxc_semantic::SymbolId) -> bool {
+    let mut uses = cx.semantic.scoping().get_resolved_references(symbol).filter(|r| !r.is_type()).peekable();
+    uses.peek().is_some() && uses.all(|r| prints(cx, r.node_id()))
+}
+
+fn prints(cx: &Cx, reference: NodeId) -> bool {
+    let nodes = cx.semantic.nodes();
+    let mut site = reference;
+    // The call, or the function passed on as `items.map(f)`.
+    if let (call, AstKind::CallExpression(c)) = cx.parent(site)
+        && c.callee.get_inner_expression().span() == nodes.kind(site).span()
+    {
+        site = call;
+    }
+    let skip = |kind: &AstKind| matches!(kind, AstKind::ParenthesizedExpression(_) | AstKind::TSNonNullExpression(_));
+    let mut parents = cx.ancestors(site).filter(|(_, kind)| !skip(kind));
+    let Some((parent, kind)) = parents.next() else { return false };
+    match kind {
+        AstKind::TemplateLiteral(_) => true,
+        AstKind::BinaryExpression(b) => b.operator == oxc_syntax::operator::BinaryOperator::Addition,
+        AstKind::ArrayExpression(_) | AstKind::CallExpression(_) => {
+            // `[…].join('')`, or `….map(f).join('')`: the next link on the chain.
+            let mut chain = cx.ancestors(parent).filter(|(_, k)| !skip(k));
+            matches!(chain.next(), Some((_, AstKind::StaticMemberExpression(m))) if m.property.name == "join")
+        }
+        _ => false,
+    }
 }
