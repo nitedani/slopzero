@@ -15,10 +15,18 @@ env:
   FORMATTER_SHA256: b8a7204c1ea963b5a544e8bdac8bdfcd1a3ede5efb094f04e2bf786c61509785
 
 jobs:
+  handoff:
+    if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Hand fork PR review off to workflow_run
+        run: echo "Handing fork PR review off to slopzero comment (workflow_run)."
+
   scan:
     if: >-
       (
-        (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+        (github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         && github.event.pull_request.state == 'open'
         && !github.event.pull_request.draft
       )
