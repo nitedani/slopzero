@@ -42,27 +42,88 @@ Fixes cover both local bugs (async, types, safety) and structural refactors such
 
 ## Check a function or a sequence of actions
 
-Write the caller’s obligation with `@requires` and the result you expect with `@ensures`. Use `@invariant` for a property that must hold after every action.
+Add `@requires`, `@ensures`, `@loopInvariant`, and `@decreases` to verify pure functions and loops with concrete counterexamples. Put `@invariant`, `@always`, `@fair`, and `@eventually` directly inside a factory or module closure to model-check how local state behaves across every interleaving of actions.
 
 ```ts
-/** @requires cents >= 0
- *  @ensures \result >= 0 */
-export function fee(cents: number) {
-  return Math.min(cents, 5);
+/**
+ * @requires subtotal >= 0 && discount >= 0 && discount <= subtotal
+ * @ensures subtotal - discount >= 50 ==> \result === subtotal - discount
+ */
+export function totalWithShipping(subtotal: number, discount: number) {
+  const net = subtotal - discount;
+  return net > 50 ? net : net + 5;
 }
 
-let stock = 2;
-export function sell() {
-  stock--;
+/**
+ * @requires n >= 0 && n % 1 === 0
+ * @ensures \result === n
+ */
+export function drainBatch(n: number) {
+  let processed = 0;
+  //@ loopInvariant 0 <= processed && processed <= n
+  //@ decreases n - processed
+  while (processed < n) processed++;
+  return processed;
 }
 
-/** @invariant */
-function inStock() {
-  return stock >= 0;
+export function createEscrow() {
+  let available = 100;
+  let held = 0;
+  let settled = 0;
+  let cancelled = false;
+
+  function hold(amount: 30 | 60) {
+    if (cancelled || available <= 0) return;
+    available -= amount;
+    held += amount;
+  }
+
+  /** @fair */
+  function settle() {
+    if (held === 0) return;
+    settled += held;
+    held = 0;
+  }
+
+  function cancel() {
+    if (settled > 0) return;
+    available += held;
+    held = 0;
+    cancelled = true;
+  }
+
+  /** @invariant */
+  function fundsConserved() {
+    return available >= 0 && held >= 0 && available + held + settled === 100;
+  }
+
+  /** @always */
+  function settledMonotonic(prev: { settled: number }) {
+    return settled >= prev.settled;
+  }
+
+  /** @eventually */
+  function holdsEventuallyClear() {
+    return held === 0;
+  }
+
+  return { hold, settle, cancel };
 }
 ```
 
-Run `slopzero`. The third sale leaves stock at `-1`. Guard the decrement with `if (stock > 0)`. The [verification guide](docs/verification.md) covers call sites, loops, async actions and standalone `*.tla.ts` models.
+Running `slopzero` finds both bugs without writing a test harness:
+
+```text
+P1[contract-violation]: totalWithShipping violates `@ensures subtotal - discount >= 50 ==> \result === subtotal - discount`:
+  subtotal = 50, discount = 0 -> \result = 55
+
+P1[spec-invariant-violation]: invariant `fundsConserved` returned `false` (explored 21 state(s), 40 transition(s)):
+  1. init:     available = 100, held = 0,   settled = 0, cancelled = false
+  2. hold(60): available = 40,  held = 60,  settled = 0, cancelled = false
+  3. hold(60): available = -20, held = 120, settled = 0, cancelled = false
+```
+
+Changing `net > 50` to `net >= 50` and `available <= 0` to `amount > available` clears both findings and proves `fundsConserved`, `settledMonotonic`, and `holdsEventuallyClear` across the full reachable state graph. The [verification guide](docs/verification.md) covers cross-file call sites, `\old(...)`, quantifiers (`forall`/`exists`), async interleavings, and standalone `*.tla.ts` models.
 
 ## How slopzero compares
 
