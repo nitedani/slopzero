@@ -111,7 +111,7 @@ fn finding(group: &[&RepoPath], commits: &[&Commit]) -> Finding {
     let names: Vec<&str> = group.iter().map(|p| p.as_str()).collect();
     finding.content = xxhash_rust::xxh3::xxh3_64(names.join("\n").as_bytes());
     finding.measure = group.len() as u32;
-    let start = Span { start: 0, end: 0, line: 1, column: 1 };
+    let start = Span::default();
     for path in group.iter().filter(|p| **p != at) {
         finding.witness.push(Witness { path: (*path).clone(), span: start, note: "changes with it".to_string() });
     }

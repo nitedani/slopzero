@@ -1,5 +1,5 @@
-const factor = 4;
 // ^ god-module
+const factor = 4;
 let state0 = factor;
 // ^ module-state
 export function phase0(input: number) {

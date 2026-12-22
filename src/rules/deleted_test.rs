@@ -7,7 +7,7 @@ use crate::finding::{Finding, Witness};
 pub static RULE: Rule = Rule {
     id: "deleted-test",
     summary: "A change that deletes a test file or removes tests from one, unless the same tests appear in another test file",
-    help: "keep the tests, or delete them together with the behavior they cover",
+    help: "removing tests without removing the behavior they cover leaves regressions silent; keep them or delete them with the feature",
     profile: None,
     priority: Priority::P2,
     category: Category::Tests,

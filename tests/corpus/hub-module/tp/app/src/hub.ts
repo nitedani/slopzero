@@ -1,5 +1,5 @@
-import { v0 } from './dep0'
 // ^ hub-module
+import { v0 } from './dep0'
 import { v1 } from './dep1'
 import { v2 } from './dep2'
 import { v3 } from './dep3'

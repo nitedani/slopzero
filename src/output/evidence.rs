@@ -87,8 +87,12 @@ pub(super) fn artifact(path: &str) -> Value {
 }
 
 pub(super) fn location(report: &Report, path: &RepoPath, span: Span) -> Value {
-    let source = report.head.text(path).map(|s| s.as_ref());
-    json!({"physicalLocation":{"artifactLocation":artifact(path.as_str()),"region":region(source,span)}})
+    let mut physical = json!({"artifactLocation":artifact(path.as_str())});
+    if span.line > 0 {
+        let source = report.head.text(path).map(|s| s.as_ref());
+        physical["region"] = region(source, span);
+    }
+    json!({"physicalLocation":physical})
 }
 
 pub(super) fn flows(report: &Report, f: &Finding) -> Value {

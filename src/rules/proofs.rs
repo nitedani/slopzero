@@ -61,7 +61,7 @@ fn witness_to_finding(rule: &'static Rule, program: &Program, case: &StudyCase) 
             let span = resolve_span(program, &path, site.line, site.column);
             (path, span)
         }
-        None => (fallback_path(program)?, Span { start: 0, end: 0, line: 1, column: 1 }),
+        None => (fallback_path(program)?, Span::default()),
     };
 
     let anchor = program.function_at(&path, span).map_or(MODULE_ANCHOR, |id| program.function(id).anchor.as_str());

@@ -158,7 +158,7 @@ class TestComment(unittest.TestCase):
         self.assertIn(f"#diff-{emoji_digest}R23", body)
 
     def test_no_link_to_invalid_paths_or_lines(self):
-        for path, line in [("../a.ts", 1), ("a/./b", 1), ("/a.ts", 1), ("", 1), ("a.ts", True), ("a.ts", 0)]:
+        for path, line in [("../a.ts", 1), ("a/./b", 1), ("/a.ts", 1), ("", 1), ("", 0), ("a.ts", True), ("a.ts", -1)]:
             item = dict(finding(), path=path, span={"line": line})
             body = report.report_packet(TARGET, scan(item), 2)["body"]
             self.assertNotIn("/blob/", body)
@@ -241,17 +241,17 @@ class TestComment(unittest.TestCase):
 
     def test_bugs_beat_metrics_reasons_shown_pr_oversized_unlinked_and_patch_rendered(self):
         hub = dict(finding("P2", "13 modules import this one, and it imports 27"),
-                   rule="hub-module", path="src/Hub.ts", span={"line": 1}, impact=900,
+                   rule="hub-module", path="src/Hub.ts", span={"line": 0}, impact=900,
                    help="split it so each part has the dependencies it needs")
         bug = dict(finding("P2", "`start` changes its parameter `from`, which its caller still holds"),
                    rule="param-mutation", path="src/Upgrade.ts", span={"line": 150}, impact=50,
                    help="copy `from` before mutating it")
-        oversized = dict(finding("P3", "this change touches 55 source files and 3021 lines of production code"),
-                         rule="pr-oversized", path="src/PathEstimate.ts", span={"line": 1}, impact=80,
+        oversized = dict(finding("P3", "this pull request touches 55 source files and 3021 lines of production code"),
+                         rule="pr-oversized", path="", span={"line": 0}, impact=80,
                          help="split the change into pull requests that each do one thing")
-        deleted = dict(finding("P2", "this change removes 5 tests"),
-                       rule="deleted-test", path="src/old.spec.ts", span={"line": 1}, impact=70,
-                       help="keep the tests, or delete them together with the behavior they cover")
+        deleted = dict(finding("P2", "this change removes 2 test(s): `a; b`, `c`"),
+                       rule="deleted-test", path="src/old.spec.ts", span={"line": 0}, impact=70,
+                       help="removing tests without removing the behavior they cover leaves regressions silent; keep them or delete them with the feature")
         data = dict(
             scan(hub, bug, oversized, deleted),
             moves=[{"patchId": "p1", "clearsIndices": [1]}],
@@ -278,9 +278,15 @@ class TestComment(unittest.TestCase):
         self.assertNotIn("\n\n", body)
         self.assertNotIn("·", body)
         self.assertNotIn("—", body)
-        self.assertIn("Keep the tests, or delete them together with the behavior they cover.", folded)
+        self.assertIn("Removing tests without removing the behavior they cover leaves regressions silent", folded)
         self.assertIn("Split the change into pull requests that each do one thing.", folded)
-        self.assertNotIn("PathEstimate.ts:1", body)
+        self.assertNotIn("Hub.ts:0", body)
+        self.assertNotIn("Hub.ts:1", body)
+        self.assertNotIn("old.spec.ts:0", body)
+        self.assertNotIn("old.spec.ts:1", body)
+        self.assertIn(">Hub.ts</a>", body)
+        self.assertIn(">old.spec.ts</a> (base)", body)
+        self.assertIn("files#diff-" + hashlib.sha256(b"src/Hub.ts").hexdigest() + '"', body)
 
     def test_hostile_expansion_stays_within_the_byte_budget(self):
         huge = "😀" * 20000

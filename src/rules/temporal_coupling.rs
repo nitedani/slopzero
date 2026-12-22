@@ -51,7 +51,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         );
         let mut finding = Finding::at_file(&RULE, a, message);
         finding.content = xxhash_rust::xxh3::xxh3_64(format!("{a}\n{b}").as_bytes());
-        let start = Span { start: 0, end: 0, line: 1, column: 1 };
+        let start = Span::default();
         finding.witness.push(Witness { path: b.clone(), span: start, note: "the other file".to_string() });
         for commit in commits.iter() {
             let note = format!("{} {}", &commit.sha[..commit.sha.len().min(7)], commit.subject);

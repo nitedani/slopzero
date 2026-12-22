@@ -74,21 +74,25 @@ class Sources:
         base = report.get("base") or ""
         self.base = f"{root}/{base}" if re.fullmatch("[0-9a-f]{40}", base) else None
         steps = first.get("trace") or first.get("witness") or ()
-        self.names = labels([f["path"] for f in report["findings"]] + [s["path"] for s in steps])
+        self.names = labels([p for p in ([f["path"] for f in report["findings"]] + [s["path"] for s in steps]) if p])
 
     def link(self, item, at_base=False):
+        path = item["path"]
+        if not path:
+            return ""
         # A deleted test can belong to a file that is gone from the head.
         removed = item.get("rule") == "deleted-test"
         use_base = removed or at_base
         blob = self.base if use_base else self.head
-        path = item["path"]
         line = item["span"]["line"]
         label = self.names[path]
         if len(label) > 60:
             label = label[:18] + "…" + label[-39:]
-        if type(line) is not int or not 0 < line <= 2**32 - 1:
-            return code(label)
-        label = f"{label}:{line}"
+        whole_file = line == 0
+        if not whole_file:
+            if type(line) is not int or not 0 < line <= 2**32 - 1:
+                return code(label)
+            label = f"{label}:{line}"
         if any(piece in ("", ".", "..") for piece in path.split("/")):
             return code(label)
         try:
@@ -100,10 +104,11 @@ class Sources:
         in_diff = self.pr_number is not None and (self.changed_files is None or path in self.changed_files)
         if in_diff:
             digest = hashlib.sha256(encoded).hexdigest()
-            side = "L" if use_base else "R"
-            url = f"https://github.com/{self.repo}/pull/{self.pr_number}/files#diff-{digest}{side}{line}"
+            suffix = "" if whole_file else f'{"L" if use_base else "R"}{line}'
+            url = f"https://github.com/{self.repo}/pull/{self.pr_number}/files#diff-{digest}{suffix}"
         elif blob:
-            url = f"{blob}/{urllib.parse.quote(encoded)}#L{line}"
+            suffix = "" if whole_file else f"#L{line}"
+            url = f"{blob}/{urllib.parse.quote(encoded)}{suffix}"
         else:
             return code(label)
         rule = item.get("rule", "")
@@ -129,7 +134,7 @@ def diagnosis(item):
         "Promise returned in function argument where a void return was expected."
     ):
         message = "The callback type allows a promise where `void` is expected."
-    elif "; " in message or help_text.rstrip(".").casefold() in message.casefold():
+    elif "; " in re.sub(r"`[^`]*`", "", message) or help_text.rstrip(".").casefold() in message.casefold():
         help_text = ""
     return sentence(message), sentence(help_text)
 
@@ -165,8 +170,6 @@ METRIC_RULES = frozenset({
     "time-in-test",
     "wall-clock-assertion",
 })
-
-PR_WIDE_RULES = frozenset({"pr-oversized"})
 
 
 def format_diff_block(patch, max_bytes=3200):
@@ -246,7 +249,9 @@ def evidence(item, details, sources):
         note = prose(excerpt(clean(step["note"]), 300))
         at_base = not item.get("trace") and "at base" in step["note"]
         if at_base or (step["path"], step["span"]["line"]) != (item["path"], item["span"]["line"]):
-            note = sources.link(step, at_base=at_base) + ": " + note
+            step_link = sources.link(step, at_base=at_base)
+            if step_link:
+                note = step_link + ": " + note
         used += len(note.encode()) + len("<br>")
         if used > 12000:
             notes.append("More evidence in the full report.")
@@ -263,10 +268,8 @@ def lead(item, sources, patch=None):
     meta = item["priority"]
     if item.get("status") == "worsened":
         meta += ", worsened"
-    if item.get("rule") in PR_WIDE_RULES:
-        where = meta
-    else:
-        where = f"{sources.link(item)} ({meta})"
+    link = sources.link(item)
+    where = f"{link} ({meta})" if link else meta
     result = f"<p><strong>{prose(title)}</strong><br>{where}</p>\n"
     details = message if title != message else ""
     if action and len(action) <= 180:
@@ -293,7 +296,7 @@ def grouped_rows(groups, sources, patches, room):
         message, action = diagnosis(item)
         key = item["rule"], message, action
         entry = group.get(key)
-        link = "" if item.get("rule") in PR_WIDE_RULES else sources.link(item)
+        link = sources.link(item)
         msg_html = prose(excerpt(message, 180))
         act_html = ("<br>" + prose(excerpt(action, 160))) if action else ""
         fix_html = ""

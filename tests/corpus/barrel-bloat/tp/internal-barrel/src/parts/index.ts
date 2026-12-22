@@ -1,5 +1,5 @@
-export { alpha } from './alpha'
 // ^ barrel-bloat
+export { alpha } from './alpha'
 export { bravo } from './bravo'
 export { charlie } from './charlie'
 export { delta } from './delta'

@@ -42,7 +42,6 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
     };
     let mut files = 0;
     let mut lines = 0;
-    let mut largest: Option<(usize, &RepoPath)> = None;
     for path in head.snapshot.paths().union(base.snapshot.paths()) {
         let (before, after) = (base.snapshot.text(path), head.snapshot.text(path));
         if before == after {
@@ -51,19 +50,14 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
         let Some(kind) = kind(path).filter(|k| *k != FileKind::Generated) else { continue };
         files += 1;
         if matches!(kind, FileKind::Source | FileKind::Config) {
-            let changed = changed_lines(before.map_or("", |t| t), after.map_or("", |t| t));
-            lines += changed;
-            if head.file(path).is_some() && largest.is_none_or(|(n, _)| changed > n) {
-                largest = Some((changed, path));
-            }
+            lines += changed_lines(before.map_or("", |t| t), after.map_or("", |t| t));
         }
     }
     if files <= MAX_FILES && lines <= MAX_LINES {
         return;
     }
-    let Some((_, path)) = largest.or_else(|| head.files.first().map(|f| (0, &f.path))) else { return };
     let message = format!("this pull request touches {files} source files and {lines} lines of production code");
-    let mut finding = Finding::at_file(&RULE, path, message);
+    let mut finding = Finding::at_change(&RULE, message);
     finding.measure = lines as u32;
     out.push(finding);
 }

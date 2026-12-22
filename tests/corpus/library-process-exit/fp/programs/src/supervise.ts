@@ -1,5 +1,5 @@
-import { fork } from 'node:child_process'
 // ^ unused-file
+import { fork } from 'node:child_process'
 
 export function supervise(script: string): void {
   const child = fork(script)

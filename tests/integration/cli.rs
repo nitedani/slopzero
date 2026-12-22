@@ -678,7 +678,14 @@ fn a_change_too_large_to_review_is_reported_once() {
     write(dir, "src/values.ts", &long);
     let (_, report) = json(dir, &["--diff", "main", "--only", "pr-oversized", "--fail-on", "none"]);
     assert_eq!(rules(&report), ["pr-oversized"], "{report}");
-    assert_eq!(report["findings"][0]["path"], "src/values.ts");
+    assert_eq!(report["findings"][0]["path"], "");
+    assert_eq!(report["findings"][0]["span"]["line"], 0);
+    let text_out = String::from_utf8(slopzero(dir, &["--diff", "main", "--only", "pr-oversized", "--fail-on", "none"]).stdout).unwrap();
+    assert!(!text_out.contains("--> "), "{text_out}");
+    assert!(!text_out.contains("values.ts:1"), "{text_out}");
+    let sarif_out = slopzero(dir, &["--diff", "main", "--only", "pr-oversized", "--format", "sarif", "--fail-on", "none"]);
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).unwrap();
+    assert_eq!(sarif["runs"][0]["results"][0]["locations"], serde_json::json!([]));
     fs::remove_file(dir.join("src/values.ts")).unwrap();
     for i in 0..101 {
         write(dir, &format!("src/part{i}.ts"), &format!("export const part = {i}\n"));

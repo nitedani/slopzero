@@ -47,8 +47,10 @@ fn view_data(report: &Report, data: &Value) -> Value {
     for (_, r) in report.listed() {
         let f = &r.finding;
         rules.entry(f.rule.rule().id).or_insert_with(|| f.rule.rule().summary);
-        paths.insert(f.path.as_str());
-        paths.extend(f.witness.iter().map(|w| w.path.as_str()));
+        if !f.path.as_str().is_empty() {
+            paths.insert(f.path.as_str());
+        }
+        paths.extend(f.witness.iter().map(|w| w.path.as_str()).filter(|p| !p.is_empty()));
         let mut intern_pool = |line: &str| -> usize {
             if let Some(&idx) = pool_index.get(line) {
                 return idx;
@@ -59,6 +61,9 @@ fn view_data(report: &Report, data: &Value) -> Value {
             idx
         };
         let mut extract = |path: &RepoPath, span: Span, intern_row: bool| -> (Value, [usize; 2], Value) {
+            if path.as_str().is_empty() || span.line == 0 {
+                return (Value::Null, [0, 0], Value::Null);
+            }
             let text = report.head.text(path).map_or("", |t| t.as_ref());
             let starts = lines
                 .entry(path.clone())
@@ -222,7 +227,12 @@ pub(super) fn render(report: &Report) -> String {
     out.push_str("<section id=\"problems\"><noscript>");
     if let Some((_, r)) = report.listed().min_by_key(|(i, _)| std::cmp::Reverse(report.impacts[*i])) {
         let f = &r.finding;
-        let _ = write!(out, "<h2>{}</h2><code>{}:{}:{}</code>", esc(&f.message), esc(f.path.as_str()), f.span.line, f.span.column);
+        let loc = super::fmt_loc(&f.path, f.span);
+        if loc.is_empty() {
+            let _ = write!(out, "<h2>{}</h2>", esc(&f.message));
+        } else {
+            let _ = write!(out, "<h2>{}</h2><code>{}</code>", esc(&f.message), esc(&loc));
+        }
         if let Some(input) = &f.evidence.input {
             let _ = write!(out, "<p>Input <code>{}</code></p>", esc(input));
         }

@@ -228,6 +228,26 @@ fn nonzero(counts: [usize; 4]) -> String {
     parts.join(", ")
 }
 
+fn fmt_loc(path: &RepoPath, span: Span) -> String {
+    if path.as_str().is_empty() {
+        String::new()
+    } else if span.line == 0 {
+        path.as_str().to_string()
+    } else {
+        format!("{}:{}:{}", path, span.line, span.column)
+    }
+}
+
+fn fmt_short_loc(path: &RepoPath, span: Span) -> String {
+    if path.as_str().is_empty() {
+        String::new()
+    } else if span.line == 0 {
+        path.as_str().to_string()
+    } else {
+        format!("{}:{}", path, span.line)
+    }
+}
+
 fn target_block(out: &mut String, report: &Report, groups: &[Vec<refactors::Entry>], t: usize, target: &RefactorTarget) {
     let (path, subject, lines, score) = (&target.path, &target.subject, target.lines, target.score);
     let _ = writeln!(out, "{} target  {path}  `{subject}`  {lines} line(s), impact {score}", target.priority.as_str());
@@ -235,9 +255,18 @@ fn target_block(out: &mut String, report: &Report, groups: &[Vec<refactors::Entr
     for &i in &target.causes {
         let r = &report.reported[i];
         let f = &r.finding;
-        let _ = writeln!(out, "   {:<width$}  :{}  {}{}", f.rule.name(), f.span.line, f.message, worsened(r));
+        if f.span.line > 0 {
+            let _ = writeln!(out, "   {:<width$}  :{}  {}{}", f.rule.name(), f.span.line, f.message, worsened(r));
+        } else {
+            let _ = writeln!(out, "   {:<width$}  {}{}", f.rule.name(), f.message, worsened(r));
+        }
         for w in &f.witness {
-            let _ = writeln!(out, "      = note: {}:{}:{}: {}", w.path, w.span.line, w.span.column, w.note);
+            let loc = fmt_loc(&w.path, w.span);
+            if loc.is_empty() {
+                let _ = writeln!(out, "      = note: {}", w.note);
+            } else {
+                let _ = writeln!(out, "      = note: {loc}: {}", w.note);
+            }
         }
         evidence::text(out, f, "      ");
     }
@@ -493,7 +522,12 @@ fn clusters_section(out: &mut String, report: &Report) {
         let _ = writeln!(out, "   {}: {}", cluster.relation.as_str(), counts.join(", "));
         for &i in &cluster.findings {
             let f = &report.reported[i].finding;
-            let _ = writeln!(out, "   = note: {}:{}: {}: {}", f.path, f.span.line, f.rule.name(), f.message);
+            let loc = fmt_short_loc(&f.path, f.span);
+            if loc.is_empty() {
+                let _ = writeln!(out, "   = note: {}: {}", f.rule.name(), f.message);
+            } else {
+                let _ = writeln!(out, "   = note: {loc}: {}: {}", f.rule.name(), f.message);
+            }
         }
         out.push('\n');
     }
@@ -521,12 +555,22 @@ fn declaration_name(program: &Program, decl: DeclId) -> (&str, &str) {
 fn finding(out: &mut String, report: &Report, r: &Reported) {
     let f = &r.finding;
     let _ = writeln!(out, "{}[{}]: {}{}", r.priority.as_str(), f.rule, f.message, worsened(r));
-    let _ = writeln!(out, "  --> {}:{}:{}", f.path, f.span.line, f.span.column);
-    if let Some(line) = report.head.text(&f.path).and_then(|t| t.lines().nth(f.span.line as usize - 1)) {
+    let loc = fmt_loc(&f.path, f.span);
+    if !loc.is_empty() {
+        let _ = writeln!(out, "  --> {loc}");
+    }
+    if f.span.line > 0
+        && let Some(line) = report.head.text(&f.path).and_then(|t| t.lines().nth(f.span.line as usize - 1))
+    {
         let _ = writeln!(out, "{:>5} | {}", f.span.line, line);
     }
     for w in &f.witness {
-        let _ = writeln!(out, "   = note: {}:{}:{}: {}", w.path, w.span.line, w.span.column, w.note);
+        let wloc = fmt_loc(&w.path, w.span);
+        if wloc.is_empty() {
+            let _ = writeln!(out, "   = note: {}", w.note);
+        } else {
+            let _ = writeln!(out, "   = note: {wloc}: {}", w.note);
+        }
     }
     evidence::text(out, f, "   ");
     let _ = writeln!(out, "   = help: {}\n", f.rule.rule().help);
@@ -1168,7 +1212,7 @@ fn sarif(report: &Report) -> Value {
                 "rank": r.priority.sarif_rank(),
                 "properties": properties,
                 "message": { "text": f.message },
-                "locations": [location(&f.path, f.span)],
+                "locations": if f.path.as_str().is_empty() { json!([]) } else { json!([location(&f.path, f.span)]) },
                 "relatedLocations": related,
                 "partialFingerprints": { "slopzero/v1": f.key().as_str() },
             });

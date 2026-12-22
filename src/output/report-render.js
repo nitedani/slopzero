@@ -263,7 +263,7 @@ const issueOps = {
       'fr',
       domOps.el('span', 'fr-label cut fr-title', title),
       domOps.el('span', 'mono sub cut fr-rule', f.rule),
-      domOps.el('span', 'mono loc nowrap', ':' + f.span.line),
+      f.span.line > 0 ? domOps.el('span', 'mono loc nowrap', ':' + f.span.line) : null,
       fixed ? domOps.el('span', 'fx', 'Fixed') : null,
       domOps.el('span', 'sub nowrap', f.priority),
       copyBtn,

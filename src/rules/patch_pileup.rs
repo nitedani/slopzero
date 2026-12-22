@@ -218,7 +218,7 @@ fn scarred_files(program: &Program, findings: &[Finding], reported: &BTreeSet<&R
         );
         let mut finding = Finding::at_file(&RULE, &facts.path, message);
         finding.measure = patches.len().max(1) as u32;
-        let start = Span { start: 0, end: 0, line: 1, column: 1 };
+        let start = Span::default();
         for commit in patches.iter() {
             let note = format!("{} {}", short(commit), commit.subject);
             finding.witness.push(Witness { path: facts.path.clone(), span: start, note });

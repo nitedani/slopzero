@@ -169,10 +169,14 @@ impl Finding {
         }
     }
 
-    /// A finding about a whole file, anchored at its first byte.
+    /// A finding about a whole file, with no line anchor (`line: 0, column: 0`).
     pub fn at_file(rule: &'static Rule, path: &RepoPath, message: String) -> Self {
-        let span = Span { start: 0, end: 0, line: 1, column: 1 };
-        Finding::new(rule, path, span, MODULE_ANCHOR, path.as_str(), message)
+        Finding::new(rule, path, Span::default(), MODULE_ANCHOR, path.as_str(), message)
+    }
+
+    /// A finding about the whole change (not one file or line), with an empty path and no line anchor.
+    pub fn at_change(rule: &'static Rule, message: String) -> Self {
+        Finding::new(rule, &RepoPath::new(""), Span::default(), MODULE_ANCHOR, rule.id, message)
     }
 
     /// The content, or `None` for a finding about its whole file, whose content is its path's hash.

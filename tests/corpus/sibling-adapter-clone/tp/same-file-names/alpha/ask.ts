@@ -1,5 +1,5 @@
-export function deliver(count: number) {
 // ^ sibling-adapter-clone
+export function deliver(count: number) {
     const total = count * 2;
     if (total > 5) return total + 1;
     const remainder = total % 3;

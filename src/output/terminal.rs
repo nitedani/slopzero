@@ -93,21 +93,21 @@ impl Terminal {
             self.row(PROOF, "    ", line)
         }
         for w in &finding.witness {
-            self.row(MUTED, "    │ ", &format!("{}:{}:{}  {}", w.path, w.span.line, w.span.column, w.note));
+            let loc = super::fmt_loc(&w.path, w.span);
+            let detail = if loc.is_empty() { w.note.clone() } else { format!("{loc}  {}", w.note) };
+            self.row(MUTED, "    │ ", &detail);
         }
     }
 
     fn finding(&mut self, report: &Report, r: &Reported) {
         let f = &r.finding;
         self.out.push('\n');
-        self.styled(
-            tone(r.priority),
-            &format!("{}[{}]  ", r.priority.as_str(), f.rule),
-            INK,
-            &format!("{}:{}:{}", f.path, f.span.line, f.span.column),
-        );
+        let loc = super::fmt_loc(&f.path, f.span);
+        self.styled(tone(r.priority), &format!("{}[{}]  ", r.priority.as_str(), f.rule), INK, &loc);
         self.row("", "    ", &format!("{}{}", f.message, worsened(r)));
-        if let Some(line) = report.head.text(&f.path).and_then(|t| t.lines().nth(f.span.line as usize - 1)) {
+        if f.span.line > 0
+            && let Some(line) = report.head.text(&f.path).and_then(|t| t.lines().nth(f.span.line as usize - 1))
+        {
             self.styled(MUTED, "    │ ", INK, &line.trim().replace('\t', "  "));
         }
         self.evidence(f);
@@ -165,7 +165,9 @@ impl Terminal {
             );
             for &i in &cluster.findings {
                 let f = &report.reported[i].finding;
-                self.row(INK, &format!("      │ {}:{}  ", f.path, f.span.line), &format!("{}  {}", f.rule, f.message));
+                let loc = super::fmt_short_loc(&f.path, f.span);
+                let prefix = if loc.is_empty() { "      │ ".to_string() } else { format!("      │ {loc}  ") };
+                self.row(INK, &prefix, &format!("{}  {}", f.rule, f.message));
             }
         }
     }
@@ -187,7 +189,8 @@ impl Terminal {
             for &i in &target.causes {
                 let r = &report.reported[i];
                 let f = &r.finding;
-                self.row(INK, &format!("    {}:{}  ", f.rule, f.span.line), &format!("{}{}", f.message, worsened(r)));
+                let prefix = if f.span.line > 0 { format!("    {}:{}  ", f.rule, f.span.line) } else { format!("    {}  ", f.rule) };
+                self.row(INK, &prefix, &format!("{}{}", f.message, worsened(r)));
                 self.evidence(f);
             }
             if inside > 0 {

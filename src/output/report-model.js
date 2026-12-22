@@ -130,7 +130,8 @@ export const textOps = {
     return textOps.capitalize(textOps.clip(note.replaceAll('`', ''), 32));
   },
   formatLoc(item) {
-    return item.path + ':' + item.span.line + ':' + item.span.column;
+    if (!item.path) return 'Pull request';
+    return item.span.line > 0 ? item.path + ':' + item.span.line + ':' + item.span.column : item.path;
   },
   appendTraceLines(lines, label, steps, input) {
     if (!steps?.length && input == null) return;
@@ -328,7 +329,7 @@ export const modelOps = {
     const ensure = path => {
       let g = byPath.get(path);
       if (!g) {
-        g = { path, displayPath: shortPath(path), patch: null, patchIdx: -1, findings: [], priority: 'P4', topImpact: 0, lenses: new Set() };
+        g = { path, displayPath: path ? shortPath(path) : 'Pull request', patch: null, patchIdx: -1, findings: [], priority: 'P4', topImpact: 0, lenses: new Set() };
         byPath.set(path, g);
       }
       return g;
@@ -442,13 +443,17 @@ export const modelOps = {
       }
       return out;
     }
-    const out = [{
-      label: textOps.siteLabel(f),
-      loc: model.shortPath(f.path) + ':' + f.span.line,
-      lines: modelOps.contextLines(f._win, f.span.line, f.source),
-    }];
+    const out = [];
+    if (f.path && f.span.line > 0) {
+      out.push({
+        label: textOps.siteLabel(f),
+        loc: model.shortPath(f.path) + ':' + f.span.line,
+        lines: modelOps.contextLines(f._win, f.span.line, f.source),
+      });
+    }
     const seen = new Set([f.path + ':' + f.span.line]);
     for (const w of (f.witness ?? []).slice(0, 3)) {
+      if (!w.path || !w.span.line) continue;
       const key = w.path + ':' + w.span.line;
       if (seen.has(key)) continue;
       seen.add(key);
