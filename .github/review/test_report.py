@@ -559,3 +559,65 @@ class TestComment(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_REPOSITORY=REPO):
             report.publish(wf_event, packet, api, target_number=42)
         self.assertEqual(calls, [])
+
+    def test_polish_shared_priority_plural_surface_growth_and_missing_run(self):
+        lead_item = dict(
+            finding("P2", "lead bug in handler"),
+            rule="param-mutation",
+            path="src/lead.ts",
+            span={"line": 10},
+            impact=500,
+        )
+        p2_more = [
+            dict(
+                finding("P2", f"issue number {i}"),
+                rule="any-type",
+                path=f"src/f{i}.ts",
+                span={"line": i + 1},
+                impact=100 - i,
+            )
+            for i in range(4)
+        ]
+        one_deleted = dict(
+            finding("P3", "this change removes 1 test(s): `initial window`"),
+            rule="deleted-test",
+            path="src/one.spec.ts",
+            span={"line": 10},
+            impact=50,
+            help="restore the test if the behavior still exists",
+        )
+        five_deleted = dict(
+            finding("P3", "this change removes 5 test(s): `a`, `b`, `c`, `d`, `e`"),
+            rule="deleted-test",
+            path="src/five.spec.ts",
+            span={"line": 20},
+            impact=40,
+            help="restore the tests if the behavior still exists",
+        )
+        surface = dict(
+            finding("P3", "`WireMux` gains 4 members in this change: dataWaits, lastSentAt, bind, endTask"),
+            rule="surface-growth",
+            path="src/WireMux.ts",
+            span={"line": 37},
+            impact=30,
+        )
+        body = report.comment(
+            scan(lead_item, *p2_more, one_deleted, five_deleted, surface),
+            REPO,
+            None,
+            pr_number=17,
+        )
+        self.assertIn("<strong>P2 (4 more)</strong>", body)
+        self.assertIn("<strong>P3 (3)</strong>", body)
+        self.assertIn("This change removes 1 test:", body)
+        self.assertIn("This change removes 5 tests:", body)
+        self.assertNotIn("test(s)", body)
+        for member in ("dataWaits", "lastSentAt", "bind", "endTask"):
+            self.assertIn(f"<code>{member}</code>", body)
+        self.assertNotIn("Full report", body)
+        self.assertNotIn("actions/runs/", body)
+
+        clean_no_run = report.comment(scan(), REPO, "")
+        self.assertIn("No new or worsened findings", clean_no_run)
+        self.assertNotIn("actions/runs/", clean_no_run)
+        self.assertNotIn("Full report", clean_no_run)

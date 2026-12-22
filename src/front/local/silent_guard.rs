@@ -38,6 +38,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             || in_boundary(cx, node.id())
             || in_event_handler(cx, node.id())
             || is_ui_or_ref_void_guard(cx, node.id(), statement)
+            || is_optional_tail_after_work(cx, node.id(), statement)
         {
             continue;
         }
@@ -334,6 +335,58 @@ fn is_ui_or_ref_void_guard(cx: &Cx, node: NodeId, statement: &IfStatement) -> bo
         }
     }
     false
+}
+
+/// An optional-tail early return (`if (!body) return`) after the function has already performed
+/// meaningful work (side-effecting calls, writes, or awaits) is not a top-of-function silent bail-out.
+fn is_optional_tail_after_work(cx: &Cx, node: NodeId, statement: &IfStatement) -> bool {
+    if !is_bare_void_return(&statement.consequent) {
+        return false;
+    }
+    let Some(function) = cx.enclosing_function(node) else { return false };
+    let body_stmts: Option<&[Statement]> = match cx.semantic.nodes().kind(function) {
+        AstKind::Function(f) => f.body.as_ref().map(|b| b.statements.as_slice()),
+        AstKind::ArrowFunctionExpression(f) => match &f.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) => Some(b.statements.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(stmts) = body_stmts else { return false };
+    stmts.iter().take_while(|s| s.span().end <= statement.span.start).any(|s| statement_does_work(cx, s))
+}
+
+fn statement_does_work(cx: &Cx, stmt: &Statement) -> bool {
+    match stmt {
+        Statement::ExpressionStatement(e) => expr_does_work(cx, &e.expression),
+        Statement::VariableDeclaration(v) => v.declarations.iter().any(|d| d.init.as_ref().is_some_and(|i| expr_does_work(cx, i))),
+        Statement::IfStatement(i) => {
+            statement_does_work(cx, &i.consequent) || i.alternate.as_ref().is_some_and(|a| statement_does_work(cx, a))
+        }
+        Statement::BlockStatement(b) => b.body.iter().any(|s| statement_does_work(cx, s)),
+        Statement::ForStatement(_)
+        | Statement::ForInStatement(_)
+        | Statement::ForOfStatement(_)
+        | Statement::WhileStatement(_)
+        | Statement::DoWhileStatement(_)
+        | Statement::TryStatement(_)
+        | Statement::SwitchStatement(_) => true,
+        _ => false,
+    }
+}
+
+fn expr_does_work(cx: &Cx, expr: &Expression) -> bool {
+    cx.in_span(expr.span()).any(|n| {
+        matches!(
+            n.kind(),
+            AstKind::CallExpression(_)
+                | AstKind::NewExpression(_)
+                | AstKind::AssignmentExpression(_)
+                | AstKind::UpdateExpression(_)
+                | AstKind::AwaitExpression(_)
+                | AstKind::YieldExpression(_)
+        )
+    })
 }
 
 fn is_bare_void_return(statement: &Statement) -> bool {

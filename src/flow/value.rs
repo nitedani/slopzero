@@ -9,6 +9,7 @@ mod shape;
 
 use super::interp::{self, Cx, Domain, State, Target};
 use super::numeric::{self, Arith, NONE, Num};
+use super::observe;
 use super::presence::{Presence, Producer};
 use super::representation::{self, Parser};
 use super::text::{self, Host, SplitRead, Text};
@@ -1701,6 +1702,11 @@ impl<'p> ValueDomain<'p> {
             {
                 return;
             }
+            if self.guarded_by_helper(cx, at, base, v.presence)
+                || (v.presence.source == Producer::Field && self.supplied_by_entry_point(cx, base))
+            {
+                return;
+            }
             let source = match v.presence.source {
                 Producer::Getter => "the getter can return without a value",
                 Producer::Field => "this field can be absent",
@@ -1734,6 +1740,105 @@ impl<'p> ValueDomain<'p> {
     fn narrowed_receiver(&self, cx: &Cx, span: Span, base: Local) -> bool {
         let Some(name) = cx.body.locals[base as usize].name else { return false };
         oracle(cx, Span { end: span.start + cx.atom(name).len() as u32, ..span }).is_some_and(|t| !t.nullable())
+    }
+
+    /// A dominating guard on a helper's return (`const card = parseRunCard(x); if (!card) return;`)
+    /// rules out nullish `x` whenever `parseRunCard` always returns nullish/falsy (or throws) on a
+    /// nullish argument.
+    fn guarded_by_helper(&self, cx: &Cx, at: u32, base: Local, presence: Presence) -> bool {
+        let base_root = observe::root(cx, base);
+        let is_nullish_const = |l: Local| matches!(observe::def_op(cx, l), Some(Op::Const { value: Const::Null | Const::Undefined, .. }));
+        for g in observe::guards(cx, at) {
+            let truthy_guard = matches!(*g.test, Test::Truthy) && g.holds;
+            let non_nullish_guard = truthy_guard
+                || (matches!(*g.test, Test::Nullish) && !g.holds)
+                || match *g.test {
+                    Test::Eq { other, .. } => {
+                        if g.holds {
+                            !is_nullish_const(other) && matches!(observe::def_op(cx, other), Some(Op::Const { .. }))
+                        } else {
+                            is_nullish_const(other)
+                        }
+                    }
+                    _ => false,
+                };
+            if !non_nullish_guard {
+                continue;
+            }
+            let guard_root = observe::root(cx, g.on);
+            let Some(call_at) = cx.defs[guard_root as usize] else { continue };
+            let Op::Call { args, .. } = &cx.body.ops[call_at as usize] else { continue };
+            let Some(param_idx) = args.iter().position(|a| !a.spread && observe::root(cx, a.value) == base_root) else {
+                continue;
+            };
+            // Reject if `base_root` is reassigned between the helper call and the dereference.
+            let reassigned_after_call = cx.body.ops.iter().enumerate().any(|(i, op)| {
+                op.defines() == Some(base_root)
+                    && cx.body.spans[i].start >= cx.body.spans[call_at as usize].start
+                    && cx.body.spans[i].start <= cx.body.spans[at as usize].start
+            });
+            if reassigned_after_call {
+                continue;
+            }
+            let observe::ResolvedTarget::Function(callee_id) = observe::target(cx, call_at) else { continue };
+            if returns_nullish_on_nullish_param(
+                cx.program,
+                callee_id,
+                param_idx as Local,
+                presence.may_be_null(),
+                presence.may_be_undefined(),
+                truthy_guard,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A nullable parameter field (`ctx.headers`) is non-nullish when every closed caller, or every
+    /// `renderPage` entry point in the same Vike app, supplies it with a non-nullish value.
+    fn supplied_by_entry_point(&self, cx: &Cx, base: Local) -> bool {
+        let Some(def_at) = cx.defs[observe::root(cx, base) as usize] else { return false };
+        let Op::Load { base: obj, key: Key::Static(field_atom), .. } = cx.body.ops[def_at as usize] else {
+            return false;
+        };
+        let field = cx.atom(field_atom);
+        let param_root = observe::root(cx, obj);
+        if usize::from(cx.body.params) <= param_root as usize {
+            return false;
+        }
+        let program = cx.program;
+        // Closed helper: every caller passes an object literal / local object with non-nullish `field`.
+        if program.frontier.closed[cx.id] && !program.demand.callers[cx.id].is_empty() {
+            let all_supplied = program.demand.callers[cx.id].iter().all(|&(caller_id, call_idx)| {
+                let Some(caller_cx) = Cx::new(program, &program.summaries, caller_id) else { return false };
+                let call_span = caller_cx.function.calls[call_idx].span;
+                caller_cx.body.ops.iter().enumerate().any(|(i, op)| {
+                    if caller_cx.body.spans[i] != call_span {
+                        return false;
+                    }
+                    let Op::Call { args, .. } = op else { return false };
+                    let Some(arg) = args.get(param_root as usize).filter(|a| !a.spread) else { return false };
+                    object_has_non_nullish_field(&caller_cx, arg.value, field)
+                })
+            });
+            if all_supplied {
+                return true;
+            }
+        }
+        // Vike server hook (`+onRenderHtml.*`, `+onBeforeRender.*`, `+data.*`): `pageContext.headers`
+        // is non-null whenever every `renderPage(init)` in the same app supplies `headersOriginal`.
+        if field == "headers" {
+            let path = cx.facts.path.as_str();
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            if file_name.starts_with("+onRenderHtml.") || file_name.starts_with("+onBeforeRender.") || file_name.starts_with("+data.") {
+                let app_root = path.split_once("/renderer/").or_else(|| path.split_once("/pages/")).map_or("", |(prefix, _)| prefix);
+                if !app_root.is_empty() && vike_app_supplies_headers(program, app_root) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The built-in assertion has no body in a source-only snapshot. An intervening
@@ -3288,4 +3393,180 @@ fn function(program: &Program, infos: &[FileInfo], id: FunctionId) -> (Vec<FlowF
     domain.branch_checks(&cx);
     shape::check(&mut domain, &cx);
     (domain.found.into_values().collect(), domain.mutations)
+}
+
+/// Whether `callee_id` always returns nullish/falsy (or throws) whenever parameter `param` receives
+/// any nullish value allowed by `(may_null, may_undef)`.
+fn returns_nullish_on_nullish_param(
+    program: &Program,
+    callee_id: FunctionId,
+    param: Local,
+    may_null: bool,
+    may_undef: bool,
+    truthy_guard: bool,
+) -> bool {
+    let Some(callee) = Cx::new(program, &program.summaries, callee_id) else { return false };
+    if callee.body.opaque || callee.body.blocks.is_empty() || usize::from(callee.body.params) <= param as usize {
+        return false;
+    }
+    let check_kind = |is_null: bool| -> bool {
+        let mut states: Vec<Option<BTreeSet<Local>>> = vec![None; callee.body.blocks.len()];
+        states[0] = Some(BTreeSet::from([param]));
+        let mut work = vec![0usize];
+        let mut visits = 0usize;
+        while let Some(b) = work.pop() {
+            visits += 1;
+            if visits > callee.body.blocks.len() * 8 + 32 {
+                return false;
+            }
+            let Some(mut nullish) = states[b].clone() else { continue };
+            for (_, op) in callee.body.block_ops(b as u32) {
+                match op {
+                    Op::Copy { to, from } | Op::Assert { to, from, .. } => {
+                        if nullish.contains(from) {
+                            nullish.insert(*to);
+                        } else {
+                            nullish.remove(to);
+                        }
+                    }
+                    _ => {
+                        if let Some(to) = op.defines() {
+                            nullish.remove(&to);
+                        }
+                    }
+                }
+            }
+            match &callee.body.blocks[b].term {
+                Term::Return(None) | Term::Throw(_) | Term::Unreachable => {}
+                Term::Return(Some(ret)) => {
+                    let returns_falsy = nullish.contains(ret)
+                        || match observe::def_op(&callee, *ret) {
+                            Some(Op::Const { value: Const::Null | Const::Undefined, .. }) => true,
+                            Some(Op::Const { value: Const::Bool(false), .. }) if truthy_guard => true,
+                            Some(Op::Const { value: Const::Number(n), .. }) if truthy_guard && *n == 0.0 => true,
+                            Some(Op::Const { value: Const::String(a), .. }) if truthy_guard && callee.atom(*a).is_empty() => true,
+                            _ => false,
+                        };
+                    if !returns_falsy {
+                        return false;
+                    }
+                }
+                Term::Goto(next) => {
+                    if merge_nullish_state(&mut states, *next as usize, &nullish) {
+                        work.push(*next as usize);
+                    }
+                }
+                Term::Branch { on, test, then, otherwise } => {
+                    let (go_then, go_else) = if nullish.contains(on) {
+                        match test {
+                            Test::Truthy => (false, true),
+                            Test::Nullish => (true, false),
+                            Test::TypeOf(ty) => {
+                                let name = callee.atom(*ty);
+                                let matches_ty = if is_null { name == "object" } else { name == "undefined" };
+                                (matches_ty, !matches_ty)
+                            }
+                            Test::Eq { other, strict } => match observe::def_op(&callee, *other) {
+                                Some(Op::Const { value: Const::Null, .. }) => {
+                                    let eq = is_null || !strict;
+                                    (eq, !eq)
+                                }
+                                Some(Op::Const { value: Const::Undefined, .. }) => {
+                                    let eq = !is_null || !strict;
+                                    (eq, !eq)
+                                }
+                                Some(Op::Const { .. }) => (false, true),
+                                _ => (true, true),
+                            },
+                            _ => (true, true),
+                        }
+                    } else {
+                        (true, true)
+                    };
+                    if go_then && merge_nullish_state(&mut states, *then as usize, &nullish) {
+                        work.push(*then as usize);
+                    }
+                    if go_else && merge_nullish_state(&mut states, *otherwise as usize, &nullish) {
+                        work.push(*otherwise as usize);
+                    }
+                }
+            }
+        }
+        true
+    };
+    (!may_null || check_kind(true)) && (!may_undef || check_kind(false))
+}
+
+fn merge_nullish_state(states: &mut [Option<BTreeSet<Local>>], block: usize, incoming: &BTreeSet<Local>) -> bool {
+    match &mut states[block] {
+        slot @ None => {
+            *slot = Some(incoming.clone());
+            true
+        }
+        Some(existing) => {
+            let before = existing.len();
+            existing.retain(|l| incoming.contains(l));
+            existing.len() != before
+        }
+    }
+}
+
+/// Whether local `obj` is a freshly allocated object literal in `cx` with a non-nullish store to `field`.
+fn object_has_non_nullish_field(cx: &Cx, obj: Local, field: &str) -> bool {
+    let root = observe::root(cx, obj);
+    let Some(alloc_at) = cx.defs[root as usize] else { return false };
+    if !matches!(cx.body.ops[alloc_at as usize], Op::Alloc { kind: AllocKind::Object, .. }) {
+        return false;
+    }
+    let mut found = false;
+    for op in &cx.body.ops {
+        if let Op::Store { base, key: Key::Static(k), from } = op
+            && observe::root(cx, *base) == root
+            && cx.atom(*k) == field
+        {
+            if matches!(observe::def_op(cx, *from), Some(Op::Const { value: Const::Null | Const::Undefined, .. })) {
+                return false;
+            }
+            if let Some(def_at) = cx.defs[observe::root(cx, *from) as usize]
+                && oracle(cx, cx.body.spans[def_at as usize]).is_some_and(OracleType::nullable)
+            {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+/// Whether a Vike app directory supplies `headersOriginal` (or `headers`) on every `renderPage(...)` call
+/// and does not enable prerendering.
+fn vike_app_supplies_headers(program: &Program, app_root: &str) -> bool {
+    let prefix = format!("{app_root}/");
+    let mut found_call = false;
+    for (file_idx, facts) in program.files.iter().enumerate() {
+        if !facts.path.as_str().starts_with(&prefix) {
+            continue;
+        }
+        if program.snapshot.text(&facts.path).is_some_and(|t| t.contains("prerender: true") || t.contains("prerender:true")) {
+            return false;
+        }
+        let first_fn = program.functions_of(file_idx).start;
+        for fn_offset in 0..facts.functions.len() {
+            let Some(caller_cx) = Cx::new(program, &program.summaries, first_fn + fn_offset) else { continue };
+            for (at, op) in caller_cx.body.ops.iter().enumerate() {
+                let Op::Call { args, .. } = op else { continue };
+                if observe::callee_name(&caller_cx, at as u32) != Some("renderPage") {
+                    continue;
+                }
+                let Some(arg) = args.first().filter(|a| !a.spread) else { return false };
+                if !object_has_non_nullish_field(&caller_cx, arg.value, "headersOriginal")
+                    && !object_has_non_nullish_field(&caller_cx, arg.value, "headers")
+                {
+                    return false;
+                }
+                found_call = true;
+            }
+        }
+    }
+    found_call
 }

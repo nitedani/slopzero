@@ -1827,7 +1827,7 @@ mod participants {
     use tsrs_ast::{
         Kind as K, Node, SourceFile, SymbolFlags, get_containing_function, get_source_file_of_node, is_function_like_declaration,
     };
-    use tsrs_checker::{Checker, TypeFlags};
+    use tsrs_checker::{Checker, SignatureKind, TypeFlags};
     use tsrs_compiler::{Context, ProgramOptions};
     use tsrs_core::{CompilerOptions, JsxEmit, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate, tspath};
     use tsrs_vfs::{FS, bundled, vfstest};
@@ -3178,6 +3178,28 @@ mod participants {
             None
         }
 
+        /// Whether `arg` (resolved to `callee`) has callable or Promise-resolver provenance, rather
+        /// than being an ordinary data value (build config, version string, etc.).
+        fn is_callable_or_resolver(&mut self, arg: Expr, callee: Expr) -> bool {
+            if self.function(callee).is_some() {
+                return true;
+            }
+            let ty = self.checker.get_type_at_location(arg);
+            if !self.checker.get_signatures_of_type(ty, SignatureKind::Call).is_empty() {
+                return true;
+            }
+            // `new Promise((resolve, reject) => { queue.push(resolve) })` even without lib.es2015.
+            if callee.kind() == K::Parameter
+                && let Some(exec) = get_containing_function(callee)
+                && let Some(parent) = exec.parent()
+                && parent.kind() == K::NewExpression
+                && name(parent.as_new_expression().expression) == Some("Promise")
+            {
+                return true;
+            }
+            false
+        }
+
         // Match a collection of continuations, including a drain in a nested success handler.
         fn waiters(&mut self, aliases: &HashSet<Expr>, uses: &mut BTreeSet<Participant>, conclusions: &mut BTreeSet<String>) -> bool {
             let mut missing = false;
@@ -3203,7 +3225,9 @@ mod participants {
                 };
                 let callee = self.resolve(arg);
                 if method == "push" {
-                    queued.entry(field).or_default().push(call);
+                    if self.is_callable_or_resolver(arg, callee) {
+                        queued.entry(field).or_default().push(call);
+                    }
                 } else if let Some(callback) = self.function(callee)
                     && let Some(param) = callback.parameters().first()
                     && self.calls.iter().any(|&(invoke, callee)| callee == *param && get_containing_function(invoke) == Some(callback))

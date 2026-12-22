@@ -29,11 +29,14 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     let mut importers: Vec<BTreeSet<FileId>> = vec![BTreeSet::new(); program.files.len()];
     let mut imported: Vec<BTreeSet<FileId>> = vec![BTreeSet::new(); program.files.len()];
     for (file, targets) in imported.iter_mut().enumerate() {
+        let is_test = program.files[file].kind == FileKind::Test;
         for (_, target, kind) in program.imports.of(file) {
             if target == file || !matches!(kind, EdgeKind::Load | EdgeKind::Dynamic) {
                 continue;
             }
-            importers[target].insert(file);
+            if !is_test {
+                importers[target].insert(file);
+            }
             targets.insert(target);
         }
     }

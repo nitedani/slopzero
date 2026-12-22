@@ -101,14 +101,29 @@ pub enum DeadRef {
     OtherBranch,
 }
 
+/// Escape raw U+00B7 (`·`) and U+2014 (`—`) in regex witness snippets as `\u00B7`/`\u2014`.
+pub(crate) fn escape_display_punctuation(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{00B7}' => out.push_str("\\u00B7"),
+            '\u{2014}' => out.push_str("\\u2014"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 impl fmt::Display for Defect {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Defect::EmptyClass => write!(f, "`[]` matches no character, so the branch holding it never matches"),
             Defect::DeadBackref { text, reason: DeadRef::Missing(groups) } => {
+                let text = escape_display_punctuation(text);
                 write!(f, "`{text}` refers to a group the pattern does not have (it has {groups})")
             }
             Defect::DeadBackref { text, reason } => {
+                let text = escape_display_punctuation(text);
                 let place = match reason {
                     DeadRef::Forward => "comes before the group it refers to",
                     DeadRef::Enclosing => "is inside the group it refers to",
@@ -117,15 +132,19 @@ impl fmt::Display for Defect {
                 write!(f, "`{text}` {place}, so it always matches the empty string")
             }
             Defect::SplitSurrogate { class } => {
+                let class = escape_display_punctuation(class);
                 write!(f, "`{class}` matches each half of a surrogate pair on its own: without the `u` flag a class reads code units")
             }
             Defect::CombiningMark { class } => {
+                let class = escape_display_punctuation(class);
                 write!(f, "`{class}` matches a letter and its combining mark one at a time, never the character they make together")
             }
             Defect::DeadAnchor { text, anchor: '$' } => {
+                let text = escape_display_punctuation(text);
                 write!(f, "`{text}`: nothing can follow the end of the input, so this branch never matches; escape the `$` as `\\$`")
             }
             Defect::DeadAnchor { text, .. } => {
+                let text = escape_display_punctuation(text);
                 write!(
                     f,
                     "`{text}`: the start of the input cannot come after a character, so this branch never matches; escape the `^` as `\\^`"
@@ -691,4 +710,22 @@ fn surrogates(c: u32) -> Option<(u32, u32)> {
 /// A mark, joiner or selector that combines with the character before it into one.
 fn is_combining(c: u32) -> bool {
     matches!(c, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200D | 0x20D0..=0x20FF | 0xFE0F | 0xFE20..=0xFE2F | 0x1F3FB..=0x1F3FF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defect_display_escapes_middle_dot_and_em_dash() {
+        let parsed = parse("[·—😀]", Flags::default()).expect("valid pattern");
+        assert!(!parsed.defects.is_empty());
+        for defect in &parsed.defects {
+            let rendered = defect.to_string();
+            assert!(!rendered.contains('\u{00B7}'), "raw middle dot in {rendered}");
+            assert!(!rendered.contains('\u{2014}'), "raw em dash in {rendered}");
+            assert!(rendered.contains("\\u00B7"), "expected escaped middle dot in {rendered}");
+            assert!(rendered.contains("\\u2014"), "expected escaped em dash in {rendered}");
+        }
+    }
 }

@@ -35,27 +35,53 @@ const COVERAGE_DIRECTIVES: &[&str] = &["v8 ignore", "c8 ignore", "istanbul ignor
 const FALLBACKS: &[&str] = &["??", "||", "?.", "catch"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for (comment, body) in cx.prose() {
+    let comments: Vec<(Comment, String)> = cx.prose().map(|(c, b)| (c.clone(), b.to_string())).collect();
+    for (idx, (comment, body)) in comments.iter().enumerate() {
         let lower = body.to_lowercase();
         if COVERAGE_DIRECTIVES.iter().any(|d| lower.trim_start().starts_with(d)) {
             continue;
         }
         let Some(phrase) = PHRASES.iter().find(|p| has_phrase(&lower, p)) else { continue };
-        if guards(cx, comment) && !states_reason(&lower, phrase) {
+        let block = comment_block(cx.text(), &comments, idx);
+        if guards(cx, comment) && !states_reason(&block.to_lowercase(), phrase) {
             let message = format!("this comment excuses a guard as `{phrase}`");
             out.push(cx.comment_finding(&RULE, comment, message));
         }
     }
 }
 
-/// `defensive: a glob can match a dangling symlink`: the word is a label, and a clause that names the case follows it.
+/// Concatenate adjacent comment lines separated only by whitespace/single newline so multi-line
+/// rationales are inspected as one block.
+fn comment_block(text: &str, comments: &[(Comment, String)], idx: usize) -> String {
+    let mut start = idx;
+    while start > 0 && adjacent_comments(text, &comments[start - 1].0, &comments[start].0) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < comments.len() && adjacent_comments(text, &comments[end].0, &comments[end + 1].0) {
+        end += 1;
+    }
+    comments[start..=end].iter().map(|(_, b)| b.trim()).collect::<Vec<_>>().join(" ")
+}
+
+fn adjacent_comments(text: &str, a: &Comment, b: &Comment) -> bool {
+    let Some(between) = text.get(a.span.end as usize..b.span.start as usize) else { return false };
+    between.bytes().all(|c| c.is_ascii_whitespace()) && between.bytes().filter(|&c| c == b'\n').count() <= 1
+}
+
+/// `defensive: a glob can match a dangling symlink` or `defensive \`isFile\`: glob can match ...`:
+/// the word is a label (optionally followed by a short subject) and a concrete rationale follows it.
 fn states_reason(lower: &str, phrase: &str) -> bool {
     if !phrase.starts_with("defensive") {
         return false;
     }
     lower.match_indices(phrase).any(|(i, _)| {
         let after = lower[i + phrase.len()..].trim_start();
-        after.starts_with([':', '-', '—', ',', ';', '(']) && after.split_whitespace().skip(1).count() >= 3
+        let Some(sep_pos) = after.find([':', '-', '—', ',', ';', '(']) else { return false };
+        let subject = after[..sep_pos].trim();
+        let subject_words = subject.split_whitespace().count();
+        let rationale = after[sep_pos + after[sep_pos..].chars().next().map_or(1, char::len_utf8)..].trim();
+        subject_words <= 4 && rationale.split_whitespace().count() >= 3
     })
 }
 

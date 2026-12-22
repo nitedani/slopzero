@@ -60,6 +60,29 @@ fn is_benign_query_write_target(text: &str) -> bool {
         || matches!(lower.as_str(), "cache" | "memo" | "visited" | "seen" | "visiting" | "walked" | "stack" | "globalobject" | "push()")
 }
 
+/// Direct container mutations on a function's own fresh rest-parameter array (`...args`, e.g.
+/// `args[2] = true` or `args.push(...)`) do not mutate any caller object; writes through elements
+/// (`args[0].foo = 1`) still do.
+fn is_rest_container_write(function: &Function, target: &str) -> bool {
+    let target = target.trim();
+    function.params.iter().filter(|p| p.rest).filter_map(|p| p.name.as_deref()).any(|name| {
+        if target == name {
+            return true;
+        }
+        if let Some(rest) = target.strip_prefix(name) {
+            if let Some(after_open) = rest.strip_prefix('[') {
+                // Only `args[idx]`, never `args[0].prop` or `args[0][k]`.
+                return after_open.find(']').is_some_and(|close| close + 1 == after_open.len());
+            }
+            if let Some(member) = rest.strip_prefix('.') {
+                let prop = member.split('(').next().unwrap_or(member);
+                return matches!(prop, "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "length");
+            }
+        }
+        false
+    })
+}
+
 /// The first change the function makes to state it does not own, outside a lazy cache filling
 /// itself: its own writes, then what its summary proves it changes of its parameters and `this`
 /// through the functions it calls.
@@ -69,6 +92,7 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
     let text = program.snapshot.text(&facts.path).map_or("", AsRef::as_ref);
     if let Some(own) = nonlocal_writes(&program.files, &program.calls, id).into_iter().find(|w| {
         !is_benign_query_write_target(&w.text)
+            && !is_rest_container_write(function, &w.text)
             && !is_epoch_cache_revalidation(text, function.span, w.span)
             && !is_lazy_init_write(text, function.span, w.span, &w.text)
     }) {
@@ -95,6 +119,12 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
             let name = function.params.get(i).and_then(|p| p.name.as_deref()).unwrap_or("a parameter");
             if is_benign_query_write_target(name) {
                 continue;
+            }
+            if function.params.get(i).is_some_and(|p| p.rest) {
+                let lhs = text.get(span.start as usize..span.end as usize).and_then(|src| src.split('=').next()).map_or("", str::trim);
+                if is_rest_container_write(function, lhs) {
+                    continue;
+                }
             }
             found.push((span, format!("its parameter `{name}`")));
         }

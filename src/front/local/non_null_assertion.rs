@@ -2,8 +2,8 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::ast::{
-    ArrayExpressionElement, AssignmentOperator, ComputedMemberExpression, Expression, ForStatementInit, ForStatementLeft,
-    IdentifierReference, Statement, TSType, TSTypeName,
+    ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, ComputedMemberExpression, Expression, ForStatementInit,
+    ForStatementLeft, IdentifierReference, Statement, TSType, TSTypeName,
 };
 use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
@@ -34,7 +34,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let inner = assertion.expression.get_inner_expression();
         if let Expression::ComputedMemberExpression(index) = inner
             && (regex_match(cx, &index.object)
-                || split_first(index)
+                || split_first(cx, index)
                 || checked_index(cx, node.id(), index)
                 || find_fallback_zero(cx, node.id(), index)
                 || (non_empty_const_array(cx, &index.object) && is_zero_index(&index.expression))
@@ -43,6 +43,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         if guarded(cx, node.id(), inner)
+            || filtered_present(cx, node.id(), inner)
+            || always_matching_regex_call(inner)
             || match_all_capture(cx, inner)
             || map_keys_iteration(cx, node.id(), inner)
             || non_empty_array_method(cx, node.id(), inner)
@@ -61,7 +63,250 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 /// A guard on the asserted expression itself dominates the assertion.
 fn guarded(cx: &Cx, assertion: NodeId, subject: &Expression) -> bool {
     let wanted = subject.get_inner_expression().span().source_text(cx.text());
-    dominated(cx, assertion, Some(wanted), &|test, yes| proves_present(cx, test, subject, wanted, yes))
+    if dominated(cx, assertion, Some(wanted), &|test, yes| proves_present(cx, test, subject, wanted, yes)) {
+        return true;
+    }
+    // Stable `const` binding guarded immediately before an IIFE (`if (!res.body) throw ...; (() => { res.body! })()`).
+    if stable_captured_subject(cx, subject) {
+        let mut cur = assertion;
+        while let Some(fn_id) = cx.enclosing_function(cur) {
+            if !is_iife(cx, fn_id) {
+                break;
+            }
+            if dominated(cx, fn_id, Some(wanted), &|test, yes| proves_present(cx, test, subject, wanted, yes)) {
+                return true;
+            }
+            cur = fn_id;
+        }
+    }
+    false
+}
+
+/// Whether `subject` is rooted at a never-reassigned `const` identifier and no write mutates that path.
+fn stable_captured_subject(cx: &Cx, subject: &Expression) -> bool {
+    let mut cur = subject.get_inner_expression();
+    let mut prop: Option<&str> = None;
+    while let Expression::StaticMemberExpression(m) = cur {
+        prop = Some(m.property.name.as_str());
+        cur = m.object.get_inner_expression();
+    }
+    let Expression::Identifier(id) = cur else { return false };
+    let Some(sym) = symbol(cx, id) else { return false };
+    let scoping = cx.semantic.scoping();
+    if scoping.get_resolved_references(sym).any(|r| r.is_write()) {
+        return false;
+    }
+    if let Some(prop_name) = prop {
+        let mutates_prop = scoping.get_resolved_references(sym).any(|r| {
+            let (pid, pkind) = cx.parent(r.node_id());
+            if let AstKind::StaticMemberExpression(m) = pkind
+                && m.property.name.as_str() == prop_name
+            {
+                match cx.parent(pid).1 {
+                    AstKind::AssignmentExpression(a) => a.left.span() == m.span,
+                    AstKind::UpdateExpression(_) => true,
+                    AstKind::UnaryExpression(u) => u.operator == UnaryOperator::Delete,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        });
+        if mutates_prop {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether function node `fn_id` is immediately invoked (`(() => ...)()` or `void (async () => ...)()`).
+fn is_iife(cx: &Cx, fn_id: NodeId) -> bool {
+    let mut cur = fn_id;
+    loop {
+        let (pid, pkind) = cx.parent(cur);
+        if pid == cur {
+            return false;
+        }
+        match pkind {
+            AstKind::ParenthesizedExpression(_) => cur = pid,
+            AstKind::CallExpression(call) => {
+                return call.callee.get_inner_expression().span() == cx.semantic.nodes().kind(fn_id).span();
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// `.filter(Boolean)` or `.filter(x => x.prop)` proves `x!` or `x.prop!` inside downstream callbacks
+/// (`.map`, `.flatMap`, `.forEach`, `.some`, `.every`, `.find`, or `for (const x of filtered)`).
+fn filtered_present(cx: &Cx, assertion: NodeId, subject: &Expression) -> bool {
+    let (root_id, prop_chain) = match subject.get_inner_expression() {
+        Expression::Identifier(id) => (id, Vec::new()),
+        Expression::StaticMemberExpression(m) => {
+            let mut props = vec![m.property.name.as_str()];
+            let mut cur = m.object.get_inner_expression();
+            while let Expression::StaticMemberExpression(inner) = cur {
+                props.push(inner.property.name.as_str());
+                cur = inner.object.get_inner_expression();
+            }
+            let Expression::Identifier(id) = cur else { return false };
+            props.reverse();
+            (id, props)
+        }
+        _ => return false,
+    };
+    let Some(sym) = symbol(cx, root_id) else { return false };
+    let decl_id = cx.semantic.scoping().symbol_declaration(sym);
+    // Find the source array expression feeding this iteration element `sym`.
+    let source_array = match cx.semantic.nodes().kind(decl_id) {
+        AstKind::FormalParameter(_) => {
+            let Some(fn_id) = cx.ancestors(decl_id).find_map(|(id, k)| super::is_function(&k).then_some(id)) else {
+                return false;
+            };
+            // Verify `sym` is parameter 0 of the callback.
+            let is_first_param = match cx.semantic.nodes().kind(fn_id) {
+                AstKind::ArrowFunctionExpression(f) => {
+                    f.params.items.first().and_then(|p| p.pattern.get_binding_identifier()).and_then(|b| b.symbol_id.get()) == Some(sym)
+                }
+                AstKind::Function(f) => {
+                    f.params.items.first().and_then(|p| p.pattern.get_binding_identifier()).and_then(|b| b.symbol_id.get()) == Some(sym)
+                }
+                _ => false,
+            };
+            if !is_first_param {
+                return false;
+            }
+            let (_, parent) = cx.parent(fn_id);
+            let AstKind::CallExpression(call) = parent else { return false };
+            let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
+            if !matches!(m.property.name.as_str(), "map" | "flatMap" | "forEach" | "filter" | "some" | "every" | "find" | "findLast") {
+                return false;
+            }
+            &m.object
+        }
+        AstKind::VariableDeclarator(_) => {
+            let Some((_, AstKind::ForOfStatement(f))) =
+                cx.ancestors(decl_id).take(3).find(|(_, k)| matches!(k, AstKind::ForOfStatement(_)))
+            else {
+                return false;
+            };
+            if !f.body.span().contains_inclusive(cx.semantic.nodes().kind(assertion).span()) {
+                return false;
+            }
+            &f.right
+        }
+        _ => return false,
+    };
+    array_has_filter_guard(cx, source_array, &prop_chain, 0)
+}
+
+fn array_has_filter_guard(cx: &Cx, expr: &Expression, prop_chain: &[&str], depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match expr.get_inner_expression() {
+        Expression::CallExpression(call) => {
+            let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
+            match m.property.name.as_str() {
+                "filter" => {
+                    if let Some(arg) = call.arguments.first().and_then(|a| a.as_expression())
+                        && filter_callback_proves(cx, arg, prop_chain)
+                    {
+                        return true;
+                    }
+                    array_has_filter_guard(cx, &m.object, prop_chain, depth + 1)
+                }
+                "slice" | "sort" | "toSorted" | "reverse" | "toReversed" => array_has_filter_guard(cx, &m.object, prop_chain, depth + 1),
+                _ => false,
+            }
+        }
+        Expression::Identifier(id) => {
+            let Some(sym) = symbol(cx, id) else { return false };
+            let scoping = cx.semantic.scoping();
+            if scoping.get_resolved_references(sym).any(|r| r.is_write()) {
+                return false;
+            }
+            let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(scoping.symbol_declaration(sym)) else {
+                return false;
+            };
+            d.init.as_ref().is_some_and(|init| array_has_filter_guard(cx, init, prop_chain, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn filter_callback_proves(cx: &Cx, callback: &Expression, prop_chain: &[&str]) -> bool {
+    match callback.get_inner_expression() {
+        Expression::Identifier(id) if prop_chain.is_empty() => id.name == "Boolean",
+        Expression::ArrowFunctionExpression(f) => {
+            let Some(p_name) = f.params.items.first().and_then(|p| p.pattern.get_binding_identifier()).map(|b| b.name.as_str()) else {
+                return false;
+            };
+            let wanted = if prop_chain.is_empty() { p_name.to_string() } else { format!("{p_name}.{}", prop_chain.join(".")) };
+            let ret_expr = match &f.body {
+                ArrowFunctionBody::FunctionBody(body) => body.statements.first().and_then(|s| match s {
+                    Statement::ReturnStatement(r) => r.argument.as_ref(),
+                    _ => None,
+                }),
+                other => other.as_expression(),
+            };
+            ret_expr.is_some_and(|e| predicate_proves_wanted(cx, e, &wanted))
+        }
+        _ => false,
+    }
+}
+
+fn predicate_proves_wanted(cx: &Cx, test: &Expression, wanted: &str) -> bool {
+    let test = test.get_inner_expression();
+    let text = test.span().source_text(cx.text());
+    if text == wanted {
+        return true;
+    }
+    match test {
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            matches!(u.argument.get_inner_expression(), Expression::UnaryExpression(inner)
+                if inner.operator == UnaryOperator::LogicalNot && inner.argument.get_inner_expression().span().source_text(cx.text()) == wanted)
+        }
+        Expression::CallExpression(c) => {
+            matches!(c.callee.get_inner_expression(), Expression::Identifier(id) if id.name == "Boolean")
+                && c.arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(|e| e.get_inner_expression().span().source_text(cx.text()) == wanted)
+        }
+        Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+            predicate_proves_wanted(cx, &l.left, wanted) || predicate_proves_wanted(cx, &l.right, wanted)
+        }
+        Expression::BinaryExpression(b) => {
+            let (side, other) = if b.left.get_inner_expression().span().source_text(cx.text()) == wanted {
+                (&b.left, &b.right)
+            } else {
+                (&b.right, &b.left)
+            };
+            side.get_inner_expression().span().source_text(cx.text()) == wanted
+                && other.get_inner_expression().is_null_or_undefined()
+                && matches!(b.operator, BinaryOperator::Inequality | BinaryOperator::StrictInequality)
+        }
+        _ => false,
+    }
+}
+
+/// `str.match(/\s*$/)!` or `str.match(/^\s*/)!`: a regex that can match the empty string never returns `null`.
+fn always_matching_regex_call(expr: &Expression) -> bool {
+    let Expression::CallExpression(call) = expr.get_inner_expression() else { return false };
+    let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
+    if m.property.name != "match" || call.arguments.len() != 1 {
+        return false;
+    }
+    let Some(Expression::RegExpLiteral(re)) = call.arguments[0].as_expression().map(Expression::get_inner_expression) else {
+        return false;
+    };
+    let pat = re.regex.pattern.text.as_str();
+    let flags = re.regex.flags.to_string();
+    if flags.contains('g') || flags.contains('y') {
+        return false;
+    }
+    crate::flow::regex::Regex::parse(pat, &flags).is_some_and(|r| r.matches_empty())
 }
 
 /// An enclosing `if (x)`, `x && …` or `x ? … : …` makes `proves(test, true)` hold at `node`, or an
@@ -385,22 +630,35 @@ fn non_empty_const_array(cx: &Cx, expr: &Expression) -> bool {
         Expression::ArrayExpression(a) => {
             a.elements.iter().any(|e| !matches!(e, ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_)))
         }
-        Expression::CallExpression(c) => matches!(
-            c.callee.get_inner_expression(),
-            Expression::StaticMemberExpression(m) if m.property.name == "split"
-        ),
+        Expression::CallExpression(c) => match c.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) if m.property.name == "split" => true,
+            Expression::StaticMemberExpression(m) if m.property.name == "slice" => {
+                // `nonEmpty.slice(-1)` preserves at least 1 element.
+                let neg_count = c.arguments.len() == 1
+                    && c.arguments[0].as_expression().is_some_and(|a| match a.get_inner_expression() {
+                        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+                            matches!(u.argument.get_inner_expression(), Expression::NumericLiteral(n) if n.value >= 1.0)
+                        }
+                        _ => false,
+                    });
+                neg_count && non_empty_const_array(cx, &m.object)
+            }
+            _ => false,
+        },
         Expression::Identifier(id) => {
             let Some(sym) = symbol(cx, id) else { return false };
             let scoping = cx.semantic.scoping();
             let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(scoping.symbol_declaration(sym)) else {
                 return false;
             };
-            let Some(Expression::ArrayExpression(a)) = d.init.as_ref().map(Expression::get_inner_expression) else {
-                return false;
+            let is_non_empty_init = match d.init.as_ref().map(Expression::get_inner_expression) {
+                Some(Expression::ArrayExpression(a)) => {
+                    a.elements.iter().any(|e| !matches!(e, ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_)))
+                }
+                Some(init) => non_empty_const_array(cx, init),
+                None => false,
             };
-            let has_elem =
-                a.elements.iter().any(|e| !matches!(e, ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_)));
-            if !has_elem {
+            if !is_non_empty_init {
                 return false;
             }
             // Never reassigned or shrunk via pop/shift/splice/length assignment.
@@ -541,13 +799,40 @@ fn symbol(cx: &Cx, id: &IdentifierReference) -> Option<SymbolId> {
     cx.semantic.scoping().get_reference(id.reference_id.get()?).symbol_id()
 }
 
-fn split_first(index: &ComputedMemberExpression) -> bool {
-    matches!(index.expression.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 0.0)
-        && matches!(index.object.get_inner_expression(), Expression::CallExpression(c)
-            if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if m.property.name == "split"))
+fn split_first(cx: &Cx, index: &ComputedMemberExpression) -> bool {
+    is_zero_index(&index.expression) && non_empty_const_array(cx, &index.object)
+}
+
+/// `const { positionals } = parseCommandArgs(args, opts, min)` guarantees `positionals.length >= min`.
+fn declared_min_arity(cx: &Cx, index: &ComputedMemberExpression) -> bool {
+    let Expression::NumericLiteral(at) = index.expression.get_inner_expression() else { return false };
+    let Expression::Identifier(id) = index.object.get_inner_expression() else { return false };
+    let Some(sym) = symbol(cx, id) else { return false };
+    let scoping = cx.semantic.scoping();
+    if scoping.get_resolved_references(sym).any(|r| r.is_write()) {
+        return false;
+    }
+    let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(scoping.symbol_declaration(sym)) else {
+        return false;
+    };
+    let Some(Expression::CallExpression(call)) = d.init.as_ref().map(Expression::get_inner_expression) else {
+        return false;
+    };
+    let Some(callee) = super::callee_name(&call.callee) else { return false };
+    let lower = callee.to_ascii_lowercase();
+    if !(lower.contains("parse") && lower.contains("arg")) {
+        return false;
+    }
+    call.arguments
+        .get(2)
+        .and_then(|a| a.as_expression())
+        .is_some_and(|e| matches!(e.get_inner_expression(), Expression::NumericLiteral(min) if at.value < min.value))
 }
 
 fn checked_index(cx: &Cx, assertion: NodeId, index: &ComputedMemberExpression) -> bool {
+    if declared_min_arity(cx, index) {
+        return true;
+    }
     let span = cx.semantic.nodes().kind(assertion).span();
     cx.ancestors(assertion).take_while(|(_, kind)| !super::is_function(kind)).any(|(_, kind)| match kind {
         AstKind::IfStatement(s) => {
@@ -582,12 +867,25 @@ fn checked_index(cx: &Cx, assertion: NodeId, index: &ComputedMemberExpression) -
 
 /// An earlier statement that leaves when the index is missing, or asserts it is present.
 fn checked_before(cx: &Cx, statements: &[Statement], span: oxc_span::Span, index: &ComputedMemberExpression) -> bool {
+    let helper_arity = |c: &oxc_ast::ast::CallExpression| -> bool {
+        let Expression::NumericLiteral(at) = index.expression.get_inner_expression() else { return false };
+        let Some(name) = super::callee_name(&c.callee) else { return false };
+        let lower = name.to_ascii_lowercase();
+        let is_arity_helper = matches!(lower.as_str(), "need" | "requireargs" | "assertargs" | "assertlength" | "expectargs" | "checkargs");
+        is_arity_helper
+            && c.arguments.len() >= 2
+            && c.arguments[0].as_expression().is_some_and(|a| a.get_inner_expression().content_eq(index.object.get_inner_expression()))
+            && c.arguments[1]
+                .as_expression()
+                .is_some_and(|a| matches!(a.get_inner_expression(), Expression::NumericLiteral(n) if at.value < n.value))
+    };
     statements.iter().take_while(|s| s.span().end <= span.start).any(|s| match s {
         Statement::IfStatement(s) if exits(&s.consequent) => checks_index(cx, &s.test, index, false),
         Statement::ExpressionStatement(s) => matches!(s.expression.get_inner_expression(), Expression::CallExpression(c)
-            if matches!(super::root_name(&c.callee), Some("assert" | "assertUsage" | "invariant"))
+            if (matches!(super::root_name(&c.callee), Some("assert" | "assertUsage" | "invariant"))
                 && matches!(super::callee_name(&c.callee), Some("assert" | "ok" | "assertUsage" | "invariant"))
-                && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| checks_index(cx, e, index, true))),
+                && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| checks_index(cx, e, index, true)))
+                || helper_arity(c)),
         _ => false,
     })
 }
@@ -694,6 +992,21 @@ fn checks_index(cx: &Cx, test: &Expression, index: &ComputedMemberExpression, ye
             if left.content_eq(property) && length(right) {
                 return matches!((op, yes), (BinaryOperator::LessThan, true) | (BinaryOperator::GreaterEqualThan, false));
             }
+            // `at + 4 <= arr.length` (or `if (at + 9 > arr.length) return`) proves `arr[at + k]` for `0 <= k < 4` (or `k < 9`).
+            if length(right) {
+                let (limit_base, limit_off) = base_plus_offset(left);
+                let (idx_base, idx_off) = base_plus_offset(property);
+                if limit_base.content_eq(idx_base) && idx_off >= 0.0 {
+                    let holds = match (op, yes) {
+                        (BinaryOperator::LessThan, true) | (BinaryOperator::GreaterEqualThan, false) => idx_off <= limit_off,
+                        (BinaryOperator::LessEqualThan, true) | (BinaryOperator::GreaterThan, false) => idx_off < limit_off,
+                        _ => false,
+                    };
+                    if holds {
+                        return true;
+                    }
+                }
+            }
             if let Expression::ComputedMemberExpression(at) = left
                 && index.content_eq(at)
                 && right.is_null_or_undefined()
@@ -732,6 +1045,17 @@ fn checks_index(cx: &Cx, test: &Expression, index: &ComputedMemberExpression, ye
             false
         },
     )
+}
+
+fn base_plus_offset<'a>(expr: &'a Expression<'a>) -> (&'a Expression<'a>, f64) {
+    let expr = expr.get_inner_expression();
+    if let Expression::BinaryExpression(b) = expr
+        && b.operator == BinaryOperator::Addition
+        && let Expression::NumericLiteral(n) = b.right.get_inner_expression()
+    {
+        return (b.left.get_inner_expression(), n.value);
+    }
+    (expr, 0.0)
 }
 
 fn is_find_index(cx: &Cx, index: &Expression, array: &Expression) -> bool {

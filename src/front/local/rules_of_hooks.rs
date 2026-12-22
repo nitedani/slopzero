@@ -37,21 +37,78 @@ fn in_sync_context_wrapper(program: &Program, id: FunctionId, text: &str) -> boo
     let function = program.function(id);
     // Must sit directly inside a component or `use*` hook.
     let (file, _) = program.calls.functions[id];
-    let parent_is_top = function.parent.is_some_and(|p_idx| {
+    let Some(parent_start) = function.parent.and_then(|p_idx| {
         let p = &program.files[file].functions[p_idx];
-        p.name.as_deref().is_some_and(|n| is_hook(n) || is_component(n))
-    });
-    if !parent_is_top {
+        p.name.as_deref().is_some_and(|n| is_hook(n) || is_component(n)).then_some(p.span.start as usize)
+    }) else {
+        return false;
+    };
+    let before = text.get(parent_start..function.span.start as usize).unwrap_or("").trim_end();
+    // Callback must be a direct call argument, preceded by `(` or `,`.
+    if !before.ends_with(['(', ',']) {
         return false;
     }
-    let before = text.get(..function.span.start as usize).unwrap_or("").trim_end();
-    let Some(before) = before.strip_suffix('(') else { return false };
-    let before = skip_type_arguments(before.trim_end());
-    let callee_start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.')).map_or(0, |i| i + 1);
-    let callee = before[callee_start..].rsplit('.').next().unwrap_or_default();
+    let Some(open) = enclosing_call_paren(before) else { return false };
+    let before_call = skip_type_arguments(before[..open].trim_end());
+    let callee_start = before_call.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.')).map_or(0, |i| i + 1);
+    let callee = before_call[callee_start..].rsplit('.').next().unwrap_or_default();
     SYNC_CONTEXT_WRAPPER_PREFIXES
         .iter()
         .any(|p| callee.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase())))
+}
+
+/// Byte offset of the unmatched `(` opening the call argument list ending at `before`.
+fn enclosing_call_paren(before: &str) -> Option<usize> {
+    let bytes = before.as_bytes();
+    let (mut paren, mut brace, mut bracket) = (0i32, 0i32, 0i32);
+    let mut quote: Option<u8> = None;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                let mut slashes = 0usize;
+                while i > slashes && bytes[i - 1 - slashes] == b'\\' {
+                    slashes += 1;
+                }
+                if slashes.is_multiple_of(2) {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b')' => paren += 1,
+            b'(' => {
+                if paren == 0 && brace == 0 && bracket == 0 {
+                    return Some(i);
+                }
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            b'}' => brace += 1,
+            b'{' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            b']' => bracket += 1,
+            b'[' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+            }
+            b';' if paren == 0 && brace == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A dual-mode universal `use*` hook that selects an environment/global mode (e.g. SSR vs CSR,

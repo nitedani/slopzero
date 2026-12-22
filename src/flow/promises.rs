@@ -58,6 +58,29 @@ fn typed_promise(cx: &Cx, at: u32) -> bool {
     cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.tag == TyTag::Promise)
 }
 
+/// A method call (other than `then`/`catch`/`finally`) on a receiver that already carries
+/// `TyTag::Promise` is a fluent thenable (e.g. GSAP `tween.kill()` returning `this`), not a
+/// real rejecting `Promise`.
+fn fluent_thenable_call(cx: &Cx, at: u32) -> bool {
+    let Op::Call { this: Some(receiver), .. } = &cx.body.ops[at as usize] else { return false };
+    let Some(name) = callee_name(cx, at) else { return false };
+    if matches!(name, "then" | "catch" | "finally") {
+        return false;
+    }
+    let receiver = root(cx, *receiver);
+    if cx.body.locals[receiver as usize].tag == TyTag::Promise {
+        return true;
+    }
+    let local_span = cx.body.locals[receiver as usize].span;
+    if cx.facts.oracle_types.get(&(local_span.start, local_span.end)).is_some_and(|ty| ty.tag == TyTag::Promise) {
+        return true;
+    }
+    def(cx, receiver).is_some_and(|d| {
+        let s = cx.body.spans[d as usize];
+        cx.facts.oracle_types.get(&(s.start, s.end)).is_some_and(|ty| ty.tag == TyTag::Promise)
+    })
+}
+
 fn chain<'a>(cx: &Cx<'a>, at: u32) -> Option<(Local, &'a str)> {
     let (receiver, name @ ("catch" | "then" | "finally")) = method(cx, at)? else { return None };
     if target(cx, at).is_some() {
@@ -183,6 +206,7 @@ fn inspect(cx: &Cx, need: Need, next: &mut Vec<Need>) -> Rejection {
                             }
                             Target::Platform(r) if r.tag == TyTag::Promise && r.of != Of::New => return possible(),
                             Target::Function { summary, .. } if summary.ret.promise == PromiseFact::MayReject => return possible(),
+                            Target::Unknown if typed_promise(cx, at) && fluent_thenable_call(cx, at) => {}
                             Target::Unknown if typed_promise(cx, at) => return possible(),
                             Target::Platform(r) if r.tag != TyTag::Promise && r.tag != TyTag::Unknown => {}
                             _ => open = true,

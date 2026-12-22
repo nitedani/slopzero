@@ -126,6 +126,14 @@ def sentence(text):
 def diagnosis(item):
     message = clean(item["message"]) or clean(item["rule"])
     help_text = clean(item.get("help") or "")
+    # Format singular/plural "1 test" / "N tests" cleanly instead of "test(s)".
+    message = re.sub(r"\b(\d+) test\(s\)", lambda m: f"{m[1]} test" if m[1] == "1" else f"{m[1]} tests", message)
+    # Style member/export lists in surface-growth messages as inline code.
+    if item["rule"] == "surface-growth" and ": " in message:
+        head, _, tail = message.partition(": ")
+        parts = [p if p.startswith("`") and p.endswith("`") else f"`{p}`" for p in (s.strip() for s in tail.split(",")) if p]
+        if parts:
+            message = f"{head}: {', '.join(parts)}"
     # Some CLI diagnostics already include the entire remediation.
     promise, unhandled, _ = message.partition(" is neither awaited nor caught, so if it rejects,")
     if item["rule"] == "floating-promise" and unhandled:
@@ -331,7 +339,7 @@ def format_places(links):
     return "<br>" + OVERFLOW_PLACES.format(shown=shown, extra=len(links) - 3, rest=rest)
 
 
-def more_findings(groups, sources, patches, room):
+def more_findings(groups, sources, patches, room, lead_priority=None):
     rows = grouped_rows(groups, sources, patches, room)
     counts = {p: sum(entry["count"] for entry in group.values()) for p, group in rows.items()}
     total = sum(map(len, groups.values()))
@@ -353,7 +361,12 @@ def more_findings(groups, sources, patches, room):
             lines.append(ROW.format(message=msg_html, places=places, action=act_html, fix=entry["fix"]))
         listing = "<ul>\n" + "".join(lines) + "</ul>"
         count, available = counts[priority], len(groups[priority])
-        title = f"{priority} ({count:,})" if count == available else f"{priority} ({count:,} of {available:,})"
+        suffix = " more" if priority == lead_priority else ""
+        title = (
+            f"{priority} ({count:,}{suffix})"
+            if count == available
+            else f"{priority} ({count:,} of {available:,}{suffix})"
+        )
         if priority == "P1" and count < shown:
             sections.append(listing)
         else:
@@ -387,7 +400,8 @@ def comment(report, repo, run, pr_number=None, changed_files=None):
     if len(items) != report["summary"]["total"]:
         raise ValueError("incomplete report")
     body = f"{MARKER}\n{HEADER}\n"
-    url = f"https://github.com/{repo}/actions/runs/{int(run)}"
+    has_run = run is not None and str(run).strip() != ""
+    url = f"https://github.com/{repo}/actions/runs/{int(run)}" if has_run else None
     gaps = scan_gaps(report)
     if gaps:
         body += f"<p><strong>Incomplete scan:</strong> {gaps}</p>\n"
@@ -396,7 +410,9 @@ def comment(report, repo, run, pr_number=None, changed_files=None):
         base = report.get("base") or ""
         head = report.get("head") or ""
         rev = f" ({code(base[:7] + '..' + head[:7])})" if is_sha(base) and is_sha(head) else ""
-        return body + f'<p><a href="{url}">{label}</a>{rev}</p>'
+        if url:
+            return body + f'<p><a href="{url}">{label}</a>{rev}</p>'
+        return body + f"<p>{label}{rev}</p>"
 
     patches = finding_patches(report)
     groups = {priority: [] for priority in ("P1", "P2", "P3", "P4")}
@@ -408,10 +424,16 @@ def comment(report, repo, run, pr_number=None, changed_files=None):
     sources = Sources(repo, report, first, pr_number=pr_number, changed_files=changed_files)
     body += lead(first, sources, patch=patches.get(first_idx))
     # Reserve space for the summaries, closing tags and report link.
-    extra, shown = more_findings(groups, sources, patches, 64000 - len(body.encode()))
+    extra, shown = more_findings(groups, sources, patches, 64000 - len(body.encode()), lead_priority=first["priority"])
     shown += 1
     count = f"Showing {shown:,} of {len(items):,} findings. " if shown < len(items) else ""
-    return body + extra + f'<p><sub>{count}<a href="{url}">Full report</a></sub></p>'
+    if url:
+        footer = f'<p><sub>{count}<a href="{url}">Full report</a></sub></p>'
+    elif count:
+        footer = f"<p><sub>{count.rstrip()}</sub></p>"
+    else:
+        footer = ""
+    return body + extra + footer
 
 
 def is_sha(value):

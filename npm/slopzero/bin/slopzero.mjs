@@ -26,10 +26,16 @@ const VERSION = /^(\d+)\.(\d+)\.(\d+)$/
 /** `[major, minor, patch]`, or `[]` for anything else. */
 const parseVersion = (text) => VERSION.exec(text.trim())?.slice(1).map(Number) ?? []
 
+/** Platform cache directory for auto-updated slopzero binaries. */
+function cacheDir(env) {
+  if (process.platform === 'win32') return env.LOCALAPPDATA
+  if (env.XDG_CACHE_HOME?.length) return env.XDG_CACHE_HOME
+  return join(homedir(), '.cache')
+}
+
 /** The binary the background update put in the cache, when it is newer than this package's. */
 function updated(file) {
-  const { env } = process
-  const cache = process.platform === 'win32' ? env.LOCALAPPDATA : (env.XDG_CACHE_HOME?.length ? env.XDG_CACHE_HOME : join(homedir(), '.cache'))
+  const cache = cacheDir(process.env)
   const bin = cache && join(cache, 'slopzero', 'bin')
   const found = bin && existsSync(join(bin, file)) && existsSync(join(bin, 'version'))
   const cached = parseVersion(found ? readFileSync(join(bin, 'version'), 'utf8') : '')

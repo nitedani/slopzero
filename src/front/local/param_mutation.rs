@@ -92,6 +92,10 @@ const MUTATING_VERBS: &[&str] = &[
 /// First words of a name that says the function returns a new value.
 const COPY_VERBS: &[&str] = &["clone", "copy", "to", "with"];
 
+/// Lifecycle transition methods on stateful transport/resource handles (sockets, wires, streams):
+/// handing a handle off to be sealed/closed/disposed is the object's lifecycle, not a copyable value.
+const LIFECYCLE_METHODS: &[&str] = &["seal", "close", "abort", "destroy", "dispose", "unbind", "release"];
+
 /// Last words of a parameter that exists to be written: a hook's context, a visited set, an output.
 const WRITABLE_PARAMETERS: &[&str] = &["acc", "cache", "context", "ctx", "memo", "out", "seen", "target", "visited", "walked"];
 
@@ -133,9 +137,17 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             if !public && declared.is_some() {
                 continue;
             }
+            // A rest parameter (`...args`) is a fresh array allocated on each call; direct slot
+            // writes (`args[2] = true`) or container ops do not mutate caller-owned state.
+            if function.params.get(i).is_some_and(|p| p.rest) && mutation.path.len() <= 1 {
+                continue;
+            }
             let type_text = function.params.get(i).and_then(|p| p.type_text.as_deref());
+            let call_at_span = function.calls.iter().find(|c| c.span == span);
+            let is_lifecycle_call = call_at_span.is_some_and(|c| LIFECYCLE_METHODS.contains(&c.name.as_str()));
             if type_text.is_some_and(host_handle)
-                || type_text.is_some_and(|ty| encapsulates(program, ty)) && function.calls.iter().any(|c| c.span == span)
+                || is_lifecycle_call
+                || type_text.is_some_and(|ty| encapsulates(program, ty)) && call_at_span.is_some()
                 || declared.is_some_and(|param| registers(facts, function, param))
             {
                 continue;
@@ -167,15 +179,16 @@ fn host_handle(type_text: &str) -> bool {
     })
 }
 
-/// The parameter is an instance of a class that keeps private state, and the change is a method call on it:
-/// the method writes the class's own members, which the caller never reaches.
+/// The parameter is an instance of a class that keeps private state, or a stateful transport/lifecycle
+/// interface/type alias exposing lifecycle methods (`seal`, `close`, `abort`, `destroy`, `dispose`,
+/// `unbind`, `release`), and the change is a method call on it.
 fn encapsulates(program: &Program, type_text: &str) -> bool {
     let name = type_text.split(['|', '<']).next().unwrap_or(type_text);
-    program
-        .files
-        .iter()
-        .flat_map(|f| &f.types)
-        .any(|t| t.name == name && matches!(t.kind, TypeKind::Class { .. }) && !t.private_members.is_empty())
+    program.files.iter().flat_map(|f| &f.types).any(|t| {
+        t.name == name
+            && ((matches!(t.kind, TypeKind::Class { .. }) && !t.private_members.is_empty())
+                || t.members.iter().any(|m| LIFECYCLE_METHODS.contains(&m.as_str())))
+    })
 }
 
 /// The function is a method of a class that stores the parameter in one of its own collections, so

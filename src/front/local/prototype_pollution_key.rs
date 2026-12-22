@@ -43,11 +43,20 @@ pub(crate) fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let (Some(key), Some(target)) = (symbol_of(&m.expression), root(&m.object).and_then(&symbol_of)) else { continue };
-        let Some((loop_span, source)) = key_loop(cx, key).or_else(|| foreach_key_loop(cx, key)) else { continue };
-        // A parameter's object takes the key as given; a fresh object copied from and returned changes only itself,
-        // unless the write goes on through `target[key]`, as a recursive merge does.
+        let (loop_span, source, from_untrusted_foreach) = if let Some((span, src)) = key_loop(cx, key) {
+            (span, src, false)
+        } else if let Some((span, src, untrusted)) = foreach_key_loop(cx, key) {
+            (span, src, untrusted)
+        } else {
+            continue;
+        };
+        // A parameter's object takes the key as given; a fresh local plain object `{}` only pollutes
+        // `Object.prototype` through a nested write (`out[a][b] = v`), a recursive merge, or untrusted
+        // web-boundary key iteration (`Headers`/`URLSearchParams`/`FormData`).
+        let nested_write =
+            matches!(m.object.get_inner_expression(), Expression::ComputedMemberExpression(_) | Expression::StaticMemberExpression(_));
         let target_is_exposed = super::is_parameter(cx, target)
-            || is_returned_plain_object(cx, target) && !(copies_existing(cx, target) && !recurses_into(cx, node.id(), a, m));
+            || is_returned_plain_object(cx, target) && (nested_write || recurses_into(cx, node.id(), a, m) || from_untrusted_foreach);
         if !target_is_exposed || symbol_of(source) == Some(target) || is_literal_object(cx, source) {
             continue;
         }
@@ -58,13 +67,6 @@ pub(crate) fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let message = format!("`{name}` comes from another object's keys unchecked; a `__proto__` key writes to `Object.prototype`");
         out.push(cx.finding(&RULE, node.id(), message));
     }
-}
-
-/// The local object starts as a copy of another: `{ ...current }`.
-fn copies_existing(cx: &Cx, target: SymbolId) -> bool {
-    let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(target)) else { return false };
-    matches!(d.init.as_ref().map(Expression::get_inner_expression),
-        Some(Expression::ObjectExpression(o)) if o.properties.iter().any(|p| matches!(p, oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_))))
 }
 
 /// `target[key] = merge(target[key], source[key])`: the value written comes from the enclosing function called on `target[key]`.
@@ -131,7 +133,8 @@ fn key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Span, &'a E
 /// `Object.entries(src).forEach(([key, value]) => { target[key] = value })`,
 /// `Object.keys(src).forEach((key) => { target[key] = src[key] })`,
 /// and named local callbacks passed directly (`const writeHeader = (value, key) => ...; src.forEach(writeHeader)`).
-fn foreach_key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Span, &'a Expression<'a>)> {
+/// Returns `(loop_span, source, is_web_boundary_foreach)`.
+fn foreach_key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Span, &'a Expression<'a>, bool)> {
     let declaration = cx.semantic.scoping().symbol_declaration(key);
     let mut ancestors = cx.ancestors(declaration);
     let (cb_id, cb_kind) = ancestors.find(|(_, k)| matches!(k, AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)))?;
@@ -141,9 +144,9 @@ fn foreach_key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Spa
         _ => return None,
     };
     if let Some((_, AstKind::CallExpression(call))) = ancestors.find(|(_, k)| matches!(k, AstKind::CallExpression(_)))
-        && let Some((loop_span, source)) = match_foreach_call(cx, call, cb_span, params, key)
+        && let Some((loop_span, source, boundary)) = match_foreach_call(cx, call, cb_span, params, key)
     {
-        return Some((loop_span, source));
+        return Some((loop_span, source, boundary));
     }
     let cb_sym = local_callback_symbol(cx, cb_id)?;
     let scoping = cx.semantic.scoping();
@@ -153,9 +156,9 @@ fn foreach_key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Spa
     for reference in scoping.get_resolved_references(cb_sym) {
         let ref_span = cx.semantic.nodes().kind(reference.node_id()).span();
         if let (_, AstKind::CallExpression(call)) = cx.parent(reference.node_id())
-            && let Some((_, source)) = match_foreach_call(cx, call, ref_span, params, key)
+            && let Some((_, source, boundary)) = match_foreach_call(cx, call, ref_span, params, key)
         {
-            return Some((cb_span, source));
+            return Some((cb_span, source, boundary));
         }
     }
     None
@@ -191,7 +194,7 @@ fn match_foreach_call<'a>(
     arg_span: oxc_span::Span,
     params: &'a oxc_ast::ast::FormalParameters<'a>,
     key: SymbolId,
-) -> Option<(oxc_span::Span, &'a Expression<'a>)> {
+) -> Option<(oxc_span::Span, &'a Expression<'a>, bool)> {
     let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { return None };
     if member.property.name.as_str() != "forEach" {
         return None;
@@ -206,12 +209,12 @@ fn match_foreach_call<'a>(
         match chain.as_slice() {
             ["Object", "keys"] => {
                 let p0 = params.items.first()?.pattern.get_binding_identifier()?;
-                return (p0.symbol_id.get() == Some(key)).then_some((call.span, source));
+                return (p0.symbol_id.get() == Some(key)).then_some((call.span, source, false));
             }
             ["Object", "entries"] => {
                 let BindingPattern::ArrayPattern(arr) = &params.items.first()?.pattern else { return None };
                 let p0 = arr.elements.first()?.as_binding_pattern()?.get_binding_identifier()?;
-                return (p0.symbol_id.get() == Some(key)).then_some((call.span, source));
+                return (p0.symbol_id.get() == Some(key)).then_some((call.span, source, false));
             }
             _ => {}
         }
@@ -223,7 +226,7 @@ fn match_foreach_call<'a>(
     }
     let obj_text = member.object.span().source_text(cx.text()).to_ascii_lowercase();
     let looks_keyed = ["header", "searchparam", "params", "query", "formdata", "map", "entries"].iter().any(|h| obj_text.contains(h));
-    looks_keyed.then_some((call.span, &member.object))
+    looks_keyed.then_some((call.span, &member.object, true))
 }
 
 /// A local plain `{}` object (not `Object.create(null)`) that is returned directly from its function.

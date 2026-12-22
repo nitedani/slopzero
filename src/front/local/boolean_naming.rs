@@ -37,17 +37,23 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     let scoping = cx.semantic.scoping();
     for node in cx.nodes() {
-        let declared = match node.kind() {
-            AstKind::VariableDeclarator(d) => binding_name(&d.id),
-            AstKind::FormalParameter(p) => binding_name(&p.pattern),
-            AstKind::PropertyDefinition(p) => key_name(&p.key),
-            AstKind::TSPropertySignature(p) => key_name(&p.key),
-            AstKind::ObjectProperty(p) if !p.shorthand => key_name(&p.key),
+        let (declared, sym) = match node.kind() {
+            AstKind::VariableDeclarator(d) => (binding_name(&d.id), binding_symbol(&d.id)),
+            AstKind::FormalParameter(p) => (binding_name(&p.pattern), binding_symbol(&p.pattern)),
+            AstKind::PropertyDefinition(p) => (key_name(&p.key), None),
+            AstKind::TSPropertySignature(p) => (key_name(&p.key), None),
+            AstKind::ObjectProperty(p) if !p.shorthand => (key_name(&p.key), None),
             AstKind::UnaryExpression(e) if e.operator == UnaryOperator::LogicalNot => {
                 let Expression::Identifier(id) = e.argument.get_inner_expression() else { continue };
                 let declared = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
-                // A double negative declared here is reported at its declaration.
-                if !negated_name(&id.name) || declared.is_some_and(|s| double_negative(scoping.symbol_name(s))) {
+                // A double negative declared here (or an `isNot*` boolean already reported at its
+                // declaration because it is negated) is reported at its declaration.
+                if !negated_name(&id.name)
+                    || declared.is_some_and(|s| {
+                        let name = scoping.symbol_name(s);
+                        double_negative(name) || (is_not_name(name) && is_boolean(cx, s))
+                    })
+                {
                     continue;
                 }
                 // `!noReason` on a `string | null` flips presence, not a negative flag.
@@ -60,7 +66,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
             _ => continue,
         };
-        if let Some(name) = declared.filter(|name| double_negative(name)) {
+        if let Some(name) = declared.filter(|name| {
+            double_negative(name) || (is_not_name(name) && sym.is_some_and(|s| is_boolean(cx, s) && is_negated_in_scope(cx, s)))
+        }) {
             let message = format!("`{name}` is a double negative; name it for what is true");
             out.push(cx.finding(&RULE, node.id(), message));
         }
@@ -109,10 +117,28 @@ fn binding_name<'a>(pattern: &BindingPattern<'a>) -> Option<&'a str> {
     pattern.get_binding_identifier().map(|id| id.name.as_str())
 }
 
-/// `isNotX`, `hasNoX`, `notDisabled`, `noSkip`, `dontSkip`, `disableNoX`.
+fn binding_symbol(pattern: &BindingPattern<'_>) -> Option<SymbolId> {
+    pattern.get_binding_identifier().and_then(|id| id.symbol_id.get())
+}
+
+fn is_not_name(name: &str) -> bool {
+    matches!(words(name).as_slice(), [is, not, _, ..] if is == "is" && not == "not")
+}
+
+/// Whether `symbol` is ever negated with `!symbol` in this file, turning a single-negative `isNot*`
+/// flag into a double negative (`!isNotReady`).
+fn is_negated_in_scope(cx: &Cx, symbol: SymbolId) -> bool {
+    cx.semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .any(|r| matches!(cx.parent(r.node_id()).1, AstKind::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot))
+}
+
+/// Two real negatives: `isNotDisabled`, `hasNoX`, `notDisabled`, `noSkip`, `dontSkip`, `disableNoX`.
+/// The neutral predicate prefix `is` in `isNotFirstRender` is not itself a negation.
 fn double_negative(name: &str) -> bool {
     match words(name).as_slice() {
-        [is, not, _, ..] if is == "is" && not == "not" => true,
+        [is, not, state, ..] if is == "is" && not == "not" => NEGATIVE_STATES.contains(&state.as_str()),
         [has, no, _, ..] if has == "has" && no == "no" => true,
         [disable, no, _, ..] if disable == "disable" && no == "no" => true,
         [not, state, ..] if not == "not" => NEGATIVE_STATES.contains(&state.as_str()),

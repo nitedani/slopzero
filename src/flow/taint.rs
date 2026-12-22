@@ -20,6 +20,7 @@ use super::interp::Cx;
 use super::observation::{Origin, origin};
 use super::observe::{self, ResolvedTarget, ThrowMode};
 use super::regex::{Growth, Regex};
+use super::text as value_text;
 use crate::finding::{Span, TraceStep};
 use crate::model::{
     AllocKind, BinOp, CalleeRef, Claim, Const, FileKind, FlowBody, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Piece, Program, Slot,
@@ -27,7 +28,7 @@ use crate::model::{
 };
 use crate::program::places::{Body, Place, Root, Selector};
 use rayon::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 // Source kinds: the grammar of the text.
@@ -524,6 +525,7 @@ pub fn analyze(program: &Program) -> Vec<FlowFinding> {
     let roots = Roots::find(program);
     let backtracking = Backtracking::new(program);
     let callers = callers(program);
+    let renders_by_fn = renders_by_caller(program);
     let mut table = vec![Summary::default(); count];
     let mut found: Vec<Vec<Found>> = vec![Vec::new(); count];
     let mut dirty: Vec<FunctionId> = (0..count).collect();
@@ -531,8 +533,10 @@ pub fn analyze(program: &Program) -> Vec<FlowFinding> {
         if dirty.is_empty() {
             break;
         }
-        let done: Vec<(FunctionId, Summary, Vec<Found>)> =
-            dirty.par_iter().filter_map(|&id| walk(program, &table, &roots, &backtracking, id).map(|(s, f)| (id, s, f))).collect();
+        let done: Vec<(FunctionId, Summary, Vec<Found>)> = dirty
+            .par_iter()
+            .filter_map(|&id| walk(program, &table, &roots, &backtracking, &renders_by_fn[id], id).map(|(s, f)| (id, s, f)))
+            .collect();
         let mut next = BTreeSet::new();
         for (id, summary, findings) in done {
             if summary != table[id] {
@@ -549,9 +553,32 @@ pub fn analyze(program: &Program) -> Vec<FlowFinding> {
     found.map(|f| FlowFinding { kind: f.kind, function: f.function, span: f.span, message: f.message, trace: f.trace }).collect()
 }
 
-/// Per function, the functions that call it, through the call graph or a closure they call.
+/// Per caller function, its JSX render sites `(render.span.start, target_component_id)`.
+fn renders_by_caller(program: &Program) -> Vec<Vec<(u32, FunctionId)>> {
+    let mut by_caller = vec![Vec::new(); program.calls.functions.len()];
+    for (target_id, sites) in program.demand.renders.iter().enumerate() {
+        for &(file, index) in sites {
+            let facts = &program.files[file];
+            let span = facts.renders[index].span;
+            if let Some(caller_id) = program.function_at(&facts.path, span) {
+                by_caller[caller_id].push((span.start, target_id));
+            }
+        }
+    }
+    by_caller
+}
+
+/// Per function, the functions that call it, through the call graph, a closure they call, or a JSX render.
 fn callers(program: &Program) -> Vec<Vec<FunctionId>> {
     let mut callers = vec![Vec::new(); program.calls.functions.len()];
+    for (target_id, sites) in program.demand.renders.iter().enumerate() {
+        for &(file, index) in sites {
+            let facts = &program.files[file];
+            if let Some(caller_id) = program.function_at(&facts.path, facts.renders[index].span) {
+                callers[target_id].push(caller_id);
+            }
+        }
+    }
     for id in 0..program.calls.functions.len() {
         let Some(cx) = Cx::new(program, &program.summaries, id) else { continue };
         let first = program.functions_of(cx.file).start;
@@ -680,9 +707,12 @@ struct Walk<'p, 'c> {
     cx: &'c Cx<'p>,
     table: &'c [Summary],
     backtracking: &'c Backtracking,
+    renders: &'c [(u32, FunctionId)],
     entry: Vec<Val>,
     hits: Vec<Hit>,
     found: Vec<Found>,
+    /// Closed JSX component allocations in this function: `jsx_local -> (at, target_id, props_val, has_unknown_prop)`.
+    jsx_props: BTreeMap<Local, (u32, FunctionId, Val, bool)>,
     /// The locals a URL-consuming call or a file-system call takes, for the checks that guard them.
     url_args: BTreeSet<Local>,
     fs_args: BTreeSet<Local>,
@@ -696,7 +726,14 @@ struct Walk<'p, 'c> {
     reporting: bool,
 }
 
-fn walk(program: &Program, table: &[Summary], roots: &Roots, backtracking: &Backtracking, id: FunctionId) -> Option<(Summary, Vec<Found>)> {
+fn walk(
+    program: &Program,
+    table: &[Summary],
+    roots: &Roots,
+    backtracking: &Backtracking,
+    renders: &[(u32, FunctionId)],
+    id: FunctionId,
+) -> Option<(Summary, Vec<Found>)> {
     let cx = Cx::new(program, &program.summaries, id)?;
     if cx.body.opaque || cx.body.blocks.is_empty() {
         return None;
@@ -724,9 +761,11 @@ fn walk(program: &Program, table: &[Summary], roots: &Roots, backtracking: &Back
         cx: &cx,
         table,
         backtracking,
+        renders,
         entry,
         hits: Vec::new(),
         found: Vec::new(),
+        jsx_props: BTreeMap::new(),
         url_args: BTreeSet::new(),
         fs_args: BTreeSet::new(),
         host_checks: Vec::new(),
@@ -737,6 +776,7 @@ fn walk(program: &Program, table: &[Summary], roots: &Roots, backtracking: &Back
     };
     let inputs = walk.fixpoint()?;
     walk.reporting = true;
+    walk.jsx_props.clear();
     walk.url_args.clear();
     walk.fs_args.clear();
     walk.host_checks.clear();
@@ -752,6 +792,7 @@ fn walk(program: &Program, table: &[Summary], roots: &Roots, backtracking: &Back
             walk.ret = Some(walk.ret.map_or(returned, |r| r.join(returned)));
         }
     }
+    walk.check_jsx_renders();
     walk.guards();
     let Walk { hits, found, ret, .. } = walk;
     Some((Summary { ret, hits }, found))
@@ -863,8 +904,8 @@ impl<'p> Walk<'p, '_> {
         parameter_only && !v.tainted() && depth < MAX_DEPTH && self.closed_helper(self.cx.id)
     }
 
-    /// A helper only this program calls, through call sites it can see: what its parameters carry is
-    /// judged at those calls, not at the helper.
+    /// A helper only this program calls, through call sites or closed JSX render sites it can see:
+    /// what its parameters carry is judged at those sites, not at the helper.
     fn closed_helper(&self, id: FunctionId) -> bool {
         let program = self.cx.program;
         let function = program.function(id);
@@ -875,7 +916,25 @@ impl<'p> Walk<'p, '_> {
         } else {
             function.parent.is_some() && callers.iter().all(|(caller, call)| !program.function(*caller).calls[*call].spreads)
         };
-        !function.used_as_value && sealed && !callers.is_empty()
+        (!function.used_as_value && sealed && !callers.is_empty()) || closed_jsx_component(program, id)
+    }
+
+    /// Propagate actual prop values across closed JSX render sites.
+    fn check_jsx_renders(&mut self) {
+        for (_, (at, target_id, props_val, has_unknown)) in std::mem::take(&mut self.jsx_props) {
+            self.instantiate_vals(at, target_id, &[Some(props_val)], false);
+            if has_unknown && !props_val.tainted() && props_val.params == 0 {
+                for hit in self.table[target_id].hits.clone() {
+                    if hit.param != 0 || !matches!(hit.sink, Sink::Html | Sink::Markup(_)) {
+                        continue;
+                    }
+                    let v = Val { params: 1, clean: props_val.clean | hit.clean, may: props_val.may | hit.may, src: at + 1, ..props_val };
+                    if let Some((kind, message, input)) = verdict(hit.sink, v) {
+                        self.report_through(kind, at, v, message, input, &hit);
+                    }
+                }
+            }
+        }
     }
 
     /// The sink `sink` receives `v` at `at`: report what it proves, and record which parameters reach it.
@@ -913,10 +972,11 @@ impl<'p> Walk<'p, '_> {
         let input = self.backtracking.attack(program, file, regex)?;
         let literal = &program.files[file].regexes[regex as usize];
         let message = format!(
-            "`/{}/{}` backtracks polynomially on {}: a failing match on `{input}` takes over a million steps",
-            literal.pattern,
+            "`/{}/{}` backtracks polynomially on {}: a failing match on `{}` takes over a million steps",
+            escape_display_punctuation(&literal.pattern),
             literal.flags,
-            kind_name(v.kinds)
+            kind_name(v.kinds),
+            escape_display_punctuation(input),
         );
         Some((message, input.to_string()))
     }
@@ -931,7 +991,16 @@ impl<'p> Walk<'p, '_> {
     fn step(&mut self, at: u32, op: &Op, state: &mut [Val], block: u32) {
         match op {
             Op::Const { to, value } => state[*to as usize] = self.constant(value),
-            Op::Alloc { to, .. } => state[*to as usize] = Val { must: must::CONST | must::FRESH, ..Val::SILENT },
+            Op::Alloc { to, kind } => {
+                if self.reporting
+                    && *kind == AllocKind::Jsx
+                    && let Some(&(_, target_id)) = self.renders.iter().find(|&&(start, _)| start == self.span(at).start)
+                    && self.closed_helper(target_id)
+                {
+                    self.jsx_props.insert(*to, (at, target_id, Val { must: must::CONST, ..Val::SILENT }, false));
+                }
+                state[*to as usize] = Val { must: must::CONST | must::FRESH, ..Val::SILENT };
+            }
             Op::Closure { to, .. } => state[*to as usize] = Val { must: must::CONST, ..Val::SILENT },
             Op::Catch { to } | Op::Yield { to, .. } => state[*to as usize] = Val::SILENT,
             Op::Copy { to, from } => state[*to as usize] = state[*from as usize],
@@ -971,6 +1040,11 @@ impl<'p> Walk<'p, '_> {
                 state[*to as usize] = v;
             }
             Op::Spread { to, from, .. } => {
+                if let Some((_, _, props, has_unknown)) = self.jsx_props.get_mut(to) {
+                    let f = state[*from as usize].carried();
+                    *props = Val { must: props.must & !must::CONST, ..props.join(f) };
+                    *has_unknown = true;
+                }
                 let (into, from) = (state[*to as usize], state[*from as usize].carried());
                 state[*to as usize] = Val { must: into.must & must::FRESH, ..into.join(from) };
             }
@@ -1046,7 +1120,18 @@ impl<'p> Walk<'p, '_> {
                 },
             },
             Slot::Import { import, name } => {
-                let Some(m) = module(&self.cx.facts.imports[*import].specifier) else { return Val::SILENT };
+                let specifier = self.cx.facts.imports[*import].specifier.as_str();
+                if static_asset_import(specifier) {
+                    return Val { must: must::CONST | must::STR, ..Val::SILENT };
+                }
+                let Some(m) = module(specifier) else {
+                    if let Some((owner, local)) = resolve_outer_binding(self.cx.program, self.cx.file, slot)
+                        && constant_expression(self.cx.program, owner, local)
+                    {
+                        return Val { must: must::CONST, ..Val::SILENT };
+                    }
+                    return Val::SILENT;
+                };
                 match self.atom(*name) {
                     "*" | "default" => Ident::Module(m),
                     "sep" if m == Module::Path => Ident::Sep,
@@ -1056,7 +1141,15 @@ impl<'p> Walk<'p, '_> {
                     },
                 }
             }
-            Slot::Module(_) | Slot::Captured { .. } => Ident::None,
+            Slot::Module(_) => {
+                if let Some((owner, local)) = resolve_outer_binding(self.cx.program, self.cx.file, slot)
+                    && constant_expression(self.cx.program, owner, local)
+                {
+                    return Val { must: must::CONST, ..Val::SILENT };
+                }
+                Ident::None
+            }
+            Slot::Captured { .. } => Ident::None,
         };
         Val { ident, ..Val::SILENT }
     }
@@ -1204,6 +1297,20 @@ impl<'p> Walk<'p, '_> {
             let base = b.params.trailing_zeros() as u8;
             let steps = vec![(self.cx.id, self.span(at), "a key is written into the object here")];
             self.add_hit(Hit { param: base, sink: Sink::Key { base }, auth: false, clean: 0, may: 0, steps });
+        }
+        if name != Some("type")
+            && let Some((_, _, props, has_unknown)) = self.jsx_props.get_mut(&base)
+        {
+            let keep_const = props.constant() && v.constant();
+            if !v.constant() && !v.tainted() && v.params == 0 {
+                *has_unknown = true;
+            }
+            *props = props.join(v.carried());
+            if keep_const {
+                props.must |= must::CONST;
+            } else {
+                props.must &= !must::CONST;
+            }
         }
         // A fresh container takes on what is stored in it.
         let b = &mut state[base as usize];
@@ -1653,7 +1760,8 @@ impl<'p> Walk<'p, '_> {
                     self.url_args.insert(l);
                 }
                 if args.len() == 1 && !caught {
-                    self.sink(at, Sink::Throws { new_url: true }, first);
+                    let arg = local(0).and_then(|l| value_text_source(self.cx, l)).map_or(first, |src| Val { src: src + 1, ..first });
+                    self.sink(at, Sink::Throws { new_url: true }, arg);
                 }
                 Val { must: first.must & must::WELLFORMED, ..first.carried() }
             }
@@ -1683,7 +1791,8 @@ impl<'p> Walk<'p, '_> {
             }
             Api::Decode => {
                 if !caught {
-                    self.sink(at, Sink::Throws { new_url: false }, first);
+                    let arg = local(0).and_then(|l| value_text_source(self.cx, l)).map_or(first, |src| Val { src: src + 1, ..first });
+                    self.sink(at, Sink::Throws { new_url: false }, arg);
                 }
                 Val { clean: first.clean & !clean::URI, ..first.carried() }
             }
@@ -2157,6 +2266,183 @@ fn has_placeholder(text: &str) -> bool {
 
 fn script_url(text: Option<&str>) -> bool {
     text.is_some_and(|t| t.trim_start().get(..11).is_some_and(|s| s.eq_ignore_ascii_case("javascript:")))
+}
+
+/// Escape raw U+00B7 (`·`) and U+2014 (`—`) in regex snippets as `\u00B7`/`\u2014`.
+fn escape_display_punctuation(text: &str) -> String {
+    text.replace('\u{00B7}', "\\u00B7").replace('\u{2014}', "\\u2014")
+}
+
+/// Bundler static asset imports (`.svg`, `.png`, `.css`, etc.) resolve to static build-time URLs.
+fn static_asset_import(specifier: &str) -> bool {
+    let base = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    let Some((_, ext)) = base.rsplit_once('.') else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "ico"
+            | "bmp"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "otf"
+            | "mp4"
+            | "webm"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "pdf"
+    )
+}
+
+/// A top-level JSX component whose every use in the program is a known non-spread JSX render or
+/// direct call, never passed around as a callback or exported to an open root.
+fn closed_jsx_component(program: &Program, id: FunctionId) -> bool {
+    if !program.frontier.closed[id] || program.demand.renders[id].is_empty() {
+        return false;
+    }
+    let (file, _) = program.calls.functions[id];
+    let function = program.function(id);
+    let Some(name) = function.name.as_deref() else { return false };
+    let mut files = BTreeSet::from([file]);
+    if !function.exported_as.is_empty() {
+        for &(render_file, _) in &program.demand.renders[id] {
+            files.insert(render_file);
+        }
+        for other_file in 0..program.files.len() {
+            if program.imports.of(other_file).any(|(_, to, _)| to == file) {
+                files.insert(other_file);
+            }
+        }
+    }
+    files.into_iter().all(|f| {
+        let facts = &program.files[f];
+        let body_ok = |body: &FlowBody| {
+            let mut refs = Vec::new();
+            for op in &body.ops {
+                if let Op::LoadOuter { to, slot } = op {
+                    let matches_fn = match slot {
+                        Slot::Module(atom) => f == file && facts.atoms[*atom as usize] == name,
+                        Slot::Import { import, name: imp_name } => {
+                            program.imports.of(f).any(|(idx, to, _)| idx == *import && to == file)
+                                && function.exported_as.iter().any(|exp| exp == &facts.atoms[*imp_name as usize])
+                        }
+                        _ => false,
+                    };
+                    if matches_fn {
+                        refs.push(*to);
+                    }
+                }
+            }
+            if refs.is_empty() {
+                return true;
+            }
+            let jsx_locals: BTreeSet<Local> = body
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Alloc { to, kind: AllocKind::Jsx } => Some(*to),
+                    _ => None,
+                })
+                .collect();
+            for r in refs {
+                if body.blocks.iter().any(|b| matches!(b.term, Term::Return(Some(l)) | Term::Throw(l) if l == r)) {
+                    return false;
+                }
+                for op in &body.ops {
+                    if !op.uses().contains(&r) {
+                        continue;
+                    }
+                    let ok = match op {
+                        Op::Store { base, key: Key::Static(k), from } => {
+                            *from == r && facts.atoms[*k as usize] == "type" && jsx_locals.contains(base)
+                        }
+                        Op::Call { callee: CalleeRef::Value(v), args, this, .. } => {
+                            *v == r && *this != Some(r) && args.iter().all(|a| a.value != r)
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        facts.initializer.as_ref().is_none_or(body_ok) && facts.flows.iter().flatten().all(body_ok)
+    })
+}
+
+/// If `local` traces within `cx` to an external text source that `value.rs` already flags on the
+/// same decoder call, return that op index so `report.rs` deduplicates the two engines cleanly.
+fn value_text_source(cx: &Cx, mut local: Local) -> Option<u32> {
+    if cx.function.exported_as.is_empty() && !cx.function.inline && !cx.function.used_as_value {
+        return None;
+    }
+    let host_of = |cx: &Cx, mut base: Local| -> value_text::Host {
+        for _ in 0..8 {
+            let Some(at) = cx.defs[base as usize] else { return value_text::Host::None };
+            match &cx.body.ops[at as usize] {
+                Op::Copy { from, .. } | Op::Assert { from, .. } => base = *from,
+                Op::LoadOuter { slot: Slot::Global(name), .. } => return value_text::global(cx.atom(*name)),
+                Op::Call { new, .. } => {
+                    let Some(name) = observe::callee_name(cx, at) else { return value_text::Host::None };
+                    return value_text::made_by(name, *new);
+                }
+                Op::Load { base: inner, key: Key::Static(k), .. } => {
+                    let Some(inner_at) = cx.defs[*inner as usize] else { return value_text::Host::None };
+                    let h = match &cx.body.ops[inner_at as usize] {
+                        Op::LoadOuter { slot: Slot::Global(g), .. } => value_text::global(cx.atom(*g)),
+                        Op::Call { new, .. } => {
+                            observe::callee_name(cx, inner_at).map_or(value_text::Host::None, |n| value_text::made_by(n, *new))
+                        }
+                        _ => value_text::Host::None,
+                    };
+                    return value_text::field(h, Some(cx.atom(*k))).0;
+                }
+                _ => return value_text::Host::None,
+            }
+        }
+        value_text::Host::None
+    };
+    for _ in 0..8 {
+        let at = cx.defs[local as usize]?;
+        match &cx.body.ops[at as usize] {
+            Op::Copy { from, .. } | Op::Assert { from, .. } => local = *from,
+            Op::Load { base, key: Key::Static(k), .. } => {
+                let h = host_of(cx, *base);
+                if value_text::field(h, Some(cx.atom(*k))).1 != 0 {
+                    return Some(at);
+                }
+                return None;
+            }
+            Op::Call { this: Some(receiver), .. } => {
+                let name = observe::callee_name(cx, at)?;
+                let h = host_of(cx, *receiver);
+                if value_text::method(h, name).1 != 0 {
+                    return Some(at);
+                }
+                if value_text::keeps_grammar(name) {
+                    local = *receiver;
+                    continue;
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// A style component's children are known at its JSX render sites. Keep the
@@ -2920,7 +3206,7 @@ mod tests {
         let cx = Cx::new(&program, &program.summaries, id).unwrap();
         let roots = Roots::find(&program);
         let table = vec![Summary::default(); program.calls.functions.len()];
-        let (summary, _) = walk(&program, &table, &roots, &Backtracking::new(&program), cx.id).unwrap();
+        let (summary, _) = walk(&program, &table, &roots, &Backtracking::new(&program), &[], cx.id).unwrap();
         let ret = summary.ret.unwrap();
         assert_eq!(ret.params, 1);
         assert_eq!(ret.clean & (clean::LT | clean::AMP), clean::LT | clean::AMP);
