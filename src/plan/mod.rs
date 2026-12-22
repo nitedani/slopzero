@@ -142,7 +142,7 @@ pub fn run_with_budget(
     plan.budget.limit_ms = budget.limit_ms();
     plan.budget.analysis_ms = analysis_ms;
     plan.budget.planning_ms = plan_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    plan.budget.complete = plan.budget.not_reached == 0;
+    plan.budget.complete = plan.budget.not_reached == 0 && !budget.expired();
     assert_eq!(plan.budget.found, plan.budget.checked + plan.budget.rejected + plan.budget.not_reached);
     plan
 }

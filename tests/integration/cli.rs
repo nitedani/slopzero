@@ -519,7 +519,38 @@ fn findings_sort_canonically_by_priority_and_impact() {
     assert!(text.contains("slopzero: 3 finding(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
     assert_eq!(text.matches("-- P1 critical").count(), 1, "{text}");
     assert!(text.contains("\n-- P3 medium (1) --\n\nP3[nested-ternary]: "), "{text}");
-    assert!(!text.contains("\nBudget "), "{text}");
+    assert!(text.contains("\nBudget 20s: analysis "), "{text}");
+}
+
+#[test]
+fn repeated_conditions_and_predicate_returns_respect_effects_and_function_boundaries() {
+    let source = r#"if (ok) {} else if ((ok)) {}
+a && b && (a)
+a && (b || a)
+get() || get()
+import('./a') || import('./a')
+function isReady() { function nested() { return 1 } return true }
+function hasItems() { if (ok) return []; return {} }
+const canRead = (): boolean => { return 0 }
+const shouldRun = (): string => result
+const isShort = () => 1
+function outer() { function isInner() { return 'yes' } }
+"#;
+    let td = repo(&[("src/check.ts", source)]);
+    let (_, report) = json(td.path(), &["--only", "repeated-condition,predicate-returns-non-boolean"]);
+    let lines = |rule: &str| {
+        let mut lines: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule"] == rule)
+            .map(|f| f["span"]["line"].as_u64().unwrap())
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(lines("repeated-condition"), [1, 2]);
+    assert_eq!(lines("predicate-returns-non-boolean"), [7, 9, 11]);
 }
 
 #[test]
@@ -528,7 +559,7 @@ fn budget_flag_and_config_control_limit_without_altering_exit_code() {
     write(td.path(), "src/load.ts", LOST_ERROR);
     let (status, report) = json(td.path(), &[]);
     assert_eq!(status, 1);
-    assert!(report["plan"]["budget"]["limit_ms"].is_null());
+    assert_eq!(report["plan"]["budget"]["limit_ms"], 20_000);
     assert_eq!(report["plan"]["budget"]["complete"], true);
 
     let (status, report) = json(td.path(), &["--budget", "20s"]);
@@ -545,6 +576,11 @@ fn budget_flag_and_config_control_limit_without_altering_exit_code() {
     assert_eq!(report["plan"]["budget"]["limit_ms"], 60_000);
 
     let (status, report) = json(td.path(), &["--budget", "none"]);
+    assert_eq!(status, 1);
+    assert!(report["plan"]["budget"]["limit_ms"].is_null());
+
+    write(td.path(), ".slopzero.toml", "budget = \"none\"\n");
+    let (status, report) = json(td.path(), &[]);
     assert_eq!(status, 1);
     assert!(report["plan"]["budget"]["limit_ms"].is_null());
 

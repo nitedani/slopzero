@@ -151,8 +151,11 @@ impl<'p> At<'_, 'p> {
                 let listed = !top.span.contains(export.span);
                 let unlist = || self.step(format!("remove `{name}` from the export list at {}", self.place(export.span)), export.span);
                 let text = program.snapshot.text(&facts.path)?;
-                let entry = listed.then(|| list_entry(text, export.span).or_else(|| rewrites::unlist(text, export.span))).flatten();
-                let cut = entry.map(|span| Edit::Rewrite { file: self.file, span, text: String::new() });
+                let cut = if listed {
+                    Some(Edit::Rewrite { file: self.file, span: rewrites::unlist(text, export.span)?, text: String::new() })
+                } else {
+                    None
+                };
                 if !used_locally {
                     let decls = BTreeSet::from([decl]);
                     let mut steps =
@@ -674,25 +677,9 @@ pub(super) fn declared(program: &Program, file: FileId, import: usize, name: &st
     None
 }
 
-/// The name at `span` in an `export { … }` list, with the comma that parts it from a neighbour;
-/// `None` when it is alone in the list or the list holds more than names.
-fn list_entry(text: &str, span: Span) -> Option<Span> {
-    let (start, end) = (span.start as usize, span.end as usize);
-    let open = text.get(..start)?.rfind([',', '{'])?;
-    let close = end + text.get(end..)?.find([',', '}'])?;
-    let plain = |s: &str| s.chars().all(|c| c.is_alphanumeric() || c.is_whitespace() || c == '_' || c == '$');
-    if !plain(&text[open + 1..close]) {
-        return None;
-    }
-    let (from, to) = match (&text[open..=open], &text[close..=close]) {
-        (",", _) => (open, end),
-        ("{", ",") => {
-            let next = close + 1 + text[close + 1..].len() - text[close + 1..].trim_start().len();
-            (open + 1 + text[open + 1..].len() - text[open + 1..].trim_start().len(), next)
-        }
-        _ => return None,
-    };
-    Some(super::syntax::span(text, from..to))
+pub(super) fn through_newline(text: &str, end: usize) -> usize {
+    let tail = text[end..].trim_start_matches([' ', '\t', '\r']);
+    tail.strip_prefix('\n').map_or(end, |rest| text.len() - rest.len())
 }
 
 /// The span of `export ` before or at the start of the declaration at `span`, when it is a named export.
@@ -926,7 +913,43 @@ mod tests {
         let last = |edited: Option<String>| edited.map(|t| t.lines().last().unwrap().to_string());
         assert_eq!(last(edited("{ keep, spare }")).as_deref(), Some("export { keep }"));
         assert_eq!(last(edited("{ spare, keep }")).as_deref(), Some("export { keep }"));
-        assert_eq!(last(edited("{ spare }")).as_deref(), Some("export {  }"));
+        assert!(edited("{ spare }").unwrap().ends_with("return 1\n}\n"));
+        let source = "type Spare = number\r\nexport type { Spare, };\r\nexport function keep() { const n: Spare = 1; return n }\r\n";
+        let (program, _, moves) = moves(&[APP, main, ("src/a.ts", source)]);
+        let deletes = of(&moves, MoveKind::Delete);
+        let [one] = deletes[..] else { panic!("{moves:?}") };
+        let patch = crate::plan::patch::materialize(&program, &one.edits).unwrap();
+        assert_eq!(
+            patch.files[0].after.as_deref(),
+            Some("type Spare = number\r\nexport function keep() { const n: Spare = 1; return n }\r\n")
+        );
+    }
+
+    #[test]
+    fn deleting_an_unused_export_removes_its_docs_and_preserves_effects() {
+        let main = ("src/main.ts", "import { keep } from './a'\nconsole.log(keep)\n");
+        let prefix = "export const keep = 1\n";
+        for (init, expected) in [
+            ("42", ""),
+            ("new Map<string, number>()", ""),
+            ("new Map(data.bundles.map((b) => [b.id, b]))", ""),
+            ("new Map(loadEntries())", ";(new Map(loadEntries()));\n"),
+            ("register()", ";(register());\n"),
+        ] {
+            let a = format!("{prefix}/** A lookup. */\nexport const spare = {init};\n");
+            let (program, _, moves) = moves(&[APP, main, ("src/a.ts", &a)]);
+            let deletes = of(&moves, MoveKind::Delete);
+            let [one] = deletes[..] else { panic!("{moves:?}") };
+            let patch = crate::plan::patch::materialize(&program, &one.edits).unwrap();
+            assert_eq!(patch.files[0].after.as_deref().unwrap(), format!("{prefix}{expected}"), "{init}");
+        }
+
+        let a = "import { Map } from 'custom'\nexport const keep = 1\nexport const spare = new Map();\n";
+        let (program, _, moves) = moves(&[APP, main, ("src/a.ts", a)]);
+        let deletes = of(&moves, MoveKind::Delete);
+        let [one] = deletes[..] else { panic!("{moves:?}") };
+        let patch = crate::plan::patch::materialize(&program, &one.edits).unwrap();
+        assert_eq!(patch.files[0].after.as_deref(), Some("import { Map } from 'custom'\nexport const keep = 1\n;(new Map());\n"));
     }
 
     const BAR: (&str, &str) = (

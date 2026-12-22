@@ -18,8 +18,18 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 use oxc_ast::ast::{Expression, TSType};
+use std::collections::HashSet;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    let mut literal_returns = HashSet::new();
+    for node in cx.of_kind(AstType::ReturnStatement) {
+        if let AstKind::ReturnStatement(r) = node.kind()
+            && r.argument.as_ref().is_some_and(non_boolean_literal)
+            && let Some(owner) = cx.enclosing_function(node.id())
+        {
+            literal_returns.insert(owner);
+        }
+    }
     for node in cx.functions() {
         let kind = node.kind();
         let Some(name) = cx.function_name(node.id()) else { continue };
@@ -34,11 +44,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => None,
         };
         let declared = annotation.map(|t| &t.type_annotation).is_some_and(non_boolean_type);
-        let returned = cx.of_kind(AstType::ReturnStatement).any(|n| {
-            matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.as_ref().is_some_and(non_boolean_literal))
-                && cx.enclosing_function(n.id()) == Some(node.id())
-        });
-        if declared || annotation.is_none() && returned {
+        if declared || annotation.is_none() && literal_returns.contains(&node.id()) {
             out.push(cx.finding(&RULE, node.id(), format!("`{name}` reads as a yes/no question but returns something else")));
         }
     }

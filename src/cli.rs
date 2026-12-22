@@ -62,6 +62,7 @@ const AFTER_HELP: &str = concat!(
     "Reading the report from a program\n",
     "  --format html embeds the exact --format json document gzip+base64-encoded inside <script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">.\n",
     "  findings lists every finding. moves lists every checked fix with its patch.\n",
+    "  Fix planning has a 20s budget by default. Use --budget none for unlimited checking.\n",
     "  plan.budget says how many possible fixes were checked and how many were not reached.\n\n",
     "Exit codes\n",
     "  0  No finding at or above --fail-on\n",
@@ -102,7 +103,7 @@ struct Cli {
     #[arg(help_heading = "Report", value_name = "FORMAT", long, value_enum, default_value_t = Format::Text)]
     format: Format,
 
-    /// Stop looking for more fixes after this long: none, 20s, 60s, or 1m. Every rule always runs and every finding is always reported [default: none]
+    /// Set the time budget for finding fixes (20s, 60s, 1m, or none for unlimited). Every rule runs and every finding is reported [default: 20s]
     #[arg(help_heading = "Report", value_name = "DURATION", long, value_parser = parse_budget_arg)]
     budget: Option<BudgetArg>,
 
@@ -354,7 +355,7 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     let budget_limit = match (cli.budget, policy.budget) {
         (Some(arg), _) => arg.0,
         (None, Some(cfg)) => cfg,
-        (None, None) => None,
+        (None, None) => Some(plan::budget::DEFAULT_BUDGET),
     };
     let _plan_run: fn(&Program, &Policy, &[Reported], &targets::Targets, Vec<crate::finding::Finding>) -> plan::Plan = plan::run;
     let budget = plan::Budget::from_option(budget_limit, started);
@@ -805,7 +806,7 @@ const INIT_CONFIG: &str = r#"# slopzero settings: every rule is on by default, s
 # `slopzero --explain <rule>` prints a rule's settings; `slopzero --list-rules` lists every rule.
 
 # fail_on = "p2"                 # p1 (default), p2, p3, p4 or none; --fail-on overrides it
-# budget = "none"                # max time spent checking fixes: none (default), 20s, 60s or 1m; --budget overrides it
+# budget = "20s"                 # time for fixes, e.g. 20s (default), 60s, 1m or none. --budget overrides it
 # exclude = ["scripts/**"]       # added to node_modules, dist, build and the other built-in excludes
 
 [rules]

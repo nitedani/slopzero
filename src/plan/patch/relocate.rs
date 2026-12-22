@@ -3,7 +3,7 @@ use super::{Blocker, Compiler, DeclId, Edit, FileId, FileOp, ModuleId, RepoPath,
 use crate::model::{DeclKind, ImportKind, Init, Liveness, RefTarget, Resolution, Uses};
 use crate::plan::{
     demand::declared,
-    syntax::{pair, parameters, tokens},
+    syntax::{Token, pair, parameters, tokens},
 };
 use std::collections::BTreeSet;
 
@@ -34,6 +34,64 @@ impl Compiler<'_> {
                     }
                 })
             })
+    }
+
+    fn disposable_container(&self, file: FileId, decl: &crate::model::TopDecl, rhs: &[Token]) -> bool {
+        let [new, ctor, ..] = rhs else { return false };
+        if new.text != "new" || !matches!(ctor.text, "Map" | "Set" | "WeakMap" | "WeakSet") {
+            return false;
+        }
+        // A local or imported constructor can run arbitrary code.
+        for reference in &decl.refs {
+            let shadowed = match reference.target {
+                RefTarget::Local(i) => self.base.files[file].decls[i].names.iter().any(|name| name == ctor.text),
+                RefTarget::Import { import, .. } => {
+                    !self.statement(file, import).is_ok_and(|s| s.bindings.iter().all(|b| b.local != ctor.text))
+                }
+            };
+            if shadowed {
+                return false;
+            }
+        }
+        let open = if rhs.get(2).is_some_and(|t| t.text == "<") {
+            let Some(end) = pair(rhs, 2) else { return false };
+            end + 1
+        } else {
+            2
+        };
+        if rhs.get(open).is_none_or(|t| t.text != "(") {
+            return false;
+        }
+        let Some(close) = pair(rhs, open) else { return false };
+        if rhs[close + 1..].iter().any(|t| t.text != ";") {
+            return false;
+        }
+        let args = &rhs[open + 1..close];
+        if args.is_empty() {
+            return true;
+        }
+        // Accept literal entries and array projections like rows.map(row => [row.id, row]).
+        let value = |t: &Token| {
+            matches!(t.text, "." | "," | "[" | "]")
+                || t.text.starts_with(['\'', '"'])
+                || !matches!(t.text, "new" | "delete" | "await" | "yield")
+                    && t.text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        };
+        if matches!(ctor.text, "WeakMap" | "WeakSet") {
+            return false;
+        }
+        if args[0].text == "[" {
+            return args.iter().all(value);
+        }
+        let Some(map) = args.windows(3).position(|w| w[0].text == "." && w[1].text == "map" && w[2].text == "(") else {
+            return false;
+        };
+        let callback = &args[map + 3..];
+        let Some(arrow) = callback.iter().position(|t| t.text == "=>") else { return false };
+        args[..map].iter().all(value)
+            && matches!(&callback[..arrow], [_] | [Token { text: "(", .. }, _, Token { text: ")", .. }])
+            && callback.last().is_some_and(|t| t.text == ")")
+            && callback[arrow + 1..callback.len() - 1].iter().all(value)
     }
 
     pub(super) fn relocate(&mut self, edits: &[Edit]) -> Result<(), Blocker> {
@@ -86,7 +144,7 @@ impl Compiler<'_> {
             self.removed.insert(f);
             self.ops.push(FileOp::Remove(self.path(f).clone()));
         }
-        for &d in &deleted {
+        for d in deleted.clone() {
             let f = p.symbols.decls[d].0;
             if self.removed.contains(&f) {
                 continue;
@@ -110,10 +168,30 @@ impl Compiler<'_> {
                 let Some(i) = t.iter().position(|x| x.text == "=").filter(|_| decl.names.len() == 1 && decl.kind == DeclKind::Const) else {
                     return Err(Blocker::Unsupported(format!("initializer effects in {}", self.path(f))));
                 };
-                format!(";({});", text[t[i].end..r.end].trim().trim_end_matches(';').trim_end())
+                if self.disposable_container(f, decl, &t[i + 1..]) {
+                    String::new()
+                } else {
+                    // The initializer still needs its imports after its binding disappears.
+                    deleted.remove(&d);
+                    format!(";({});", text[t[i].end..r.end].trim().trim_end_matches(';').trim_end())
+                }
             } else {
                 String::new()
             };
+            if !decl.exports.is_empty() {
+                let prior = text[..r.start].trim_end();
+                if prior.ends_with("*/")
+                    && let Some(start) = prior.rfind("/*")
+                    && prior[start..].starts_with("/**")
+                    && !protected_comment(&prior[start..])
+                    && text[prior.len()..r.start].matches('\n').count() <= 1
+                {
+                    r.start = start;
+                }
+            }
+            if replacement.is_empty() && !decl.exports.is_empty() {
+                r.end = crate::plan::demand::through_newline(text, r.end);
+            }
             self.replace(f, r, replacement)?;
         }
         let mut exposed = BTreeSet::new();
@@ -407,6 +485,10 @@ impl Compiler<'_> {
     }
 }
 
+fn protected_comment(text: &str) -> bool {
+    text.contains("@license") || text.contains("@copyright") || text.contains("@ts-check") || text.starts_with("///")
+}
+
 fn comments(text: &str, mut start: usize) -> usize {
     loop {
         let prior = &text[..start];
@@ -424,11 +506,7 @@ fn comments(text: &str, mut start: usize) -> usize {
         } else {
             break;
         };
-        if tail[from..].contains("@license")
-            || tail[from..].contains("@copyright")
-            || tail[from..].contains("@ts-check")
-            || tail[from..].starts_with("///")
-        {
+        if protected_comment(&tail[from..]) {
             break;
         }
         start = from;

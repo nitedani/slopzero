@@ -809,7 +809,7 @@ impl<'a> Judge<'a> {
                 return false;
             }
             let analysis = analyze_as(self.base, self.policy, file_id, after);
-            analysis.facts.parsed && same_module_surface(&self.base.files[file_id], &analysis.facts)
+            analysis.facts.parsed && same_module_surface(self.base, file_id, &analysis.facts, after)
         })
     }
 
@@ -850,7 +850,7 @@ impl<'a> Judge<'a> {
             if !analysis.facts.parsed {
                 return Some(Err(Blocker::Regression(format!("cannot parse {}", change.path))));
             }
-            if !same_module_surface(&self.base.files[file_id], &analysis.facts) {
+            if !same_module_surface(self.base, file_id, &analysis.facts, after) {
                 return None;
             }
             changed_ids.push(file_id);
@@ -992,7 +992,7 @@ impl<'a> Judge<'a> {
                 results[slot].1 = Some(Err(Blocker::Regression(format!("cannot parse {path}"))));
                 continue;
             }
-            if !same_module_surface(&self.base.files[file_id], &analysis.facts) {
+            if !same_module_surface(self.base, file_id, &analysis.facts, after_arc) {
                 continue;
             }
             ready.push(Prepared { slot, file_id, path, after_arc: std::sync::Arc::clone(after_arc), analysis });
@@ -1090,7 +1090,7 @@ impl<'a> Judge<'a> {
     }
 
     /// Exact transitive cone for a modify-only patch, parsing each modified file once so moves
-    /// that keep `exported_surface_affects_importers == false` get a 1-file cone instead of
+    /// that preserve the module surface get a 1-file cone instead of
     /// expanding all transitive importers.
     pub fn exact_cone_files(&self, patch: &Patch) -> Option<BTreeSet<FileId>> {
         if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED {
@@ -1106,7 +1106,7 @@ impl<'a> Judge<'a> {
             }
             touched.insert(id);
             let analysis = analyze_as(self.base, self.policy, id, after);
-            if analysis.facts.parsed && exported_surface_affects_importers(self.base, id, &analysis.facts) {
+            if analysis.facts.parsed && !same_module_surface(self.base, id, &analysis.facts, after) {
                 expand.insert(id);
             }
         }
@@ -1512,7 +1512,7 @@ impl<'a> Judge<'a> {
                     if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
                         return (slot, ConePrep::Early(Err(Blocker::Open(format!("changes entry point exports of {}", change.path)))));
                     }
-                    if exported_surface_affects_importers(self.base, id, &analysis.facts) {
+                    if !same_module_surface(self.base, id, &analysis.facts, after) {
                         surface_changed_base.insert(id);
                     }
                     modified.insert(id, analysis);
@@ -1785,7 +1785,7 @@ impl<'a> Judge<'a> {
                     if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
                         return Some(Err(Blocker::Open(format!("changes entry point exports of {}", change.path))));
                     }
-                    if exported_surface_affects_importers(self.base, id, &analysis.facts) {
+                    if !same_module_surface(self.base, id, &analysis.facts, after) {
                         surface_changed_base.insert(id);
                     }
                     modified.insert(id, analysis);
@@ -3259,122 +3259,55 @@ fn same_uses(a: &crate::model::Uses, b: &crate::model::Uses) -> bool {
     }
 }
 
-/// True when `after` keeps the exact same import edges, exported names, and exported function
-/// signatures as `before` — so no other file's imports or type checks can break.
-fn same_module_surface(before: &crate::model::FileFacts, after: &crate::model::FileFacts) -> bool {
-    if before.imports.len() != after.imports.len() || before.exports.len() != after.exports.len() {
-        return false;
-    }
-    let same_imports = before
-        .imports
-        .iter()
-        .zip(&after.imports)
-        .all(|(a, b)| a.specifier == b.specifier && a.kind == b.kind && a.type_only == b.type_only && same_uses(&a.uses, &b.uses));
-    if !same_imports {
-        return false;
-    }
-    let same_exports = before.exports.iter().zip(&after.exports).all(|(a, b)| a.name == b.name && a.type_only == b.type_only);
-    if !same_exports {
-        return false;
-    }
-    #[derive(PartialEq, Eq)]
-    struct ExportedSig<'a> {
-        name: Option<&'a str>,
-        is_async: bool,
-        is_generator: bool,
-        returns: Option<&'a str>,
-        params: Vec<Option<&'a str>>,
-    }
-    fn exported_sigs(facts: &crate::model::FileFacts) -> Vec<ExportedSig<'_>> {
-        facts
-            .functions
-            .iter()
-            .filter(|f| !f.exported_as.is_empty())
-            .map(|f| ExportedSig {
-                name: f.name.as_deref(),
-                is_async: f.is_async,
-                is_generator: f.is_generator,
-                returns: f.returns.as_deref(),
-                params: f.params.iter().map(|p| p.type_text.as_deref()).collect(),
-            })
-            .collect()
-    }
-    exported_sigs(before) == exported_sigs(after)
-}
-
-fn has_star_consumer(base: &Program, target: FileId) -> bool {
-    for (from, edges) in base.imports.edges.iter().enumerate() {
-        for (idx, edge) in edges.iter().enumerate() {
-            if edge.is_some_and(|(to, _)| to == target) {
-                let imp = &base.files[from].imports[idx];
-                if matches!(imp.uses, crate::model::Uses::All { .. })
-                    || imp.kind == ImportKind::Dynamic
-                    || base.files[from].stars.contains(&idx)
-                {
-                    return true;
-                }
+/// Include bodies for inferred types, and local declarations behind aliases and overloads.
+fn module_surface<'a>(facts: &crate::model::FileFacts, text: &'a str) -> Vec<&'a str> {
+    let mut names = BTreeSet::new();
+    for decl in &facts.decls {
+        if !decl.exports.is_empty() {
+            names.extend(&decl.names);
+        }
+        for reference in &decl.refs {
+            if let RefTarget::Local(i) = reference.target {
+                names.extend(&facts.decls[i].names);
             }
         }
     }
-    false
+
+    // Imports and export lists occupy the gaps between top-level declarations.
+    let mut surface = Vec::new();
+    let mut at = 0;
+    for decl in &facts.decls {
+        let start = decl.span.start as usize;
+        let gap = text[at..start].trim();
+        if !gap.is_empty() {
+            surface.push(gap);
+        }
+        at = decl.span.end as usize;
+        let source = &text[start..at];
+        if !decl.exports.is_empty()
+            || source.starts_with("export")
+            || decl.kind == crate::model::DeclKind::Namespace
+            || decl.names.iter().any(|name| names.contains(name))
+        {
+            surface.push(source);
+        }
+    }
+    surface.push(text[at..].trim());
+    surface
 }
 
-/// Whether modifying `id` to `after` can affect any importer of `id`. Returns `false` when the
-/// module surface is unchanged OR when the only export change is removing export(s) with zero
-/// named referrers and zero star/namespace/dynamic consumers.
-fn exported_surface_affects_importers(base: &Program, id: FileId, after: &crate::model::FileFacts) -> bool {
+fn same_module_surface(base: &Program, id: FileId, after: &crate::model::FileFacts, text: &str) -> bool {
     let before = &base.files[id];
-    if same_module_surface(before, after) {
-        return false;
-    }
-    if has_star_consumer(base, id) {
-        return true;
-    }
-    if before.imports.len() != after.imports.len()
-        || !before
+    let Some(original) = base.snapshot.text(&before.path) else { return false };
+    before.imports.len() == after.imports.len()
+        && before
             .imports
             .iter()
             .zip(&after.imports)
             .all(|(a, b)| a.specifier == b.specifier && a.kind == b.kind && a.type_only == b.type_only && same_uses(&a.uses, &b.uses))
-    {
-        return true;
-    }
-    let after_exports: BTreeSet<(&str, bool)> = after.exports.iter().map(|e| (e.name.as_str(), e.type_only)).collect();
-    let before_exports: BTreeSet<(&str, bool)> = before.exports.iter().map(|e| (e.name.as_str(), e.type_only)).collect();
-    // Any newly added export or changed type_only flag can affect importers.
-    if !after_exports.is_subset(&before_exports) {
-        return true;
-    }
-    // Every removed export must have zero referrers in `base.referrers`.
-    for (old_idx, e) in before.exports.iter().enumerate() {
-        if !after_exports.contains(&(e.name.as_str(), e.type_only)) && base.referrers.contains_key(&(id, old_idx)) {
-            return true;
-        }
-    }
-    let surviving_names: BTreeSet<&str> = after.exports.iter().map(|e| e.name.as_str()).collect();
-    #[derive(PartialEq, Eq)]
-    struct ExportedSig<'a> {
-        name: Option<&'a str>,
-        is_async: bool,
-        is_generator: bool,
-        returns: Option<&'a str>,
-        params: Vec<Option<&'a str>>,
-    }
-    fn sigs<'a>(facts: &'a crate::model::FileFacts, surviving_names: &BTreeSet<&str>) -> Vec<ExportedSig<'a>> {
-        facts
-            .functions
-            .iter()
-            .filter(|f| f.exported_as.iter().any(|n| surviving_names.contains(n.as_str())))
-            .map(|f| ExportedSig {
-                name: f.name.as_deref(),
-                is_async: f.is_async,
-                is_generator: f.is_generator,
-                returns: f.returns.as_deref(),
-                params: f.params.iter().map(|p| p.type_text.as_deref()).collect(),
-            })
-            .collect()
-    }
-    sigs(before, &surviving_names) != sigs(after, &surviving_names)
+        && before.exports.len() == after.exports.len()
+        && before.exports.iter().zip(&after.exports).all(|(a, b)| a.name == b.name && a.type_only == b.type_only)
+        && module_surface(before, original) == module_surface(after, text)
 }
 
 /// Files whose `missing()` import diagnostics can differ between `base` and `head`: changed files,
@@ -3526,6 +3459,54 @@ mod tests {
     use crate::model::{DeclId, FileId, MachineKind, Program, RepoPath, StateMachine};
     use crate::plan::{Board, Edit};
     use crate::snapshot::Snapshot;
+
+    #[test]
+    fn changed_export_declarations_recheck_importers() {
+        use crate::plan::patch::{FileOp, Patch};
+        let source = r#"type Data = string
+export type Id = number
+export interface Item { id: Id }
+export enum State { Ready }
+export class Box { value = 0 }
+export const count = 0
+export function read<T>(value = 1) { return value }
+export function parse(s: string): Data
+export function parse(s: unknown) { return String(s) }
+function privateHelper() { return false }
+const local = 1, other = 2
+export { local as publicValue }
+"#;
+        let (base, raw) = analyze(&[("api.ts", source), ("main.ts", "import { read } from './api'\nread<string>()\n")], "unused-export");
+        let policy = policy(&base);
+        let judge = super::Judge::at(&base, &policy, raw);
+        let api = file(&base, "api.ts");
+        let caller = file(&base, "main.ts");
+        for (old, new) in [
+            ("<T>", ""),
+            ("Id = number", "Id = string"),
+            ("id: Id", "id?: Id"),
+            ("Ready", "Busy"),
+            ("value = 0", "value = false"),
+            ("count = 0", "count = '0'"),
+            ("value = 1", "value = 'a'"),
+            ("return value", "return [value]"),
+            ("s: string", "s: number"),
+            ("Data = string", "Data = unknown"),
+            ("local as", "other as"),
+        ] {
+            let text = source.replace(old, new);
+            let analysis = super::analyze_as(&base, &policy, api, &text);
+            assert!(analysis.facts.parsed);
+            assert!(!super::same_module_surface(&base, api, &analysis.facts, &text), "{old}");
+            let patch =
+                Patch::from_ops(&base.snapshot, vec![FileOp::Replace(RepoPath::new("api.ts"), 0..source.len(), text.into())]).unwrap();
+            assert_eq!(judge.exact_cone_files(&patch).unwrap(), [api, caller].into(), "{old}");
+        }
+        let private = source.replace("return false", "return true");
+        let patch =
+            Patch::from_ops(&base.snapshot, vec![FileOp::Replace(RepoPath::new("api.ts"), 0..source.len(), private.into())]).unwrap();
+        assert_eq!(judge.exact_cone_files(&patch).unwrap(), [api].into());
+    }
 
     #[test]
     fn proof_rejects_malformed_edits_even_when_only_unused_export_is_enabled() {

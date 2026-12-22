@@ -445,6 +445,9 @@ fn closure_expired_budget_still_verifies_first_batch_and_accounts_for_all_candid
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
     let expired = plan::Budget::of(std::time::Duration::from_millis(1), std::time::Instant::now() - std::time::Duration::from_secs(1));
     assert!(expired.expired());
+    let empty = plan::run_with_budget(&base, &policy, &[], &targets, raw.clone(), expired, 123);
+    assert_eq!(empty.budget.not_reached, 0);
+    assert!(!empty.budget.complete);
     let plan = plan::run_with_budget(&base, &policy, &reported, &targets, raw, expired, 123);
     assert_eq!(plan.budget.limit_ms, Some(1));
     assert_eq!(plan.budget.analysis_ms, 123);

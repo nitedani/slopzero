@@ -45,9 +45,11 @@ Same-repo pull requests scan and comment directly on `pull_request`. After any r
 | `slopzero --format sarif > report.sarif` | SARIF 2.1.0 results for code scanning |
 | `slopzero packages/app` | Findings under one path, with callers elsewhere in the repository |
 | `slopzero --only floating-promise,swallowed-error` | Only the named rules |
-| `slopzero --budget 20s` | Cap time spent checking candidate fixes (default is unlimited) |
+| `slopzero --budget none` | Check candidate fixes without the default 20-second budget |
 
-Every enabled rule runs by default, including all 57 whole-program offline proof engines. The `absent-consumer-break` check runs on a diff. By default, slopzero checks every candidate fix with no time limit; pass `--budget` (`20s`, `60s`, `1m`, `500ms`, or `none`) to cap fix verification time. The report still includes every finding in full and the exit code stays the same.
+Every enabled rule runs by default, including all 57 whole-program offline proof engines. The `absent-consumer-break` check runs on a diff. Fix planning has a **20-second budget** by default. Set `budget` in `.slopzero.toml` or override it with `--budget` (`20s`, `60s`, `1m`, `500ms`, or `none` for unlimited checking).
+
+The clock starts when slopzero starts. Analysis runs to completion and checks already in progress can finish after the deadline. The report still includes every finding and the exit code stays the same. `plan.budget.complete` is false if the deadline expired or any candidate was left unchecked.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 
@@ -81,7 +83,7 @@ Run `slopzero --init` to create `.slopzero.toml` at the repository root.
 
 ```toml
 fail_on = "p2"
-budget = "none"
+budget = "20s"
 exclude = ["scripts/**"]
 
 [rules]

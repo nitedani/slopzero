@@ -27,13 +27,27 @@ fn rewrite_with(file: FileId, lines: &LineIndex<'_>, r: Range<usize>, value: imp
 pub(super) fn unlist(text: &str, s: Span) -> Option<Span> {
     let t = tokens(text, 0..text.len());
     let open = t.iter().rposition(|x| x.text == "{" && x.start < s.start as usize)?;
-    let item = list(&t, open)?
-        .into_iter()
-        .find(|r| !r.is_empty() && t[r.start].start <= s.start as usize && t[r.end - 1].end >= s.end as usize)?;
-    Some(span(text, drop_item(&t, item)))
+    let items = list(&t, open)?;
+    let item = items.iter().find(|r| !r.is_empty() && t[r.start].start <= s.start as usize && t[r.end - 1].end >= s.end as usize)?;
+    if items.len() == 1 {
+        let mut keyword = open.checked_sub(1)?;
+        if t[keyword].text == "type" {
+            keyword = keyword.checked_sub(1)?;
+        }
+        let close = pair(&t, open)?;
+        if t[keyword].text != "export" || t.get(close + 1).is_some_and(|x| x.text == "from") {
+            return None;
+        }
+        let mut end = t[close].end;
+        if let Some(semi) = t.get(close + 1).filter(|x| x.text == ";" && !text[end..x.start].contains('\n')) {
+            end = semi.end;
+        }
+        return Some(span(text, t[keyword].start..super::through_newline(text, end)));
+    }
+    Some(span(text, remove_item(text, &t, item.clone())))
 }
 
-fn remove_argument(text: &str, t: &[Token], item: Range<usize>) -> Range<usize> {
+fn remove_item(text: &str, t: &[Token], item: Range<usize>) -> Range<usize> {
     let mut r = drop_item(t, item);
     if text[..r.end].ends_with(',') {
         r.end += text[r.end..].chars().take_while(|c| matches!(c, ' ' | '\t')).count();
@@ -182,7 +196,7 @@ impl At<'_, '_> {
                 return None;
             }
             let lines = line_cache.entry(file).or_insert_with(|| LineIndex::new(src));
-            edits.push(rewrite_with(file, lines, remove_argument(src, &args, arg), ""));
+            edits.push(rewrite_with(file, lines, remove_item(src, &args, arg), ""));
         }
         let rhs = value.or_else(|| default.map(|eq| &text[t[eq + 1].start..t[r.end - 1].end])).unwrap_or("undefined");
         let ty = written(text, &t, &r, default.unwrap_or(r.end))
@@ -240,7 +254,7 @@ impl At<'_, '_> {
                 local.push_str(&format!(";{nl}  const [{}] = {input}", bindings.join(", ")));
             }
         }
-        edits.insert(0, rewrite(self.file, text, remove_argument(text, &t, r), ""));
+        edits.insert(0, rewrite(self.file, text, remove_item(text, &t, r), ""));
         let body_uses_name = t[close + 1..].iter().any(|tok| tok.text == name);
         if body_uses_name || rhs != "undefined" || local.contains(';') {
             edits.push(insert_local(&t, close, &local, text, self.file)?);

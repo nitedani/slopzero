@@ -63,9 +63,12 @@ fn flatten<'b, 'a>(e: &'b Expression<'a>, operator: oxc_syntax::operator::Logica
 }
 
 fn report_repeats(cx: &Cx, conditions: &[&Expression], message: &str, out: &mut Vec<Finding>) {
+    if conditions.len() < 2 {
+        return;
+    }
     let mut seen = Vec::new();
     for condition in conditions {
-        if !pure(cx, condition.span()) {
+        if !super::is_pure(cx, condition) {
             continue;
         }
         let hash = fingerprint::content(cx.semantic, condition.get_inner_expression().node_id());
@@ -76,21 +79,4 @@ fn report_repeats(cx: &Cx, conditions: &[&Expression], message: &str, out: &mut 
             seen.push(hash);
         }
     }
-}
-
-/// No call, assignment or `await` that could give a different result the second time.
-fn pure(cx: &Cx, span: oxc_span::Span) -> bool {
-    !cx.nodes().any(|n| {
-        span.contains_inclusive(n.kind().span())
-            && matches!(
-                n.kind(),
-                AstKind::CallExpression(_)
-                    | AstKind::NewExpression(_)
-                    | AstKind::AwaitExpression(_)
-                    | AstKind::AssignmentExpression(_)
-                    | AstKind::UpdateExpression(_)
-                    | AstKind::YieldExpression(_)
-                    | AstKind::TaggedTemplateExpression(_)
-            )
-    })
 }
