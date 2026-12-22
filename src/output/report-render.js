@@ -272,7 +272,8 @@ const issueOps = {
 
     const msg = textOps.capitalize(f.message || '');
     const help = f.help && f.help !== f.message ? textOps.capitalize(f.help) : '';
-    const bodyText = msg && help && !msg.toLowerCase().includes(help.toLowerCase()) ? msg + ' — ' + help : (help || msg);
+    const sep = msg && !/[.!?…]$/.test(msg) ? '. ' : ' ';
+    const bodyText = msg && help && !msg.toLowerCase().includes(help.toLowerCase()) ? msg + sep + help : (help || msg);
     if (bodyText && bodyText.toLowerCase() !== title.toLowerCase()) {
       panel.append(domOps.renderInlineText(domOps.el('div', 'issue-msg'), bodyText));
     }
@@ -289,7 +290,7 @@ export const inlineOps = {
     const { model, state } = ctx;
     const summary = modelOps.summarizeActivePatch(model, state);
     const title = model.patchFiles.length
-      ? 'Clears ' + summary.clearedCount + ' of ' + model.visible.length + ' · ' + textOps.count(summary.activeFiles.length, 'file')
+      ? 'Clears ' + summary.clearedCount + ' of ' + model.visible.length + ' across ' + textOps.count(summary.activeFiles.length, 'file')
       : model.visible.length
         ? textOps.count(model.visible.length, 'finding') + ' in ' + textOps.count(model.fileGroups.length, 'file')
         : 'No findings';
@@ -408,7 +409,7 @@ export const inlineOps = {
     const { app, model, state, render } = ctx;
     const panel = domOps.el('div', 'panel', inlineOps.buildHeader(ctx));
     if (!model.fileGroups.length) {
-      panel.append(domOps.el('div', CLS_EMPTY, textOps.count(model.data.files?.analyzed ?? 0, 'file') + ' analyzed · 0 findings'));
+      panel.append(domOps.el('div', CLS_EMPTY, textOps.count(model.data.files?.analyzed ?? 0, 'file') + ' analyzed, 0 findings'));
       app.replaceChildren(panel);
       return;
     }
@@ -490,13 +491,13 @@ export const standaloneOps = {
         domOps.el(
           'div',
           'side-summary',
-          domOps.el('span', 'cut', domOps.el('strong', '', 'Clears ' + clearedCount), ' of ' + model.visible.length + ' · ' + textOps.count(activeFiles.length, 'file')),
+          domOps.el('span', 'cut', domOps.el('strong', '', 'Clears ' + clearedCount), ' of ' + model.visible.length + ' across ' + textOps.count(activeFiles.length, 'file')),
           domOps.el('span', 'mono nowrap', domOps.el('span', 'plus', '+' + totalPlus), ' ', domOps.el('span', 'minus', '−' + totalMinus)),
         ),
       );
     }
     if (!model.fileGroups.length) {
-      side.append(domOps.el('div', CLS_EMPTY, 'No findings · ' + textOps.count(model.data.files?.analyzed ?? 0, 'file') + ' analyzed'));
+      side.append(domOps.el('div', CLS_EMPTY, 'No findings (' + textOps.count(model.data.files?.analyzed ?? 0, 'file') + ' analyzed)'));
       return side;
     }
     if (!files.length) {
@@ -592,7 +593,7 @@ export const standaloneOps = {
       issues.length ? textOps.count(issues.length, 'issue') : null,
       cur.patch ? '+' + cur.patch.plus + ' −' + cur.patch.minus : null,
       cur.priority,
-    ].filter(Boolean).join(' · ');
+    ].filter(Boolean).join(', ');
     pad.append(
       domOps.el(
         'div',

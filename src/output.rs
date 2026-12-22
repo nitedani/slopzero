@@ -267,7 +267,7 @@ fn plan_section(out: &mut String, report: &Report, groups: &[Vec<refactors::Entr
         return;
     }
     if !groups.is_empty() {
-        let _ = writeln!(out, "== Refactors · {} ==\n", count(groups.len(), "group"));
+        let _ = writeln!(out, "== Refactors ({}) ==\n", count(groups.len(), "group"));
         if let Some(line) = refactors::endstate_line(report) {
             let _ = writeln!(out, "{line}\n");
         }
@@ -340,10 +340,10 @@ fn advice_section(out: &mut String, report: &Report) {
     if advice.is_empty() {
         return;
     }
-    let _ = writeln!(out, "== Advice · {} without a checked patch ==\n", count(advice.len(), "suggestion"));
+    let _ = writeln!(out, "== Advice ({} without a checked patch) ==\n", count(advice.len(), "suggestion"));
     for (n, a) in advice.iter().enumerate() {
         let path = a.aims.first().map_or(".", |&i| report.reported[i].finding.path.as_str());
-        let _ = writeln!(out, "{}. {}: {path} ({} · {})", n + 1, a.kind.as_str(), a.classification.replace('_', " "), a.reason);
+        let _ = writeln!(out, "{}. {}: {path} ({}: {})", n + 1, a.kind.as_str(), a.classification.replace('_', " "), a.reason);
         for step in &a.steps {
             let _ = writeln!(out, "   {}", step.text);
         }
@@ -620,7 +620,7 @@ fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
                 delta => format!("{name} {base} → {head} ({delta:+})"),
             })
             .collect();
-        line("mass", rows.join(" · "));
+        line("mass", rows.join(", "));
     }
     let coverage = &report.coverage;
     if coverage.functions > 0 || coverage.types > 0 {
@@ -659,7 +659,7 @@ fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
         match history.state {
             HistoryState::NotGit => "none (not a git repository); history rules did not run".into(),
             HistoryState::Shallow => {
-                format!("{} commits read (shallow clone — run `git fetch --unshallow` for full history)", history.commits.len())
+                format!("{} commits read (shallow clone; run `git fetch --unshallow` for full history)", history.commits.len())
             }
             HistoryState::Complete => format!("{} commits read", history.commits.len()),
         },

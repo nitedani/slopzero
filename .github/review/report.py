@@ -1,5 +1,6 @@
 """Turn one slopzero range scan into a PR comment. Never execute code from the PR."""
 
+import hashlib
 import html
 import json
 import os
@@ -64,7 +65,10 @@ def labels(paths):
 
 
 class Sources:
-    def __init__(self, repo, report, first):
+    def __init__(self, repo, report, first, pr_number=None, changed_files=None):
+        self.repo = repo
+        self.pr_number = pr_number if type(pr_number) is int and pr_number > 0 else None
+        self.changed_files = set(changed_files) if changed_files is not None else None
         root = f"https://github.com/{repo}/blob"
         self.head = f'{root}/{report["head"]}'
         base = report.get("base") or ""
@@ -75,7 +79,8 @@ class Sources:
     def link(self, item, at_base=False):
         # A deleted test can belong to a file that is gone from the head.
         removed = item.get("rule") == "deleted-test"
-        blob = self.base if removed or at_base else self.head
+        use_base = removed or at_base
+        blob = self.base if use_base else self.head
         path = item["path"]
         line = item["span"]["line"]
         label = self.names[path]
@@ -84,7 +89,7 @@ class Sources:
         if type(line) is not int or not 0 < line <= 2**32 - 1:
             return code(label)
         label = f"{label}:{line}"
-        if not blob or any(piece in ("", ".", "..") for piece in path.split("/")):
+        if any(piece in ("", ".", "..") for piece in path.split("/")):
             return code(label)
         try:
             encoded = path.encode()
@@ -92,7 +97,15 @@ class Sources:
             return code(label)
         if len(encoded) > 4096:
             return code(label)
-        url = f"{blob}/{urllib.parse.quote(encoded)}#L{line}"
+        in_diff = self.pr_number is not None and (self.changed_files is None or path in self.changed_files)
+        if in_diff:
+            digest = hashlib.sha256(encoded).hexdigest()
+            side = "L" if use_base else "R"
+            url = f"https://github.com/{self.repo}/pull/{self.pr_number}/files#diff-{digest}{side}{line}"
+        elif blob:
+            url = f"{blob}/{urllib.parse.quote(encoded)}#L{line}"
+        else:
+            return code(label)
         rule = item.get("rule", "")
         title = f' title="{rule}"' if re.fullmatch("[a-z0-9-]{1,80}", rule) else ""
         link = f'<a href="{url}"{title}>{escape(label)}</a>'
@@ -131,6 +144,91 @@ def excerpt(text, width):
     return short + "…"
 
 
+METRIC_RULES = frozenset({
+    "ai-markdown-slop",
+    "ai-prose-comment",
+    "branch-accretion",
+    "cognitive-complexity",
+    "deleted-test",
+    "god-module",
+    "history-comment",
+    "hotspot-function",
+    "hub-module",
+    "long-comment",
+    "low-cohesion-class",
+    "low-cohesion-module",
+    "narration-comment",
+    "patch-pileup",
+    "pr-oversized",
+    "state-accretion",
+    "surface-growth",
+    "time-in-test",
+    "wall-clock-assertion",
+})
+
+PR_WIDE_RULES = frozenset({"pr-oversized"})
+
+
+def format_diff_block(patch, max_bytes=3200):
+    files = patch.get("files") or ()
+    chunks = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        header = entry.get("header") or ""
+        hunks = entry.get("hunks") or ()
+        if header:
+            chunks.append(header.rstrip("\n"))
+        for hunk in hunks:
+            if isinstance(hunk, str) and hunk.strip():
+                chunks.append(hunk.rstrip("\n"))
+    if not chunks:
+        return ""
+    raw = "\n".join(chunks)
+    # Strip control characters except newlines and tabs, and prevent blank lines
+    # from closing the surrounding HTML block in GitHub Markdown.
+    cleaned_lines = []
+    for line in raw.splitlines():
+        safe = "".join(c if c == "\t" or unicodedata.category(c)[0] != "C" else " " for c in line)
+        cleaned_lines.append(safe if safe != "" else " ")
+    text = "\n".join(cleaned_lines)
+    encoded = text.encode()
+    if len(encoded) > max_bytes:
+        text = encoded[:max_bytes].decode("utf-8", "ignore").rstrip() + "\n..."
+    return f'<pre lang="diff"><code>{escape(text)}</code></pre>'
+
+
+def finding_patches(report):
+    moves = report.get("moves") or ()
+    patches = (report.get("plan") or {}).get("patches") or ()
+    by_id = {p["id"]: p for p in patches if isinstance(p, dict) and isinstance(p.get("id"), str)}
+    included = set((report.get("plan") or {}).get("endstate", {}).get("included") or ())
+    mapping = {}
+    for idx, move in enumerate(moves):
+        if not isinstance(move, dict):
+            continue
+        patch = by_id.get(move.get("patchId"))
+        if not patch:
+            continue
+        preferred = idx in included
+        for finding_idx in move.get("clearsIndices") or ():
+            if type(finding_idx) is not int or finding_idx < 0:
+                continue
+            prev = mapping.get(finding_idx)
+            if prev is None or (preferred and not prev[0]):
+                mapping[finding_idx] = (preferred, patch)
+    return {k: v[1] for k, v in mapping.items()}
+
+
+def suggestion_block(patch):
+    if not patch:
+        return ""
+    diff_html = format_diff_block(patch)
+    if not diff_html:
+        return ""
+    return f"<details><summary>Suggested fix</summary>{diff_html}</details>\n"
+
+
 def evidence(item, details, sources):
     notes = []
     if details:
@@ -148,7 +246,7 @@ def evidence(item, details, sources):
         note = prose(excerpt(clean(step["note"]), 300))
         at_base = not item.get("trace") and "at base" in step["note"]
         if at_base or (step["path"], step["span"]["line"]) != (item["path"], item["span"]["line"]):
-            note = sources.link(step, at_base=at_base) + " · " + note
+            note = sources.link(step, at_base=at_base) + ": " + note
         used += len(note.encode()) + len("<br>")
         if used > 12000:
             notes.append("More evidence in the full report.")
@@ -159,77 +257,104 @@ def evidence(item, details, sources):
     return "<details><summary>Evidence</summary><p>" + "<br>".join(notes) + "</p></details>\n"
 
 
-def lead(item, sources):
+def lead(item, sources, patch=None):
     message, action = diagnosis(item)
     title = excerpt(message, 140)
-    where = f'{sources.link(item)} · {item["priority"]}'
+    meta = item["priority"]
     if item.get("status") == "worsened":
-        where += " · worsened"
+        meta += ", worsened"
+    if item.get("rule") in PR_WIDE_RULES:
+        where = meta
+    else:
+        where = f"{sources.link(item)} ({meta})"
     result = f"<p><strong>{prose(title)}</strong><br>{where}</p>\n"
     details = message if title != message else ""
-    if action and len(action) <= 140:
+    if action and len(action) <= 180:
         result += f"<p>{prose(action)}</p>\n"
     elif action:
         details = (details + " " + action).strip()
-    return result + evidence(item, details, sources)
+    return result + suggestion_block(patch) + evidence(item, details, sources)
 
 
-ROW = "<li>{message}<br>{places}</li>\n"
-FOLDED_ROW = "<li><details><summary>{message} ({count:,})</summary>{places}</details></li>\n"
+ROW = "<li><strong>{message}</strong>{places}{action}{fix}</li>\n"
+OVERFLOW_PLACES = "{shown} <details><summary>+{extra:,} more</summary>{rest}</details>"
 
 
-def grouped_rows(groups, sources, room):
+def grouped_rows(groups, sources, patches, room):
     # Take P1s first. Interleave the other tiers while allocating space so
     # one large group doesn't crowd out every example of a lower priority.
     lower = zip_longest(groups["P2"], groups["P3"], groups["P4"])
     rows = {p: {} for p in groups}
-    for item in chain(groups["P1"], chain.from_iterable(lower)):
-        if item is None:
+    for pair in chain(groups["P1"], chain.from_iterable(lower)):
+        if pair is None:
             continue
+        idx, item = pair
         group = rows[item["priority"]]
-        message, _ = diagnosis(item)
-        key = item["rule"], message
-        links = group.get(key, [])
-        link = sources.link(item)
-        # Charge a diagnostic once and fold long lists of occurrences.
-        if not links:
-            room -= len(prose(excerpt(message, 180)).encode()) + len(ROW)
-        elif len(links) == 3:
-            room -= len(FOLDED_ROW) - len(ROW)
-        room -= len(link.encode()) + 2
-        if room < 0:
+        message, action = diagnosis(item)
+        key = item["rule"], message, action
+        entry = group.get(key)
+        link = "" if item.get("rule") in PR_WIDE_RULES else sources.link(item)
+        msg_html = prose(excerpt(message, 180))
+        act_html = ("<br>" + prose(excerpt(action, 160))) if action else ""
+        fix_html = ""
+        if entry is None:
+            patch = patches.get(idx)
+            if patch and room > 4000:
+                fix_html = suggestion_block(patch)
+            cost = len(msg_html.encode()) + len(act_html.encode()) + len(ROW) + len(fix_html.encode())
+        else:
+            cost = len(OVERFLOW_PLACES) if len(entry["links"]) == 3 else 0
+        if link:
+            cost += len(link.encode()) + 2
+        if room - cost < 0:
             break
-        group.setdefault(key, []).append(link)
+        room -= cost
+        if entry is None:
+            entry = {"links": [], "count": 0, "fix": fix_html}
+            group[key] = entry
+        entry["count"] += 1
+        if link:
+            entry["links"].append(link)
     return rows
 
 
-def more_findings(groups, sources, room):
-    rows = grouped_rows(groups, sources, room)
-    counts = {p: sum(map(len, group.values())) for p, group in rows.items()}
+def format_places(links):
+    if not links:
+        return ""
+    if len(links) <= 3:
+        return "<br>" + ", ".join(links)
+    shown = ", ".join(links[:3])
+    rest = ", ".join(links[3:])
+    return "<br>" + OVERFLOW_PLACES.format(shown=shown, extra=len(links) - 3, rest=rest)
+
+
+def more_findings(groups, sources, patches, room):
+    rows = grouped_rows(groups, sources, patches, room)
+    counts = {p: sum(entry["count"] for entry in group.values()) for p, group in rows.items()}
     total = sum(map(len, groups.values()))
     shown = sum(counts.values())
     if not shown:
         return "", 0
     label = "Other findings" if shown < total else f"{shown:,} more finding{'s' if shown != 1 else ''}"
     if 0 < counts["P1"] < shown:
-        label += f' · {counts["P1"]:,} P1'
+        label += f' ({counts["P1"]:,} P1)'
     sections = []
     for priority, group in rows.items():
         if not group:
             continue
         lines = []
-        for (_, message), links in group.items():
-            template = FOLDED_ROW if len(links) > 3 else ROW
-            lines.append(template.format(message=prose(excerpt(message, 180)), places=", ".join(links), count=len(links)))
+        for (_, message, action), entry in group.items():
+            msg_html = prose(excerpt(message, 180))
+            act_html = ("<br>" + prose(excerpt(action, 160))) if action else ""
+            places = format_places(entry["links"])
+            lines.append(ROW.format(message=msg_html, places=places, action=act_html, fix=entry["fix"]))
         listing = "<ul>\n" + "".join(lines) + "</ul>"
         count, available = counts[priority], len(groups[priority])
-        title = f"{priority} · {count:,}" if count == available else f"{priority} · {count:,} of {available:,}"
-        if count > 3 and total != available:
-            sections.append(f"<details><summary>{title}</summary>{listing}</details>")
-        elif priority == "P1" and count < shown:
+        title = f"{priority} ({count:,})" if count == available else f"{priority} ({count:,} of {available:,})"
+        if priority == "P1" and count < shown:
             sections.append(listing)
         else:
-            sections.append(f"<strong>{priority}</strong>{listing}")
+            sections.append(f"<p><strong>{title}</strong></p>\n{listing}")
     return f"<details><summary>{label}</summary>\n" + "\n".join(sections) + "\n</details>\n", shown
 
 
@@ -248,7 +373,13 @@ def scan_gaps(report):
     return ", ".join(gaps)
 
 
-def comment(report, repo, run):
+def finding_sort_key(pair):
+    _, item = pair
+    is_metric = 1 if item.get("rule") in METRIC_RULES else 0
+    return (is_metric, -item.get("impact", 0))
+
+
+def comment(report, repo, run, pr_number=None, changed_files=None):
     items = report["findings"]
     if len(items) != report["summary"]["total"]:
         raise ValueError("incomplete report")
@@ -256,26 +387,27 @@ def comment(report, repo, run):
     url = f"https://github.com/{repo}/actions/runs/{int(run)}"
     gaps = scan_gaps(report)
     if gaps:
-        body += f"<p><strong>Incomplete scan</strong> · {gaps}</p>\n"
+        body += f"<p><strong>Incomplete scan:</strong> {gaps}</p>\n"
     if not items:
         label = "Full report" if gaps else "No new or worsened findings"
         base = report.get("base") or ""
         head = report.get("head") or ""
-        rev = f" · {code(base[:7] + '..' + head[:7])}" if is_sha(base) and is_sha(head) else ""
+        rev = f" ({code(base[:7] + '..' + head[:7])})" if is_sha(base) and is_sha(head) else ""
         return body + f'<p><a href="{url}">{label}</a>{rev}</p>'
 
+    patches = finding_patches(report)
     groups = {priority: [] for priority in ("P1", "P2", "P3", "P4")}
-    for item in items:
-        groups[item["priority"]].append(item)
+    for idx, item in enumerate(items):
+        groups[item["priority"]].append((idx, item))
     for group in groups.values():
-        group.sort(key=lambda i: i.get("impact", 0), reverse=True)
-    first = next(group for group in groups.values() if group).pop(0)
-    sources = Sources(repo, report, first)
-    body += lead(first, sources)
+        group.sort(key=finding_sort_key)
+    first_idx, first = next(group for group in groups.values() if group).pop(0)
+    sources = Sources(repo, report, first, pr_number=pr_number, changed_files=changed_files)
+    body += lead(first, sources, patch=patches.get(first_idx))
     # Reserve space for the summaries, closing tags and report link.
-    extra, shown = more_findings(groups, sources, 64000 - len(body.encode()))
+    extra, shown = more_findings(groups, sources, patches, 64000 - len(body.encode()))
     shown += 1
-    count = f"{shown:,} of {len(items):,} shown · " if shown < len(items) else ""
+    count = f"Showing {shown:,} of {len(items):,} findings. " if shown < len(items) else ""
     return body + extra + f'<p><sub>{count}<a href="{url}">Full report</a></sub></p>'
 
 
@@ -355,7 +487,7 @@ def resolve_prs(event, repo, api=None):
     return sorted(matches, key=lambda pr: pr["number"])
 
 
-def report_packet(target, report, run):
+def report_packet(target, report, run, changed_files=None):
     repo, number, base, head = target["repository"], target["number"], target["base"], target["head"]
     if (
         not isinstance(repo, str)
@@ -367,7 +499,7 @@ def report_packet(target, report, run):
         or not is_sha(base)
     ):
         raise ValueError("the scan does not match the pull request")
-    body = comment(report, repo, run)
+    body = comment(report, repo, run, pr_number=number, changed_files=changed_files)
     return {"repository": repo, "number": number, "base": base, "head": head, "body": body}
 
 
@@ -452,12 +584,22 @@ def fetch_and_scan(target, repo, run_id, api=None, run_cmd=subprocess.run):
             return skip_packet(f"Pull request #{number} moved during base refresh; skipping.")
         raw = scan_diff(base)
 
+    def diff_files(base_sha):
+        res = run_cmd(
+            ["git", "-C", "repo", "diff", "--name-only", f"{base_sha}...{head}"],
+            check=False, capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            return None
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
     Path("slopzero.json").write_bytes(raw)
     report_data = json.loads(raw)
     packet = report_packet(
         {"repository": repo, "number": number, "base": base, "head": head},
         report_data,
         run_id,
+        changed_files=diff_files(base),
     )
     return packet
 

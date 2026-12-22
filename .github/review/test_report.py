@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -55,8 +56,11 @@ class TestComment(unittest.TestCase):
         body = packet["body"]
         self.assertTrue(body.startswith(report.MARKER + "\n"))
         visible, folded = body.split("<details>", 1)
-        self.assertIn(f"https://github.com/{REPO}/blob/{SHA}/src/a%20%28copy%29/queue%231.ts#L23", visible)
-        self.assertIn("queue#1.ts:23</a> · P1", visible)
+        digest = hashlib.sha256(b"src/a (copy)/queue#1.ts").hexdigest()
+        self.assertIn(f"https://github.com/{REPO}/pull/17/files#diff-{digest}R23", visible)
+        self.assertIn("queue#1.ts:23</a> (P1)", visible)
+        self.assertNotIn("·", body)
+        self.assertNotIn("—", body)
         self.assertIn("The listener drops the reply.", visible)
         self.assertIn("Register it before sending.", visible)
         self.assertNotIn("callback throws", visible)
@@ -81,7 +85,7 @@ class TestComment(unittest.TestCase):
         self.assertNotIn("any-type", re.sub("<[^>]+>", "", body))
         self.assertNotIn("finding", body)
         self.assertNotIn("<details", body)
-        self.assertEqual(body.count("#L23"), 1)
+        self.assertEqual(body.count("#diff-"), 1)
         self.assertNotIn(SHA[:9], re.sub(r'href="[^"]+"', "", body))
 
     def test_long_diagnostic_and_redundant_help(self):
@@ -103,7 +107,12 @@ class TestComment(unittest.TestCase):
     def test_trace_and_removed_checks_use_their_own_revisions(self):
         call = {"path": "ui/start.ts", "span": {"line": 8}, "note": "passes an empty object"}
         item = dict(finding(), traceInput="read({})", trace=[call], evidence={"reason": "receiver is undefined"})
-        body = report.report_packet(TARGET, dict(scan(item), schema=6), 2)["body"]
+        body = report.report_packet(
+            TARGET,
+            dict(scan(item), schema=6),
+            2,
+            changed_files=["src/a (copy)/queue#1.ts"],
+        )["body"]
         self.assertIn("Evidence", body)
         self.assertIn("Input <code>read({})</code>", body)
         self.assertIn("receiver is undefined", body)
@@ -111,18 +120,27 @@ class TestComment(unittest.TestCase):
         self.assertIn(f"/blob/{SHA}/ui/start.ts#L8", body)
         item = dict(finding(), witness=[dict(call, note="`assert` at base")])
         merge_base = "d" * 40
-        body = report.report_packet(TARGET, dict(scan(item), base=merge_base), 2)["body"]
+        body = report.report_packet(
+            TARGET,
+            dict(scan(item), base=merge_base),
+            2,
+            changed_files=["src/a (copy)/queue#1.ts"],
+        )["body"]
         self.assertIn(f"/blob/{merge_base}/ui/start.ts#L8", body)
         self.assertNotIn(f"/blob/{SHA}/ui/start.ts#L8", body)
 
-    def test_removed_test_file_links_to_the_scanned_base(self):
+    def test_removed_test_file_links_to_the_left_diff_or_base(self):
         removed = dict(finding(), rule="deleted-test", path="test/removed.ts", span={"line": 1})
         base = "d" * 40
+        digest = hashlib.sha256(b"test/removed.ts").hexdigest()
         for result in [scan(removed), scan(finding("P1"), removed)]:
             packet = report.report_packet(TARGET, dict(result, base=base), 2)
-            self.assertIn(f"/blob/{base}/test/removed.ts#L1", packet["body"])
-            self.assertNotIn(f"/blob/{SHA}/test/removed.ts", packet["body"])
+            self.assertIn(f"/pull/17/files#diff-{digest}L1", packet["body"])
             self.assertEqual(packet["base"], EVENT["pull_request"]["base"]["sha"])
+            # When changed_files excludes the path, falls back to base blob (never head blob).
+            fallback = report.report_packet(TARGET, dict(result, base=base), 2, changed_files=[])
+            self.assertIn(f"/blob/{base}/test/removed.ts#L1", fallback["body"])
+            self.assertNotIn(f"/blob/{SHA}/test/removed.ts", fallback["body"])
 
     def test_distinct_short_names_and_repeated_diagnostics(self):
         paths = ["pkg/api/util/index.ts", "pkg/ui/util/index.ts", "test/server/index.ts",
@@ -130,23 +148,26 @@ class TestComment(unittest.TestCase):
         items = [dict(finding("P3", "same warning"), path=p) for p in paths]
         body = report.report_packet(TARGET, scan(finding(), *items), 2)["body"]
         self.assertEqual(body.count("Same warning."), 1)
-        self.assertEqual(body.count("#L23"), 7)
+        self.assertEqual(body.count("#diff-"), 7)
         for label in [
             "api/util/index.ts", "ui/util/index.ts", "server/index.ts",
             "src/δ/Case.ts", "src/δ/case.ts", "مرحبا 🌍.ts",
         ]:
             self.assertIn(f">{label}:23</a>", body)
-        self.assertIn("%20%F0%9F%8C%8D.ts#L23", body)
+        emoji_digest = hashlib.sha256("src/مرحبا 🌍.ts".encode()).hexdigest()
+        self.assertIn(f"#diff-{emoji_digest}R23", body)
 
     def test_no_link_to_invalid_paths_or_lines(self):
         for path, line in [("../a.ts", 1), ("a/./b", 1), ("/a.ts", 1), ("", 1), ("a.ts", True), ("a.ts", 0)]:
             item = dict(finding(), path=path, span={"line": line})
-            self.assertNotIn("/blob/", report.report_packet(TARGET, scan(item), 2)["body"])
+            body = report.report_packet(TARGET, scan(item), 2)["body"]
+            self.assertNotIn("/blob/", body)
+            self.assertNotIn("#diff-", body)
 
     def test_hostile_filename_and_message(self):
         item = finding(message="` @someone\n</li><img src=x>\n\u202e")
         item["path"] = "evil]\n`@org/bad.ts"
-        body = report.report_packet(TARGET, scan(item), 2)["body"]
+        body = report.report_packet(TARGET, scan(item), 2, changed_files=[])["body"]
         self.assertNotIn("@", body)
         self.assertNotIn("\u202e", body)
         self.assertNotIn("<img src=x>", body)
@@ -158,7 +179,7 @@ class TestComment(unittest.TestCase):
         item = dict(finding(message=text), path='src/"@org#123.ts', help='</p>\n\n![x](https://bad.test/a) &amp;',
                     traceInput="</code><svg/onload=bad>", evidence={"reason": text},
                     trace=[dict(finding(), note="</details>\n\n" + report.MARKER + " @org/name")])
-        body = report.report_packet(TARGET, scan(item, finding("P4", text)), 2)["body"]
+        body = report.report_packet(TARGET, scan(item, finding("P4", text)), 2, changed_files=[])["body"]
         self.assertEqual(body.count(report.MARKER), 1)
         self.assertEqual(body.count("<img"), 1)
         self.assertNotIn("<svg", body)
@@ -211,12 +232,55 @@ class TestComment(unittest.TestCase):
         packet = report.report_packet(TARGET, scan(*repeated, finding("P3", "medium"), finding("P4", "low")), 2)
         body = packet["body"]
         self.assertLess(len(body.encode()), 65536)
-        shown = int(re.search(r"(\d+) of 10,000 shown", body)[1])
-        self.assertEqual(shown, body.count("#L"))
+        shown = int(re.search(r"Showing (\d+) of 10,000 findings", body)[1])
+        self.assertEqual(shown, body.count("#diff-"))
         self.assertIn("Medium.", body)
         self.assertIn("Low.", body)
         self.assertIn("actions/runs/2", body)
         self.assertEqual(body.count("<details"), body.count("</details>"))
+
+    def test_bugs_beat_metrics_reasons_shown_pr_oversized_unlinked_and_patch_rendered(self):
+        hub = dict(finding("P2", "13 modules import this one, and it imports 27"),
+                   rule="hub-module", path="src/Hub.ts", span={"line": 1}, impact=900,
+                   help="split it so each part has the dependencies it needs")
+        bug = dict(finding("P2", "`start` changes its parameter `from`, which its caller still holds"),
+                   rule="param-mutation", path="src/Upgrade.ts", span={"line": 150}, impact=50,
+                   help="copy `from` before mutating it")
+        oversized = dict(finding("P3", "this change touches 55 source files and 3021 lines of production code"),
+                         rule="pr-oversized", path="src/PathEstimate.ts", span={"line": 1}, impact=80,
+                         help="split the change into pull requests that each do one thing")
+        deleted = dict(finding("P2", "this change removes 5 tests"),
+                       rule="deleted-test", path="src/old.spec.ts", span={"line": 1}, impact=70,
+                       help="keep the tests, or delete them together with the behavior they cover")
+        data = dict(
+            scan(hub, bug, oversized, deleted),
+            moves=[{"patchId": "p1", "clearsIndices": [1]}],
+            plan={
+                "patches": [{
+                    "id": "p1",
+                    "files": [{
+                        "header": "--- a/src/Upgrade.ts\n+++ b/src/Upgrade.ts\n",
+                        "hunks": ["@@ -150,1 +150,1 @@\n-  from.x = 1\n+  const copy = { ...from }; copy.x = 1\n\n@ping <img src=x>"],
+                    }],
+                }],
+                "endstate": {"included": [0]},
+            },
+        )
+        body = report.report_packet(TARGET, data, 12)["body"]
+        visible, folded = body.split("<details>", 1)
+        self.assertIn("changes its parameter", visible)
+        self.assertNotIn("13 modules import", visible)
+        self.assertIn("Suggested fix", body)
+        self.assertIn('<pre lang="diff"><code>', body)
+        self.assertIn("const copy = { ...from }", body)
+        self.assertNotIn("@ping", body)
+        self.assertNotIn("<img src=x>", body)
+        self.assertNotIn("\n\n", body)
+        self.assertNotIn("·", body)
+        self.assertNotIn("—", body)
+        self.assertIn("Keep the tests, or delete them together with the behavior they cover.", folded)
+        self.assertIn("Split the change into pull requests that each do one thing.", folded)
+        self.assertNotIn("PathEstimate.ts:1", body)
 
     def test_hostile_expansion_stays_within_the_byte_budget(self):
         huge = "😀" * 20000
@@ -224,9 +288,9 @@ class TestComment(unittest.TestCase):
         first = dict(finding("P1", huge), path=huge, help=huge, traceInput=huge,
                      trace=[step] * 1000, evidence={"reason": huge})
         items = [dict(finding(message=str(i) + " <&@ " * 90), path="😀" * 1024) for i in range(25)]
-        body = report.report_packet(TARGET, scan(first, *items), 2)["body"]
+        body = report.report_packet(TARGET, scan(first, *items), 2, changed_files=[])["body"]
         self.assertLess(len(body.encode()), 65536)
-        self.assertIn("of 26 shown", body)
+        self.assertIn("of 26 findings", body)
         self.assertIn("actions/runs/2", body)
         self.assertIn("…", body)
         for tag in ("p", "li", "ul", "details", "summary", "code", "strong"):
@@ -415,6 +479,8 @@ class TestComment(unittest.TestCase):
         def fake_run(cmd, cwd=None, check=False, capture_output=False, text=False):
             if cmd[:2] == ["git", "init"] or "update-ref" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "diff" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "src/a (copy)/queue#1.ts\n", "")
             if "fetch" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if "rev-parse" in cmd:

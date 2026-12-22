@@ -143,5 +143,5 @@ pub fn endstate_line(report: &Report) -> Option<String> {
         parts.push(format!("{} removed", count(&end.states_cut, "impossible state")));
     }
     parts.push(if end.verified_zero_regressions { "no new or worsened findings" } else { "regression check incomplete" }.to_owned());
-    Some(parts.join(" · "))
+    Some(parts.join(", "))
 }
