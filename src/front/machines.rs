@@ -3179,7 +3179,8 @@ mod participants {
         }
 
         // Match a collection of continuations, including a drain in a nested success handler.
-        fn waiters(&mut self, aliases: &HashSet<Expr>, uses: &mut BTreeSet<Participant>, conclusions: &mut BTreeSet<String>) {
+        fn waiters(&mut self, aliases: &HashSet<Expr>, uses: &mut BTreeSet<Participant>, conclusions: &mut BTreeSet<String>) -> bool {
+            let mut missing = false;
             let mut queued = BTreeMap::<_, Vec<_>>::new();
             let mut drains = BTreeMap::<_, Vec<_>>::new();
             let candidates: Vec<_> = self
@@ -3233,10 +3234,12 @@ mod participants {
                         uses.insert(self.at(start, UseRole::Publish, &format!("waiter in {field}")));
                     }
                     if !found {
+                        missing = true;
                         conclusions.insert(format!("no reachable callback drain found for `{field}`"));
                     }
                 }
             }
+            missing
         }
 
         fn protocols(&mut self, index: &mut MachineIndex) {
@@ -3312,7 +3315,7 @@ mod participants {
             effects.sort_by_key(|(_, site, _)| site.end().source_offset());
             guards.sort_by_key(|(_, site, _)| site.end().source_offset());
             let mut conclusions = BTreeSet::new();
-            self.waiters(&aliases, &mut uses, &mut conclusions);
+            let mut violation = self.waiters(&aliases, &mut uses, &mut conclusions);
             for (reader, guard, field) in guards {
                 let mut writes = effects.iter().filter(|(_, _, f)| *f == field).peekable();
                 let present = writes.peek().is_some();
@@ -3336,10 +3339,13 @@ mod participants {
                     let status = if before {
                         "set before"
                     } else if !writers.is_empty() && !writes.clone().any(|(writer, _, _)| *writer == reader) {
+                        violation = true;
                         "set too late for"
                     } else if !present {
+                        violation = true;
                         "missing before"
                     } else if !phases.iter().any(|(_, callee, _, _)| writes.clone().any(|(writer, _, _)| writer == callee)) {
+                        violation = true;
                         "has no observed setter call and is required by"
                     } else {
                         "required by"
@@ -3359,6 +3365,7 @@ mod participants {
                     if present && machine.implies(2, &[(0, 0), (1, 1)]) {
                         conclusions.insert(format!("publishing `{written}` requires `{field}`"));
                     } else if !present && !guard_call {
+                        violation = true;
                         conclusions.insert(format!("no writer for `{field}` before `{written}`"));
                     }
                 }
@@ -3402,7 +3409,7 @@ mod participants {
                 conclusions.insert(format!("`{predicate} = {enabled}` {operation}"));
                 uses.insert(self.at(wait, UseRole::Read, field));
             }
-            if conclusions.is_empty() {
+            if !violation {
                 return;
             }
             index.protocols.push(Protocol {
@@ -3524,7 +3531,8 @@ mod participants {
                 if let Some(g) = guard {
                     sites.insert(self.at(g, UseRole::Read, "registered identity"));
                 }
-                let mut conclusions = vec![if guarded_completion(guard.is_some(), true) {
+                let mut violation = !guarded_completion(guard.is_some(), true);
+                let mut conclusions = vec![if !violation {
                     "an earlier completion cannot delete its replacement".to_string()
                 } else {
                     "an earlier completion can delete its replacement".to_string()
@@ -3578,9 +3586,9 @@ mod participants {
                         continue;
                     }
                     sites.insert(self.at(update, UseRole::Mutate, operand.text()));
-                    self.acceptance(&clocks, &mut sites, &mut conclusions);
+                    violation |= self.acceptance(&clocks, &mut sites, &mut conclusions);
                 }
-                if sites.iter().map(|s| s.file).collect::<BTreeSet<_>>().len() < 2 && guard.is_some() {
+                if !violation {
                     continue;
                 }
                 index.protocols.push(Protocol {
@@ -3642,7 +3650,8 @@ mod participants {
             None
         }
 
-        fn acceptance(&mut self, clocks: &[Expr], sites: &mut BTreeSet<Participant>, conclusions: &mut Vec<String>) {
+        fn acceptance(&mut self, clocks: &[Expr], sites: &mut BTreeSet<Participant>, conclusions: &mut Vec<String>) -> bool {
+            let mut violation = false;
             for &clock in clocks {
                 sites.insert(self.at(clock, UseRole::Read, "revision"));
             }
@@ -3683,6 +3692,7 @@ mod participants {
                         };
                         let comparison = self.compares_revision(clocks, record, payload);
                         let (ordered, fresh) = crate::program::relations::answers(check.is_some(), comparison.is_some(), true);
+                        violation |= !ordered || !fresh;
                         if let Some(n) = check {
                             sites.insert(self.at(n, UseRole::Read, "accepted generation"));
                         }
@@ -3723,6 +3733,7 @@ mod participants {
                             if guarded_completion(guard.is_some(), true) {
                                 "only the current request clears its line"
                             } else {
+                                violation = true;
                                 "an old completion can clear the current line"
                             }
                             .into(),
@@ -3730,6 +3741,7 @@ mod participants {
                     }
                 }
             }
+            violation
         }
     }
 

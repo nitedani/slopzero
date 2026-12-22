@@ -405,6 +405,7 @@ struct Seen {
 /// What the domain needs to know about the file a function is in.
 struct FileInfo {
     callers: super::presence::Callers,
+    captured_writes: HashSet<(usize, Local)>,
     forwarded: BTreeSet<(FunctionId, Local)>,
     elements: BTreeSet<(u32, u32)>,
     /// Module-level `const` bindings initialized by an object or array literal, by name.
@@ -442,6 +443,16 @@ impl FileInfo {
         }
         FileInfo {
             callers: Default::default(),
+            captured_writes: facts
+                .flows
+                .iter()
+                .flatten()
+                .flat_map(|body| &body.ops)
+                .filter_map(|op| match op {
+                    Op::StoreOuter { slot: Slot::Captured { function, local }, .. } => Some((*function, *local)),
+                    _ => None,
+                })
+                .collect(),
             forwarded: BTreeSet::new(),
             elements: crate::front::oracle::dom::present(program, facts),
             literals,
@@ -2883,7 +2894,12 @@ impl Domain for ValueDomain<'_> {
         }
         if effects.has(Effects::WRITES_SLOT) || effects.has(Effects::EPOCH_AWAIT) {
             for (local, info) in cx.body.locals.iter().enumerate() {
-                if info.captured && local >= usize::from(cx.body.params) {
+                // Reading an immutable capture in a callback cannot invalidate a
+                // short-circuit guard on it, even when the callback may write other slots.
+                if info.captured
+                    && local >= usize::from(cx.body.params)
+                    && self.info.captured_writes.contains(&(cx.program.calls.functions[cx.id].1, local as Local))
+                {
                     state.extra.forget(local as Local);
                     state.extra.values.insert(local as Local, AbsVal::new(info.tag, OTHER));
                 }

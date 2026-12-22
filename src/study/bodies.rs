@@ -1,8 +1,9 @@
 //! Track ownership of each fulfilled fetch through helpers, abrupt exits and redirect back edges.
 
 use super::order_flow::{self, Action, Call, Kind, Paths, Trace, Value as Id};
-use crate::flow::observe::ResolvedTarget;
-use crate::model::{BinOp, Program, Term, Test};
+use crate::flow::interp::Cx;
+use crate::flow::observe::{self, ResolvedTarget};
+use crate::model::{BinOp, BlockId, Const, FileId, Local, Op, Program, Term, Test};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +76,7 @@ impl ExitClass {
 pub enum Ending {
     NonOkStatus,
     OversizeHeader,
+    EarlyExit,
     DrainedOk,
     OversizeChunk,
     NoBody,
@@ -85,6 +87,7 @@ impl Ending {
         match self {
             Self::NonOkStatus => "non_ok_status",
             Self::OversizeHeader => "oversize_header",
+            Self::EarlyExit => "early_exit",
             Self::DrainedOk => "drained_ok",
             Self::OversizeChunk => "oversize_chunk",
             Self::NoBody => "no_body",
@@ -95,6 +98,7 @@ impl Ending {
         match self {
             Self::NonOkStatus => "Non-OK status",
             Self::OversizeHeader => "Content-Length > max",
+            Self::EarlyExit => "Early exit before reading",
             Self::DrainedOk => "200 OK drained",
             Self::OversizeChunk => "Oversize chunk",
             Self::NoBody => "Absent body (null)",
@@ -388,7 +392,7 @@ impl<'a, 'p> Response<'a, 'p> {
                 let _ = sub.run(cb_id, None, &[param]);
                 let sub_paths = Paths::new(&sub, cb_id);
                 let sub_r = Response::from_param(&sub, param, self.depth + 1);
-                let (release, _) = sub_r.outcome_from(&sub_paths, vec![sub_paths.entry()], Ending::DrainedOk, false);
+                let (release, _, _) = sub_r.outcome_from(&sub_paths, vec![sub_paths.entry()], Ending::DrainedOk, false);
                 Some(release)
             }
             "pipeTo" if body => Some(Release::Drained),
@@ -414,16 +418,22 @@ impl<'a, 'p> Response<'a, 'p> {
         }
     }
 
-    fn outcome(&self, paths: &Paths, ending: Ending, redirect: bool) -> (Release, usize) {
+    fn outcome(&self, paths: &Paths, ending: Ending, redirect: bool) -> (Release, usize, Option<usize>) {
         let fetch = self.fetch.unwrap_or(0);
         if !redirect && ending == Ending::NoBody {
-            return (Release::Absent, fetch);
+            return (Release::Absent, fetch, None);
         }
         let start = paths.next(paths.at(fetch), None);
         self.outcome_from(paths, start, ending, redirect)
     }
 
-    fn outcome_from(&self, paths: &Paths, start: Vec<order_flow::Cursor>, ending: Ending, redirect: bool) -> (Release, usize) {
+    fn outcome_from(
+        &self,
+        paths: &Paths,
+        start: Vec<order_flow::Cursor>,
+        ending: Ending,
+        redirect: bool,
+    ) -> (Release, usize, Option<usize>) {
         let t = self.t;
         let fetch_idx = self.fetch.unwrap_or(0);
         // A successful read may set a cleanup flag that the throwing path never writes.
@@ -431,6 +441,7 @@ impl<'a, 'p> Response<'a, 'p> {
         let mut todo: Vec<_> = start.into_iter().map(|cursor| (cursor, initial.clone())).collect();
         let mut seen = BTreeSet::new();
         let mut best = None;
+        let mut drained = None;
         while let Some((cursor, mut flags)) = todo.pop() {
             if !seen.insert((cursor, flags.clone())) {
                 continue;
@@ -484,11 +495,15 @@ impl<'a, 'p> Response<'a, 'p> {
                 todo.extend(next.into_iter().map(|cursor| (cursor, flags.clone())));
                 continue;
             };
+            if release == Release::Drained {
+                drained = Some(i);
+            }
             best = Some(best.map_or((release, i), |previous| std::cmp::min(previous, (release, i))));
         }
         // Every path looped: this ending cannot occur in the code (a read loop with no size check never sees an oversize
         // chunk), so it places no obligation on the body. No path at all means the lifecycle is genuinely unresolved.
-        best.unwrap_or((if seen.is_empty() { Release::Opaque } else { Release::Drained }, fetch_idx))
+        let (release, site) = best.unwrap_or((if seen.is_empty() { Release::Opaque } else { Release::Drained }, fetch_idx));
+        (release, site, drained)
     }
 
     /// Whether the code can go round again to the `fetch` after its response: a redirect is followed only by such a loop.
@@ -538,8 +553,12 @@ impl<'a, 'p> Response<'a, 'p> {
             }
         }
         let mut sites = BTreeMap::new();
+        let mut success = None;
         let mut classify = |ending: Option<Ending>| {
-            let (action, i) = self.outcome(paths, ending.unwrap_or(Ending::DrainedOk), ending.is_none());
+            let (action, i, drained) = self.outcome(paths, ending.unwrap_or(Ending::DrainedOk), ending.is_none());
+            if ending == Some(Ending::DrainedOk) && action == Release::Abandoned {
+                success = drained;
+            }
             sites.insert(ending, t.events[i].site(t.p, "response ownership"));
             action
         };
@@ -550,7 +569,16 @@ impl<'a, 'p> Response<'a, 'p> {
             redirect = None;
             endings.insert(Ending::NonOkStatus);
         }
-        let endings = endings.into_iter().map(|end| (end, classify(Some(end)))).collect();
+        let mut endings: BTreeMap<_, _> = endings.into_iter().map(|end| (end, classify(Some(end)))).collect();
+        // An independent check (e.g. the MIME type) can reject even a 200 response.
+        // Keep both exits instead of counting the successful body read as a leak.
+        if let Some(i) = success {
+            endings.insert(Ending::EarlyExit, Release::Abandoned);
+            endings.insert(Ending::DrainedOk, Release::Drained);
+            let drained = t.events[i].site(t.p, "response ownership");
+            let early = sites.insert(Some(Ending::DrainedOk), drained).unwrap();
+            sites.insert(Some(Ending::EarlyExit), early);
+        }
         (Contract { redirect, endings }, sites)
     }
 }
@@ -608,7 +636,95 @@ fn browser_only_files(p: &Program) -> Vec<bool> {
     browser
 }
 
-fn pipelines(p: &Program) -> Vec<PipelineProof> {
+/// A retry budget is exhausted by a monotone counter, e.g.
+/// `for (let n = 1; ; n++) { ... if (n === 4) throw ... }`.
+fn retry_limit(cx: &Cx, counter: Local, limit: Local) -> bool {
+    let Some(Op::Const { value: Const::Number(end), .. }) = observe::def_op(cx, limit) else { return false };
+    let mut start = false;
+    let mut increment = false;
+    for op in cx.body.ops.iter().filter(|op| op.defines() == Some(counter)) {
+        let Op::Copy { from, .. } = op else { return false };
+        match observe::def_op(cx, *from) {
+            Some(Op::Const { value: Const::Number(n), .. }) if !start && n <= end && (*end - n).fract() == 0.0 => start = true,
+            Some(Op::Binary { op: BinOp::Add, a, b, .. })
+                if !increment && *a == counter && matches!(observe::def_op(cx, *b), Some(Op::Const { value: Const::Number(1.0), .. })) =>
+            {
+                increment = true
+            }
+            _ => return false,
+        }
+    }
+    start && increment
+}
+
+/// Follow cycles at the fetch and each enclosing call. Finite batches and
+/// retries in a CLI do not make a polling loop. A nested unbounded cycle still does.
+fn polling(t: &Trace, fetch: usize) -> bool {
+    let at = &t.events[fetch];
+    if !at.in_loop(t.p) {
+        return false;
+    }
+    let callers = t.calls(0..fetch).filter(|(_, c)| c.end > fetch).map(|(i, _)| &t.events[i]);
+    callers.chain([at]).any(|event| {
+        let Some(cx) = Cx::new(t.p, &t.p.summaries, event.id()) else { return true };
+        open_cycle(&cx, event.block())
+    })
+}
+
+fn open_cycle(cx: &Cx, start: BlockId) -> bool {
+    let mut work = vec![start];
+    let mut seen = BTreeSet::new();
+    while let Some(block) = work.pop() {
+        if !seen.insert(block) {
+            continue;
+        }
+        // On a bounded back edge the iterable eventually ends or the retry
+        // counter reaches its limit. Still follow that exit looking for an outer loop.
+        let exit = match cx.body.blocks[block as usize].term {
+            Term::Branch { test: Test::More, otherwise, .. } => Some(otherwise),
+            Term::Branch { on, test: Test::Eq { other, strict: true }, then, .. } if retry_limit(cx, on, other) => Some(then),
+            _ => None,
+        };
+        for next in cx.body.successors(block).filter(|next| exit.is_none_or(|to| *next == to)) {
+            if next == start {
+                return true;
+            }
+            work.push(next);
+        }
+    }
+    false
+}
+
+/// A file named cli can still implement a library entry. Also keep ownership
+/// checks for service processes and exported polling utilities. A poller may
+/// run a caller-supplied callback that the local fetch trace cannot follow.
+fn one_shot(p: &Program, file: FileId) -> bool {
+    let facts = &p.files[file];
+    let path = &facts.path;
+    let script = path.as_str().split('/').any(|dir| dir == "scripts");
+    if !script
+        && (!p.workspace.is_bin(path)
+            || p.workspace
+                .package_of(path)
+                .is_some_and(|pkg| ["exports", "main", "module"].iter().any(|key| !pkg.manifest[*key].is_null())))
+    {
+        return false;
+    }
+    !p.functions_of(file).any(|id| {
+        let f = p.function(id);
+        if f.calls.iter().any(|c| matches!(c.name.as_str(), "listen" | "serve" | "createServer" | "setInterval" | "watch")) {
+            return true;
+        }
+        if !f.is_async || f.exported_as.is_empty() {
+            return false;
+        }
+        let Some(cx) = Cx::new(p, &p.summaries, id) else { return false };
+        cx.body.order.iter().any(|&(block, head)| head && open_cycle(&cx, block))
+    })
+}
+
+fn pipelines(p: &Program, lint: bool) -> Vec<PipelineProof> {
+    let mut repeated = BTreeSet::new();
     let browser_only = browser_only_files(p);
     let mut cache = BTreeMap::new();
     let mut out = vec![];
@@ -627,6 +743,9 @@ fn pipelines(p: &Program) -> Vec<PipelineProof> {
                 t.property(opts, "method").is_some_and(|m| matches!(t.kind(m), Kind::Text(s) if s.eq_ignore_ascii_case("head")))
             }) {
                 continue;
+            }
+            if lint && polling(&t, i) {
+                repeated.insert(t.events[i].id());
             }
             let r = Response::new(&t, i, c.result);
             if !parents.is_empty() && run.result.is_some_and(|v| r.transfers(v, t.events.len())) {
@@ -660,16 +779,32 @@ fn pipelines(p: &Program) -> Vec<PipelineProof> {
             if let Some((site, _)) = &mut proof.first_opaque {
                 *site = entry;
             }
-            out.push(proof);
+            out.push((t.events[i].id(), proof));
         }
     }
-    out
+    out.into_iter()
+        .filter_map(|(id, proof)| {
+            let file = p.calls.functions[id].0;
+            if lint && !repeated.contains(&id) && one_shot(p, file) {
+                return None;
+            }
+            Some(proof)
+        })
+        .collect()
+}
+
+pub(crate) fn lint(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
+    cases(head, base, true)
 }
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let previous = base.map(pipelines).unwrap_or_default();
+    cases(head, base, false)
+}
+
+fn cases(head: &Program, base: Option<&Program>, lint: bool) -> Vec<StudyCase> {
+    let previous = base.map(|p| pipelines(p, lint)).unwrap_or_default();
     let mut ids = BTreeSet::new();
-    pipelines(head)
+    pipelines(head, lint)
         .into_iter()
         .map(|proof| {
             let old = previous

@@ -628,3 +628,14 @@ fn only_and_ignore_filter_proof_rules_like_built_in_rules() {
         "ignored proof rule must not appear: {report_ignore}"
     );
 }
+
+#[test]
+fn response_body_witness_distinguishes_mime_rejection_from_successful_array_buffer() {
+    let dir = TempDir::new().unwrap();
+    write(dir.path(), "image.ts", include_str!("../corpus/unread-response-body-leak/tp/image.ts"));
+    let report = support::run_proof_study(dir.path(), "bodies", None);
+    let lab = &report["cases"][0]["interactive"];
+    assert_eq!(lab["traces_total"], 6, "{report}");
+    assert_eq!(lab["traces_affected"], 4);
+    assert_eq!(lab["direct_controls_clean"], 2);
+}

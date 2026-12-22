@@ -228,12 +228,11 @@ fn registry_keys_are_distinct_and_phase_order_changes_the_guard() {
     let main = "import {configure,start,read} from './api'; import {pre} from './pre'; pre(); configure(); start(); read();";
     write(root, "main.ts", main);
     let r = report(root);
-    let f = finding(&r, "runtime");
-    assert!(f["message"].as_str().unwrap().contains("config` set before `start"), "{f}");
-    assert!(files(f).len() >= 4);
+    assert!(r["findings"].as_array().unwrap().is_empty(), "{r}");
     for (replacement, expected) in [("start(); configure();", "set too late"), ("start();", "no observed setter call")] {
         write(root, "main.ts", &main.replace("configure(); start();", replacement));
         let changed = report(root);
+        assert!(files(finding(&changed, "runtime")).len() >= 4);
         assert!(finding(&changed, "runtime")["message"].as_str().unwrap().contains(expected), "{changed}");
     }
 }
@@ -263,12 +262,7 @@ fn same_key_replacement_generation_and_revision_have_separate_guards() {
     write(root, "rpc.ts", rpc);
     write(root, "view.ts", view);
     let r = report(root);
-    let f = finding(&r, "reading");
-    assert_eq!(files(f).len(), 3);
-    let text = f["message"].as_str().unwrap();
-    for guarantee in ["cannot delete", "cannot overwrite", "only the current request", "checks the current revision"] {
-        assert!(text.contains(guarantee), "{text}");
-    }
+    assert!(r["findings"].as_array().unwrap().is_empty(), "{r}");
     for (file, src, before, after, violation) in [
         ("rpc.ts", rpc, "reading.get(key)===sending", "true", "can delete"),
         ("view.ts", view, "line.out===out", "true", "can clear"),
@@ -277,6 +271,7 @@ fn same_key_replacement_generation_and_revision_have_separate_guards() {
     ] {
         write(root, file, &src.replace(before, after));
         let r = report(root);
+        assert_eq!(files(finding(&r, "reading")).len(), 3);
         let message = finding(&r, "reading")["message"].as_str().unwrap();
         assert!(message.contains(violation) && message.contains("different key keeps"), "{message}");
         write(root, file, src);
@@ -383,7 +378,7 @@ fn a_registry_is_keyed_by_the_value_and_tracks_a_drain_in_a_nested_success_callb
     write(dir.path(), "state.ts", implementation);
     write(dir.path(), "main.ts", "import {start} from './state'; start(()=>{})");
     let before = report(dir.path());
-    assert!(finding(&before, "one")["message"].as_str().unwrap().contains("has a drain in `ok`"));
+    assert!(before["findings"].as_array().unwrap().is_empty(), "{before}");
     write(dir.path(), "state.ts", &implementation.replace("return ok()", "return 0"));
     let after = report(dir.path());
     assert!(finding(&after, "one")["message"].as_str().unwrap().contains("no reachable callback drain"));

@@ -5,8 +5,10 @@ pub mod utf8;
 
 use crate::finding::{MODULE_ANCHOR, Span};
 use crate::flow::interp::{Cx, Target, resolve};
+use crate::flow::observe;
 use crate::model::{
-    BinOp, CalleeRef, Const, FileId, FileKind, FunctionId, Key, Local, Op, Program, Resolution, Slot, Term, normalize_utf8_label,
+    BinOp, CalleeRef, Cmp, Const, FileId, FileKind, FunctionId, Key, Local, Op, Program, Resolution, Slot, Term, Test, UnOp,
+    normalize_utf8_label,
 };
 use crate::program::places::{Body, Place, Root, Selector, Site};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
@@ -509,6 +511,99 @@ impl<'p> Trace<'p> {
     }
 }
 
+fn negative_literal(cx: &Cx, value: Local) -> Option<f64> {
+    let Op::Unary { op: UnOp::Neg, a: of, .. } = observe::def_op(cx, value)? else { return None };
+    let Op::Const { value: Const::Number(n), .. } = observe::def_op(cx, *of)? else { return None };
+    Some(-n)
+}
+
+// The byte split can change the position returned by indexOf, just not whether
+// a literal occurs. Only a comparison against the "not found" boundary is safe.
+fn membership_test(cx: &Cx, position: Local) -> bool {
+    let zero = |v| matches!(observe::def_op(cx, v), Some(Op::Const { value: Const::Number(0.0), .. }));
+    let missing = |v| negative_literal(cx, v) == Some(-1.0);
+    cx.body.blocks.iter().all(|block| match block.term {
+        Term::Branch { on, ref test, .. } if on == position => match *test {
+            Test::Compare(Cmp::Ge | Cmp::Lt, v) => zero(v),
+            Test::Compare(Cmp::Gt | Cmp::Le, v) | Test::Eq { other: v, .. } => missing(v),
+            _ => false,
+        },
+        Term::Return(Some(v)) | Term::Throw(v) if v == position => false,
+        _ => true,
+    }) && cx.body.ops.iter().filter(|op| op.uses().contains(&position)).all(|op| match op {
+        Op::Binary { op: BinOp::Ge | BinOp::Lt, a, b, .. } => *a == position && zero(*b),
+        Op::Binary { op: BinOp::Gt | BinOp::Le | BinOp::StrictEq | BinOp::StrictNotEq, a, b, .. } => *a == position && missing(*b),
+        _ => false,
+    })
+}
+
+/// Follow the accumulator through copies and captured bindings. A split code
+/// point cannot change ASCII membership, but even one other use exposes text.
+fn ascii_marker_only(program: &Program, site: Site) -> bool {
+    let Body::Function(id) = site.body else { return false };
+    let Some(value) = site.body.flow(program).unwrap().ops[site.op as usize].defines() else { return false };
+    let file = site.body.file(program);
+    let functions = program.functions_of(file);
+    let mut work = vec![(id, value)];
+    let mut seen = BTreeSet::new();
+    let mut marker = false;
+    while let Some((id, local)) = work.pop() {
+        if !seen.insert((id, local)) {
+            continue;
+        }
+        let Some(cx) = Cx::new(program, &program.summaries, id) else { return false };
+        if cx.body.locals[local as usize].captured {
+            let slot = Slot::Captured { function: id - functions.start, local };
+            for child in functions.clone() {
+                let Some(flow) = Body::Function(child).flow(program) else { continue };
+                for op in &flow.ops {
+                    if let Op::LoadOuter { to, slot: read } = op
+                        && *read == slot
+                    {
+                        work.push((child, *to));
+                    }
+                }
+            }
+        }
+        if cx
+            .body
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, Term::Return(Some(l)) | Term::Throw(l) | Term::Branch { on: l, .. } if l == local))
+        {
+            return false;
+        }
+        for (at, op) in cx.body.ops.iter().enumerate().filter(|(_, op)| op.uses().contains(&local)) {
+            match op {
+                Op::Copy { to, .. } | Op::Assert { to, .. } | Op::Binary { op: BinOp::Add, to, .. } | Op::Concat { to, .. } => {
+                    work.push((id, *to))
+                }
+                Op::StoreOuter { slot: Slot::Captured { function, local }, .. } => work.push((functions.start + function, *local)),
+                Op::Call { this: Some(receiver), args, to, .. } if *receiver == local => {
+                    let name = observe::callee_name(&cx, at as u32);
+                    match name {
+                        Some("slice") if args.len() == 1 && negative_literal(&cx, args[0].value).is_some() => work.push((id, *to)),
+                        Some("includes" | "indexOf") if args.len() == 1 => {
+                            let Some(def) = cx.defs[args[0].value as usize] else { return false };
+                            let Op::Const { value: Const::String(key), .. } = cx.body.ops[def as usize] else { return false };
+                            if !cx.atom(key).is_ascii()
+                                || cx.atom(key).contains(['\n', '\r'])
+                                || (name == Some("indexOf") && !membership_test(&cx, *to))
+                            {
+                                return false;
+                            }
+                            marker = true;
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    marker
+}
+
 fn extract_program(program: &Program) -> Vec<(ChunkReaderSite, Mode)> {
     let mut trace = Trace {
         program,
@@ -555,7 +650,7 @@ fn extract_program(program: &Program) -> Vec<(ChunkReaderSite, Mode)> {
     let mut sites = BTreeMap::new();
     let mut digests = BTreeMap::new();
     for d in trace.decodes {
-        if !d.observed || matches!(d.mode, Mode::Carry | Mode::Finalized) {
+        if !d.observed || matches!(d.mode, Mode::Carry | Mode::Finalized) || ascii_marker_only(program, d.site) {
             continue;
         }
         let file = d.site.body.file(program);

@@ -283,7 +283,7 @@ proof_rule!(
     P1,
     Lifecycle,
     Local,
-    study::bodies::run,
+    study::bodies::lint,
     "an HTTP response body is left unread and uncancelled on an error, redirect, retry, or early-return path, leaking the connection",
     "drain or cancel response.body (for example await res.body?.cancel()) on every non-consuming exit path"
 );

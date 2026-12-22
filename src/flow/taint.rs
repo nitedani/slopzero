@@ -1169,7 +1169,11 @@ impl<'p> Walk<'p, '_> {
         let says_clean = self.says_clean(from);
         match name {
             Some("innerHTML" | "outerHTML") if !says_clean => self.sink(at, Sink::Html, v),
-            Some("dangerouslySetInnerHTML") if v.may & may::HTML != 0 => self.sink(at, Sink::Html, v),
+            Some("dangerouslySetInnerHTML") if v.may & may::HTML != 0 => {
+                if v.tainted() || v.params != 1 || !internal_style(self.cx, base) {
+                    self.sink(at, Sink::Html, v);
+                }
+            }
             Some("href" | "src" | "action" | "formAction") if script_url(const_text(self.cx, from)) => {
                 let message = "a `javascript:` URL runs its text as code when followed".to_string();
                 self.report(FlowKind::EvalOrScriptUrl, at, v, message, None, "the script URL is set here");
@@ -1480,6 +1484,7 @@ impl<'p> Walk<'p, '_> {
                 }
                 Sink::Throws { .. } if caught => continue,
                 Sink::Html if !self.closed_helper(id) => continue,
+                Sink::Html if v.params == 1 && !v.tainted() && page_preview(self.cx) => continue,
                 // The helper left the host's authority to its callers: a rooted path settles it, and a value
                 // nothing here knows is no finding (I2).
                 Sink::UrlUse
@@ -1959,6 +1964,17 @@ impl<'p> Walk<'p, '_> {
         let call_op = match test {
             Test::Call(at) => Some(*at),
             Test::Truthy => def_call(cx, on),
+            Test::Eq { other, strict: true } if holds => {
+                // Both successful arms of `file === root || file.startsWith(root + sep)` must
+                // carry the containment proof through the join and the helper's return.
+                for (file, root) in [(on, *other), (*other, on)] {
+                    let dir = state[root as usize];
+                    if dir.must & must::PATHY != 0 && !dir.tainted() && state[file as usize].must & must::PATHY != 0 {
+                        state[file as usize].clean |= clean::CONTAINED;
+                    }
+                }
+                None
+            }
             Test::Eq { other, .. } if !holds => {
                 // `key === '__proto__'` failed: track each prototype-chain key independently.
                 let (key, constant) = if const_text(cx, *other).is_some() { (on, *other) } else { (*other, on) };
@@ -2141,6 +2157,297 @@ fn has_placeholder(text: &str) -> bool {
 
 fn script_url(text: Option<&str>) -> bool {
     text.is_some_and(|t| t.trim_start().get(..11).is_some_and(|s| s.eq_ignore_ascii_case("javascript:")))
+}
+
+/// A style component's children are known at its JSX render sites. Keep the
+/// ordinary parameter rule for open uses, spreads and dynamic children.
+fn internal_style(cx: &Cx, element: Local) -> bool {
+    let Some(at) = cx.defs[element as usize] else { return false };
+    let span = cx.body.spans[at as usize];
+    let p = cx.program;
+    if !matches!(cx.body.ops[at as usize], Op::Alloc { kind: AllocKind::Jsx, .. })
+        || !p.snapshot.text(&cx.facts.path).is_some_and(|s| s[span.start as usize..].starts_with("<style "))
+        || !p.demand.callers[cx.id].is_empty()
+    {
+        return false;
+    }
+    let renders = &p.demand.renders[cx.id];
+    !renders.is_empty()
+        && renders.iter().all(|&(file, index)| {
+            let facts = &p.files[file];
+            let render = &facts.renders[index];
+            if render.open || !render.children || !render.attrs.is_empty() {
+                return false;
+            }
+            let Some(id) = p.function_at(&facts.path, render.span) else { return false };
+            let Some(caller) = Cx::new(p, &p.summaries, id) else { return false };
+            let mut children = caller
+                .body
+                .ops
+                .iter()
+                .filter_map(|op| {
+                    let Op::Store { key: Key::Index(_), base, from } = op else { return None };
+                    let at = caller.defs[*base as usize]?;
+                    (caller.body.spans[at as usize].start == render.span.start).then_some(*from)
+                })
+                .peekable();
+            children.peek().is_some() && children.all(|value| static_css(&caller, value, 0))
+        })
+}
+
+fn constant_expression(program: &Program, owner: Body, value: Local) -> bool {
+    let mut work = vec![(owner, value)];
+    let mut seen = BTreeSet::new();
+    while let Some((owner, value)) = work.pop() {
+        if !seen.insert((owner, value)) {
+            continue;
+        }
+        let Some(body) = owner.flow(program) else { return false };
+        let Some(op) = unique_def(body, value) else { return false };
+        match op {
+            Op::Const { .. } => {}
+            Op::Copy { .. } | Op::Assert { .. } | Op::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, .. } => {
+                work.extend(op.uses().into_iter().map(|operand| (owner, operand)))
+            }
+            Op::LoadOuter { slot, .. } => {
+                let Some(binding) = resolve_outer_binding(program, owner.file(program), slot) else { return false };
+                work.push(binding);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn static_css(cx: &Cx, value: Local, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let mut work = vec![value];
+    let mut seen = BTreeSet::new();
+    while let Some(local) = work.pop() {
+        if !seen.insert(local) {
+            continue;
+        }
+        // A map callback's position is numeric, even without the standard library.
+        if local == 1 && cx.body.params >= 2 && depth > 0 && cx.function.inline {
+            continue;
+        }
+        let mut writes = cx.body.ops.iter().enumerate().filter(|(_, op)| op.defines() == Some(local)).peekable();
+        if writes.peek().is_none() {
+            return false;
+        }
+        for (i, op) in writes {
+            let at = i as u32;
+            let span = cx.body.spans[i];
+            if cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.tag == TyTag::Number) {
+                continue;
+            }
+            match op {
+                Op::Const { .. } => {}
+                Op::Copy { from, .. } | Op::Assert { from, .. } => work.push(*from),
+                Op::Binary { op: BinOp::Add, .. } | Op::Concat { .. } => work.extend(op.uses()),
+                Op::Binary { op: BinOp::Sub | BinOp::Mul | BinOp::Div, .. } => {}
+                Op::LoadOuter { slot: slot @ (Slot::Import { .. } | Slot::Module(_)), .. } => {
+                    let Some((owner, value)) = resolve_outer_binding(cx.program, cx.file, slot) else { return false };
+                    if !constant_expression(cx.program, owner, value) {
+                        return false;
+                    }
+                }
+                Op::Call { callee: CalleeRef::Value(tag), args, .. } if matches!(observe::def_op(cx, *tag), Some(Op::LoadOuter { slot: Slot::Import { name, .. } | Slot::Module(name), .. }) if cx.atom(*name) == "css") =>
+                {
+                    // The lowering allocates the literal template array at the tag site.
+                    if !args.first().and_then(|a| cx.defs[a.value as usize]).is_some_and(|at| {
+                        cx.body.spans[at as usize] == span && matches!(cx.body.ops[at as usize], Op::Alloc { kind: AllocKind::Array, .. })
+                    }) {
+                        return false;
+                    }
+                    work.extend(args.iter().skip(1).map(|arg| arg.value));
+                }
+                Op::Call { this: Some(list), args, .. }
+                    if observe::callee_name(cx, at) == Some("join") && args.first().and_then(|a| const_text(cx, a.value)) == Some("") =>
+                {
+                    let Some(map) = def_call(cx, *list) else { return false };
+                    let Op::Call { args, .. } = &cx.body.ops[map as usize] else { return false };
+                    let Some(id) = args.first().and_then(|a| observe::closure_id(cx, a.value)) else { return false };
+                    let Some(cb) = Cx::new(cx.program, &cx.program.summaries, id) else { return false };
+                    if observe::callee_name(cx, map) != Some("map") || !returns_only(&cb, |v| static_css(&cb, v, depth + 1)) {
+                        return false;
+                    }
+                }
+                Op::Call { args, .. } if args.is_empty() => {
+                    let Some(id) = observe::function_id(cx, at) else { return false };
+                    let Some(helper) = Cx::new(cx.program, &cx.program.summaries, id) else { return false };
+                    if !returns_only(&helper, |local| static_css(&helper, local, depth + 1)) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn returns_only(cx: &Cx, mut accepts: impl FnMut(Local) -> bool) -> bool {
+    let mut found = false;
+    for &(block, _) in &cx.body.order {
+        if let Term::Return(value) = cx.body.blocks[block as usize].term {
+            if !value.is_some_and(&mut accepts) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+/// A component of a generated page URL is escaped, including helpers that
+/// encode path segments individually and reassemble them with slashes.
+fn encoded_segment(cx: &Cx, local: Local) -> bool {
+    let Some(at) = def_call(cx, local) else { return false };
+    if observe::global(cx, at) == Some("encodeURIComponent") {
+        return true;
+    }
+    let Some(id) = observe::function_id(cx, at) else { return false };
+    let Some(helper) = Cx::new(cx.program, &cx.program.summaries, id) else { return false };
+    returns_only(&helper, |v| {
+        let Some(join) = def_call(&helper, v) else { return false };
+        let Op::Call { this: Some(list), args, .. } = &helper.body.ops[join as usize] else { return false };
+        if observe::callee_name(&helper, join) != Some("join") || args.first().and_then(|a| const_text(&helper, a.value)) != Some("/") {
+            return false;
+        }
+        let Some(map) = def_call(&helper, *list) else { return false };
+        let Op::Call { args, .. } = &helper.body.ops[map as usize] else { return false };
+        observe::callee_name(&helper, map) == Some("map") && args.first().is_some_and(|a|
+            matches!(observe::def_op(&helper, a.value), Some(Op::LoadOuter { slot: Slot::Global(key), .. }) if helper.atom(*key) == "encodeURIComponent"))
+    })
+}
+
+fn page_path(cx: &Cx, local: Local, depth: usize, encoded_arg: bool) -> bool {
+    if depth > ROUNDS {
+        return false;
+    }
+    let local = observe::root(cx, local);
+    let mut definitions = cx.body.ops.iter().enumerate().filter(|(_, op)| op.defines() == Some(local)).peekable();
+    let page = |path: &str| path.ends_with(".html") || path.ends_with('/');
+    let safe = |path: &str| !path.starts_with("//") && !path.contains(['?', '#', '\\']);
+    definitions.peek().is_some()
+        && definitions.all(|(i, op)| match op {
+            Op::Const { value: Const::String(key), .. } => {
+                let path = cx.atom(*key);
+                path.starts_with('/') && safe(path) && page(path)
+            }
+            Op::Concat { parts, .. } => match parts.as_slice() {
+                [Piece::Hole(h), Piece::Hole(0)] if encoded_arg => {
+                    let Some(Op::Load { base, key: Key::Static(key), .. }) = observe::def_op(cx, *h) else { return false };
+                    let Some(Op::Load { base: meta, key: Key::Static(env), .. }) = observe::def_op(cx, *base) else { return false };
+                    cx.atom(*key) == "BASE_URL"
+                        && cx.atom(*env) == "env"
+                        && matches!(observe::def_op(cx, *meta),
+                    Some(Op::LoadOuter { slot: Slot::Global(key), .. }) if cx.atom(*key) == "import.meta")
+                }
+                [Piece::Text(key), ..] => {
+                    let prefix = cx.atom(*key);
+                    prefix.starts_with('/')
+                        && prefix.len() > 1
+                        && matches!(parts.last(), Some(Piece::Text(key)) if page(cx.atom(*key)))
+                        && parts.iter().all(|p| match p {
+                            Piece::Text(key) => safe(cx.atom(*key)),
+                            Piece::Hole(h) => encoded_segment(cx, *h),
+                        })
+                }
+                _ => false,
+            },
+            Op::Copy { from, .. } => page_path(cx, *from, depth + 1, encoded_arg),
+            Op::Call { args, .. } => {
+                let Some(id) = observe::function_id(cx, i as u32) else { return false };
+                let Some(helper) = Cx::new(cx.program, &cx.program.summaries, id) else { return false };
+                let encoded = args.first().is_some_and(|a| {
+                    matches!(observe::def_op(cx, a.value),
+                Some(Op::Concat { parts, .. }) if matches!(parts.as_slice(), [Piece::Hole(h), Piece::Text(end)]
+                    if cx.atom(*end) == "/" && encoded_segment(cx, *h)))
+                });
+                returns_only(&helper, |v| page_path(&helper, v, depth + 1, encoded))
+            }
+            _ => false,
+        })
+}
+
+fn chain_step<'p>(cx: &Cx<'p>, value: Local, method: &str) -> Option<(Local, Cx<'p>)> {
+    let at = def_call(cx, value)?;
+    let Op::Call { this: Some(receiver), args, .. } = &cx.body.ops[at as usize] else { return None };
+    if observe::callee_name(cx, at)? != method || args.len() != 1 {
+        return None;
+    }
+    let id = observe::closure_id(cx, args[0].value)?;
+    Some((*receiver, Cx::new(cx.program, &cx.program.summaries, id)?))
+}
+
+/// Only follow the actual fulfillment chain from the returned promise back
+/// through the HTML parser and response reader to the static page fetch.
+fn preview_loader(cx: &Cx, result: Local) -> bool {
+    let mut found = false;
+    let mut cache = None;
+    for op in cx.body.ops.iter().filter(|op| op.defines() == Some(result)) {
+        let mut value = if let Op::Copy { from, .. } = op { *from } else { result };
+        if let Some(at) = def_call(cx, value)
+            && observe::callee_name(cx, at) == Some("get")
+        {
+            let Op::Call { this: Some(map), args, .. } = &cx.body.ops[at as usize] else { return false };
+            let Some(Op::LoadOuter { slot, .. }) = observe::def_op(cx, *map) else { return false };
+            let Some(key) = args.first() else { return false };
+            if cache.is_some() {
+                return false;
+            }
+            cache = Some((slot, key.value));
+            continue;
+        }
+        if let Some((source, fail)) = chain_step(cx, value, "catch") {
+            if !returns_only(&fail, |v| matches!(observe::def_op(&fail, v), Some(Op::Const { value: Const::Null, .. }))) {
+                return false;
+            }
+            value = source;
+        }
+        let Some((text, parser)) = chain_step(cx, value, "then") else { return false };
+        let Some((response, read)) = chain_step(cx, text, "then") else { return false };
+        let Some(fetch) = def_call(cx, response) else { return false };
+        let Op::Call { args, .. } = &cx.body.ops[fetch as usize] else { return false };
+        if observe::global(cx, fetch) != Some("fetch") || !args.first().is_some_and(|a| page_path(cx, a.value, 0, false))
+            || !read.body.ops.iter().enumerate().any(|(i, op)| matches!(op, Op::Call { this: Some(0), .. }
+                if observe::callee_name(&read, i as u32) == Some("text")))
+            || !parser.body.ops.iter().enumerate().any(|(i, op)| matches!(op, Op::Call { args, .. }
+                if observe::callee_name(&parser, i as u32) == Some("parseFromString")
+                && args.first().is_some_and(|a| a.value == 0) && args.get(1).and_then(|a| const_text(&parser, a.value)) == Some("text/html"))) {
+            return false;
+        }
+        found = true;
+    }
+    found
+        && cache.is_none_or(|(slot, key)| {
+            cx.body.ops.iter().enumerate().any(|(i, op)| {
+                matches!(op, Op::Call { this: Some(map), args, .. } if observe::callee_name(cx, i as u32) == Some("set")
+            && matches!(observe::def_op(cx, *map), Some(Op::LoadOuter { slot: s, .. }) if s == slot)
+            && args.first().is_some_and(|a| a.value == key) && args.get(1).is_some_and(|a| a.value == result))
+            })
+        })
+}
+
+fn page_preview(cx: &Cx) -> bool {
+    let Some(parent) = cx.function.parent else { return false };
+    let first = cx.program.functions_of(cx.file).start;
+    let Some(owner) = Cx::new(cx.program, &cx.program.summaries, first + parent) else { return false };
+    owner.body.ops.iter().enumerate().any(|(i, op)| {
+        let Op::Call { this: Some(promise), args, .. } = op else { return false };
+        if observe::callee_name(&owner, i as u32) != Some("then")
+            || args.first().and_then(|a| observe::closure_id(&owner, a.value)) != Some(cx.id)
+        {
+            return false;
+        }
+        let Some(loader) = def_call(&owner, *promise).and_then(|at| observe::function_id(&owner, at)) else { return false };
+        let Some(loader) = Cx::new(cx.program, &cx.program.summaries, loader) else { return false };
+        returns_only(&loader, |result| preview_loader(&loader, result))
+    })
 }
 
 /// A literal a URL is tested against as if it named a host, without the boundary that would

@@ -21,12 +21,12 @@ pub(super) fn def(cx: &Cx, local: Local) -> Option<u32> {
 }
 
 /// The op that defines `local` after `Copy` and `Assert` are followed back.
-pub(super) fn def_op<'p>(cx: &Cx<'p>, local: Local) -> Option<&'p Op> {
+pub(crate) fn def_op<'p>(cx: &Cx<'p>, local: Local) -> Option<&'p Op> {
     def(cx, root(cx, local)).map(|d| &cx.body.ops[d as usize])
 }
 
 /// The local a value was first computed in: `Copy` and `Assert` followed back.
-pub(super) fn root(cx: &Cx, mut local: Local) -> Local {
+pub(crate) fn root(cx: &Cx, mut local: Local) -> Local {
     let mut remaining = cx.body.locals.len();
     // A longer chain revisits a local, so it cannot lead to a unique definition.
     while remaining > 0 {
@@ -72,7 +72,7 @@ pub(super) fn name<'p>(cx: &Cx<'p>, local: Local) -> Option<&'p str> {
 }
 
 /// The name the call at `at` goes by: `push` in `items.push(x)`, `f` in `f()`.
-pub(super) fn callee_name<'p>(cx: &Cx<'p>, at: u32) -> Option<&'p str> {
+pub(crate) fn callee_name<'p>(cx: &Cx<'p>, at: u32) -> Option<&'p str> {
     let Op::Call { callee, .. } = &cx.body.ops[at as usize] else { return None };
     match callee {
         CalleeRef::Site(site) => cx.function.calls.get(*site as usize).map(|c| c.name.as_str()),
@@ -88,7 +88,7 @@ pub(super) fn method<'p>(cx: &Cx<'p>, at: u32) -> Option<(Local, &'p str)> {
 }
 
 /// The function a `Closure` op creates.
-pub(super) fn closure_id(cx: &Cx, local: Local) -> Option<FunctionId> {
+pub(crate) fn closure_id(cx: &Cx, local: Local) -> Option<FunctionId> {
     match def_op(cx, local) {
         Some(Op::Closure { function, .. }) => Some(cx.program.functions_of(cx.file).start + function),
         _ => None,
@@ -206,7 +206,7 @@ pub(super) fn global<'p>(cx: &Cx<'p>, at: u32) -> Option<&'p str> {
     if let ResolvedTarget::Global { name, .. } = target(cx, at) { Some(name) } else { None }
 }
 
-pub(super) fn builtin<'p>(cx: &Cx<'p>, at: u32) -> Option<(&'p str, &'p str)> {
+pub(crate) fn builtin<'p>(cx: &Cx<'p>, at: u32) -> Option<(&'p str, &'p str)> {
     match target(cx, at) {
         ResolvedTarget::Imported { module, name, resolution: Resolution::Builtin } => Some((module.trim_start_matches("node:"), name)),
         _ => None,

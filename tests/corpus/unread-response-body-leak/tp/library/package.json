@@ -1,0 +1,5 @@
+{
+  "name": "mixed-entry",
+  "bin": "./cli.ts",
+  "exports": "./cli.ts"
+}
