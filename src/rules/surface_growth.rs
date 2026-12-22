@@ -39,7 +39,8 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
                 if internal_non_root && added.iter().all(|m| member_consumed_internally(head, file_id, m)) {
                     continue;
                 }
-                let message = format!("`{}` gains {} members in this change: {}", declared.name, added.len(), added.join(", "));
+                let listed: Vec<String> = added.iter().map(|m| format!("`{m}`")).collect();
+                let message = format!("`{}` gains {} members in this change: {}", declared.name, added.len(), listed.join(", "));
                 let mut finding = Finding::new(&RULE, &facts.path, declared.span, &declared.anchor, &added.join(","), message);
                 finding.measure = added.len() as u32;
                 out.push(finding);
@@ -51,7 +52,8 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
             if internal_non_root && added.iter().all(|name| export_consumed_internally(head, file_id, name)) {
                 continue;
             }
-            let message = format!("this file gains {} exports in this change: {}", added.len(), added.join(", "));
+            let listed: Vec<String> = added.iter().map(|e| format!("`{e}`")).collect();
+            let message = format!("this file gains {} exports in this change: {}", added.len(), listed.join(", "));
             let mut finding = Finding::at_file(&RULE, &facts.path, message);
             finding.measure = added.len() as u32;
             out.push(finding);

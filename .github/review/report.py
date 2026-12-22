@@ -126,14 +126,6 @@ def sentence(text):
 def diagnosis(item):
     message = clean(item["message"]) or clean(item["rule"])
     help_text = clean(item.get("help") or "")
-    # Format singular/plural "1 test" / "N tests" cleanly instead of "test(s)".
-    message = re.sub(r"\b(\d+) test\(s\)", lambda m: f"{m[1]} test" if m[1] == "1" else f"{m[1]} tests", message)
-    # Style member/export lists in surface-growth messages as inline code.
-    if item["rule"] == "surface-growth" and ": " in message:
-        head, _, tail = message.partition(": ")
-        parts = [p if p.startswith("`") and p.endswith("`") else f"`{p}`" for p in (s.strip() for s in tail.split(",")) if p]
-        if parts:
-            message = f"{head}: {', '.join(parts)}"
     # Some CLI diagnostics already include the entire remediation.
     promise, unhandled, _ = message.partition(" is neither awaited nor caught, so if it rejects,")
     if item["rule"] == "floating-promise" and unhandled:

@@ -335,8 +335,8 @@ fn surface_growth_weighs_what_one_change_adds_to_existing_api() {
     assert_eq!(
         surface(dir),
         [
-            "this file gains 8 exports in this change: b, c, d, e, f, g, h, i",
-            "`Options` gains 4 members in this change: method, headers, body, retries",
+            "this file gains 8 exports in this change: `b`, `c`, `d`, `e`, `f`, `g`, `h`, `i`",
+            "`Options` gains 4 members in this change: `method`, `headers`, `body`, `retries`",
         ]
     );
 }
@@ -1007,9 +1007,9 @@ const TWO_TESTS: &str = "import { expect, test } from 'vitest'\nimport { add } f
 #[test]
 fn deleting_tests_is_reported_unless_they_moved() {
     let base = [("src/add.ts", CLEAN), ("src/add.test.ts", TWO_TESTS)];
-    assert_eq!(delta_removing(&base, &[], &["src/add.test.ts"], "deleted-test"), ["this change deletes a test file with 2 test(s)"]);
+    assert_eq!(delta_removing(&base, &[], &["src/add.test.ts"], "deleted-test"), ["this change deletes a test file with 2 tests"]);
     let fewer = TWO_TESTS.replace("\ntest('adds negatives', () => {\n  expect(add(-1, -2)).toBe(-3)\n})\n", "");
-    assert_eq!(delta_messages(&base, &[("src/add.test.ts", &fewer)], "deleted-test"), ["this change removes 1 test(s): `adds negatives`"]);
+    assert_eq!(delta_messages(&base, &[("src/add.test.ts", &fewer)], "deleted-test"), ["this change removes 1 test: `adds negatives`"]);
     assert_eq!(delta_removing(&base, &[("src/math.test.ts", TWO_TESTS)], &["src/add.test.ts"], "deleted-test"), Vec::<String>::new());
 }
 

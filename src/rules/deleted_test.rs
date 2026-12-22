@@ -39,12 +39,13 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
         if missing.is_empty() || kept && now.len() >= old.len() {
             continue;
         }
+        let noun = |n: usize| if n == 1 { "test" } else { "tests" };
         let message = match kept {
             true => {
                 let named: Vec<String> = missing.iter().map(|t| format!("`{}`", t.trim_matches(['\'', '"', '`']))).collect();
-                format!("this change removes {} test(s): {}", missing.len(), named.join(", "))
+                format!("this change removes {} {}: {}", missing.len(), noun(missing.len()), named.join(", "))
             }
-            false => format!("this change deletes a test file with {} test(s)", old.len()),
+            false => format!("this change deletes a test file with {} {}", old.len(), noun(old.len())),
         };
         let mut finding = Finding::at_file(&RULE, &before.path, message);
         finding.measure = missing.len() as u32;

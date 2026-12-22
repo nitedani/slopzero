@@ -1795,8 +1795,8 @@ impl<'p> ValueDomain<'p> {
         false
     }
 
-    /// A nullable parameter field (`ctx.headers`) is non-nullish when every closed caller, or every
-    /// `renderPage` entry point in the same Vike app, supplies it with a non-nullish value.
+    /// A nullable parameter field (`ctx.headers`) is non-nullish when every closed caller
+    /// supplies it with a non-nullish value.
     fn supplied_by_entry_point(&self, cx: &Cx, base: Local) -> bool {
         let Some(def_at) = cx.defs[observe::root(cx, base) as usize] else { return false };
         let Op::Load { base: obj, key: Key::Static(field_atom), .. } = cx.body.ops[def_at as usize] else {
@@ -1810,7 +1810,7 @@ impl<'p> ValueDomain<'p> {
         let program = cx.program;
         // Closed helper: every caller passes an object literal / local object with non-nullish `field`.
         if program.frontier.closed[cx.id] && !program.demand.callers[cx.id].is_empty() {
-            let all_supplied = program.demand.callers[cx.id].iter().all(|&(caller_id, call_idx)| {
+            return program.demand.callers[cx.id].iter().all(|&(caller_id, call_idx)| {
                 let Some(caller_cx) = Cx::new(program, &program.summaries, caller_id) else { return false };
                 let call_span = caller_cx.function.calls[call_idx].span;
                 caller_cx.body.ops.iter().enumerate().any(|(i, op)| {
@@ -1822,21 +1822,6 @@ impl<'p> ValueDomain<'p> {
                     object_has_non_nullish_field(&caller_cx, arg.value, field)
                 })
             });
-            if all_supplied {
-                return true;
-            }
-        }
-        // Vike server hook (`+onRenderHtml.*`, `+onBeforeRender.*`, `+data.*`): `pageContext.headers`
-        // is non-null whenever every `renderPage(init)` in the same app supplies `headersOriginal`.
-        if field == "headers" {
-            let path = cx.facts.path.as_str();
-            let file_name = path.rsplit('/').next().unwrap_or(path);
-            if file_name.starts_with("+onRenderHtml.") || file_name.starts_with("+onBeforeRender.") || file_name.starts_with("+data.") {
-                let app_root = path.split_once("/renderer/").or_else(|| path.split_once("/pages/")).map_or("", |(prefix, _)| prefix);
-                if !app_root.is_empty() && vike_app_supplies_headers(program, app_root) {
-                    return true;
-                }
-            }
         }
         false
     }
@@ -3536,37 +3521,4 @@ fn object_has_non_nullish_field(cx: &Cx, obj: Local, field: &str) -> bool {
         }
     }
     found
-}
-
-/// Whether a Vike app directory supplies `headersOriginal` (or `headers`) on every `renderPage(...)` call
-/// and does not enable prerendering.
-fn vike_app_supplies_headers(program: &Program, app_root: &str) -> bool {
-    let prefix = format!("{app_root}/");
-    let mut found_call = false;
-    for (file_idx, facts) in program.files.iter().enumerate() {
-        if !facts.path.as_str().starts_with(&prefix) {
-            continue;
-        }
-        if program.snapshot.text(&facts.path).is_some_and(|t| t.contains("prerender: true") || t.contains("prerender:true")) {
-            return false;
-        }
-        let first_fn = program.functions_of(file_idx).start;
-        for fn_offset in 0..facts.functions.len() {
-            let Some(caller_cx) = Cx::new(program, &program.summaries, first_fn + fn_offset) else { continue };
-            for (at, op) in caller_cx.body.ops.iter().enumerate() {
-                let Op::Call { args, .. } = op else { continue };
-                if observe::callee_name(&caller_cx, at as u32) != Some("renderPage") {
-                    continue;
-                }
-                let Some(arg) = args.first().filter(|a| !a.spread) else { return false };
-                if !object_has_non_nullish_field(&caller_cx, arg.value, "headersOriginal")
-                    && !object_has_non_nullish_field(&caller_cx, arg.value, "headers")
-                {
-                    return false;
-                }
-                found_call = true;
-            }
-        }
-    }
-    found_call
 }

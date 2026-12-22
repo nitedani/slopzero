@@ -579,7 +579,7 @@ class TestComment(unittest.TestCase):
             for i in range(4)
         ]
         one_deleted = dict(
-            finding("P3", "this change removes 1 test(s): `initial window`"),
+            finding("P3", "this change removes 1 test: `initial window`"),
             rule="deleted-test",
             path="src/one.spec.ts",
             span={"line": 10},
@@ -587,7 +587,7 @@ class TestComment(unittest.TestCase):
             help="restore the test if the behavior still exists",
         )
         five_deleted = dict(
-            finding("P3", "this change removes 5 test(s): `a`, `b`, `c`, `d`, `e`"),
+            finding("P3", "this change removes 5 tests: `a`, `b`, `c`, `d`, `e`"),
             rule="deleted-test",
             path="src/five.spec.ts",
             span={"line": 20},
@@ -595,7 +595,7 @@ class TestComment(unittest.TestCase):
             help="restore the tests if the behavior still exists",
         )
         surface = dict(
-            finding("P3", "`WireMux` gains 4 members in this change: dataWaits, lastSentAt, bind, endTask"),
+            finding("P3", "`WireMux` gains 4 members in this change: `dataWaits`, `lastSentAt`, `bind`, `endTask`"),
             rule="surface-growth",
             path="src/WireMux.ts",
             span={"line": 37},
