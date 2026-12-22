@@ -1106,7 +1106,7 @@ impl<'a> Judge<'a> {
             }
             touched.insert(id);
             let analysis = analyze_as(self.base, self.policy, id, after);
-            if analysis.facts.parsed && !same_module_surface(self.base, id, &analysis.facts, after) {
+            if analysis.facts.parsed && exported_surface_affects_importers(self.base, id, &analysis.facts, after) {
                 expand.insert(id);
             }
         }
@@ -1512,7 +1512,7 @@ impl<'a> Judge<'a> {
                     if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
                         return (slot, ConePrep::Early(Err(Blocker::Open(format!("changes entry point exports of {}", change.path)))));
                     }
-                    if !same_module_surface(self.base, id, &analysis.facts, after) {
+                    if exported_surface_affects_importers(self.base, id, &analysis.facts, after) {
                         surface_changed_base.insert(id);
                     }
                     modified.insert(id, analysis);
@@ -1785,7 +1785,7 @@ impl<'a> Judge<'a> {
                     if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
                         return Some(Err(Blocker::Open(format!("changes entry point exports of {}", change.path))));
                     }
-                    if !same_module_surface(self.base, id, &analysis.facts, after) {
+                    if exported_surface_affects_importers(self.base, id, &analysis.facts, after) {
                         surface_changed_base.insert(id);
                     }
                     modified.insert(id, analysis);
@@ -3308,6 +3308,114 @@ fn same_module_surface(base: &Program, id: FileId, after: &crate::model::FileFac
         && before.exports.len() == after.exports.len()
         && before.exports.iter().zip(&after.exports).all(|(a, b)| a.name == b.name && a.type_only == b.type_only)
         && module_surface(before, original) == module_surface(after, text)
+}
+
+/// True when any other file imports this module via `import *`, `export *`, or dynamic `import()`.
+fn has_star_consumer(base: &Program, target: FileId) -> bool {
+    for (from, edges) in base.imports.edges.iter().enumerate() {
+        for (idx, edge) in edges.iter().enumerate() {
+            if edge.is_some_and(|(to, _)| to == target) {
+                let imp = &base.files[from].imports[idx];
+                if matches!(imp.uses, crate::model::Uses::All { .. })
+                    || imp.kind == crate::model::ImportKind::Dynamic
+                    || base.files[from].stars.contains(&idx)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Sound check for whether an edit to `id` can affect any importer's types or bindings.
+/// Returns `false` when the module surface is identical, OR when the only surface change is
+/// removing `export` from declarations that have zero referrers in `base.referrers` and no `*`
+/// consumers, while every surviving exported declaration and its transitive local dependencies
+/// keep identical source text.
+fn exported_surface_affects_importers(base: &Program, id: FileId, after: &crate::model::FileFacts, text: &str) -> bool {
+    if same_module_surface(base, id, after, text) {
+        return false;
+    }
+    if has_star_consumer(base, id) {
+        return true;
+    }
+    let before = &base.files[id];
+    let Some(original) = base.snapshot.text(&before.path) else { return true };
+    if before.imports.len() != after.imports.len()
+        || !before
+            .imports
+            .iter()
+            .zip(&after.imports)
+            .all(|(a, b)| a.specifier == b.specifier && a.kind == b.kind && a.type_only == b.type_only && same_uses(&a.uses, &b.uses))
+    {
+        return true;
+    }
+    let after_exports: BTreeSet<(&str, bool)> = after.exports.iter().map(|e| (e.name.as_str(), e.type_only)).collect();
+    let before_exports: BTreeSet<(&str, bool)> = before.exports.iter().map(|e| (e.name.as_str(), e.type_only)).collect();
+    if !after_exports.is_subset(&before_exports) {
+        return true;
+    }
+    let mut removed_names = BTreeSet::new();
+    for (old_idx, e) in before.exports.iter().enumerate() {
+        if !after_exports.contains(&(e.name.as_str(), e.type_only)) {
+            if base.referrers.contains_key(&(id, old_idx)) {
+                return true;
+            }
+            removed_names.insert(e.name.as_str());
+        }
+    }
+    if removed_names.is_empty() {
+        return true;
+    }
+    fn surviving_surface<'a>(facts: &crate::model::FileFacts, src: &'a str, removed_names: &BTreeSet<&str>) -> Vec<&'a str> {
+        let mut live_decls = vec![false; facts.decls.len()];
+        let mut stack = Vec::new();
+        for (i, decl) in facts.decls.iter().enumerate() {
+            let exports_surviving = decl.exports.iter().any(|&idx| !removed_names.contains(facts.exports[idx].name.as_str()));
+            if exports_surviving || decl.kind == crate::model::DeclKind::Namespace {
+                live_decls[i] = true;
+                stack.push(i);
+            }
+        }
+        while let Some(i) = stack.pop() {
+            for reference in &facts.decls[i].refs {
+                if let RefTarget::Local(j) = reference.target
+                    && !live_decls[j]
+                {
+                    live_decls[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        for (i, decl) in facts.decls.iter().enumerate() {
+            let start = decl.span.start as usize;
+            let gap = src[at..start].trim();
+            if !gap.is_empty() {
+                out.push(gap);
+            }
+            at = decl.span.end as usize;
+            if live_decls[i] {
+                let s = src[start..at].trim();
+                let s = if !decl.exports.is_empty()
+                    && decl.exports.iter().all(|&idx| removed_names.contains(facts.exports[idx].name.as_str()))
+                {
+                    s.strip_prefix("export ").map_or(s, str::trim_start)
+                } else {
+                    s
+                };
+                out.push(s);
+            }
+        }
+        let tail = src[at..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+        out
+    }
+    surviving_surface(before, original, &removed_names) != surviving_surface(after, text, &removed_names)
 }
 
 /// Files whose `missing()` import diagnostics can differ between `base` and `head`: changed files,

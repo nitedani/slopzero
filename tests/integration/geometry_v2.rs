@@ -155,7 +155,7 @@ fn slice_body(second_call: &str) -> String {
     let mut text = String::new();
     for (name, input) in [("entry", "x"), ("align", "y"), ("scale", "z")] {
         text.push_str(&format!("{}function {name}(x: number, y: number, z: number) {{\n", if name == "entry" { "export " } else { "" }));
-        for n in 1..=14 {
+        for n in 1..=18 {
             text.push_str(&format!("    if ({input} === {n}) {input} += y + z;\n"));
         }
         let result = if name == "entry" { "align(x, y, z) + scale(z, x, y)" } else { "x + y + z" };
@@ -174,7 +174,7 @@ fn inlined_complexity_requires_helpers_with_one_call_site() {
     let found = findings(root, &["inlined-slice-complexity"]);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["path"], "one.ts");
-    assert_eq!(found[0]["measure"], 42);
+    assert_eq!(found[0]["measure"], 54);
     assert_eq!(found[0]["witness"].as_array().unwrap().len(), 3);
 }
 

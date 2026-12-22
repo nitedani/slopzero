@@ -786,11 +786,11 @@ fn build_case(site: &ChunkReaderSite, analysis: &PartitionAnalysis, interactive:
     let alternatives = build_alternatives(site, analysis, default_cut, &one_read_display, &split_display);
 
     let scope = if site.expects_json {
-        "chunked UTF-8 decode · line-buffered JSON reader · 9-byte fixture"
+        "chunked UTF-8 decode, line-buffered JSON reader, 9-byte fixture"
     } else if site.has_line_split {
-        "chunked UTF-8 decode · line-buffered text reader · 6-byte fixture"
+        "chunked UTF-8 decode, line-buffered text reader, 6-byte fixture"
     } else {
-        "chunked UTF-8 decode · byte stream writer · 6-byte fixture"
+        "chunked UTF-8 decode, byte stream writer, 6-byte fixture"
     };
 
     let input = if site.expects_json {

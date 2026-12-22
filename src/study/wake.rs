@@ -1601,7 +1601,7 @@ fn evaluate_site(site: &WakeSiteIr, base_site: Option<&WakeSiteIr>, id: String) 
     let head_eval = evaluate_graph(site);
     let base_eval = base_site.map(evaluate_graph);
 
-    let title = format!("{} · {}", site.function_name, site.file_path);
+    let title = format!("{}: {}", site.function_name, site.file_path);
 
     let headline = build_headline(site, &head_eval, base_eval.as_ref());
     let sites = site.sites.clone();
@@ -1662,7 +1662,7 @@ fn evaluate_site(site: &WakeSiteIr, base_site: Option<&WakeSiteIr>, id: String) 
         title,
         headline,
         status: head_eval.status,
-        scope: format!("Horn-clause closed-wait fixed point · {} · quiet-input disconnect", site.pull_kind.label()),
+        scope: format!("Horn-clause closed-wait fixed point, {}, quiet-input disconnect", site.pull_kind.label()),
         assumptions,
         source_digests,
         sites,

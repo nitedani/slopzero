@@ -619,7 +619,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "53-bit uniform fraction lattice (2^53 = {LATTICE_SIZE}) · {GRID_PAIRS} integer pairs (-16..=16, {GRID_DECISIONS_PER_API} decisions) + 4 boundary intervals"
+            "53-bit uniform fraction lattice (2^53 = {LATTICE_SIZE}), {GRID_PAIRS} integer pairs (-16..=16, {GRID_DECISIONS_PER_API} decisions) + 4 boundary intervals"
         ),
         assumptions: vec![
             format!("Fraction source: {}.", cand.fraction_source.label()),
@@ -648,7 +648,7 @@ fn build_unknown_case(id: String, title: String, cand: &HalfOpenCandidateIr, rea
         headline: format!("Half-open range rounding proof for `{}` is unknown: {reason}.", cand.fn_name),
         status: StudyStatus::Unknown,
         scope: format!(
-            "53-bit uniform fraction lattice (2^53 = {LATTICE_SIZE}) · {GRID_PAIRS} integer pairs (-16..=16, {GRID_DECISIONS_PER_API} decisions) + 4 boundary intervals"
+            "53-bit uniform fraction lattice (2^53 = {LATTICE_SIZE}), {GRID_PAIRS} integer pairs (-16..=16, {GRID_DECISIONS_PER_API} decisions) + 4 boundary intervals"
         ),
         assumptions: vec![
             "Soundness requires a verified 53-bit uniform [0, 1) draw, canonical affine evaluation order draw * (hi - lo) + lo, explicit half-open exclusion evidence, and a modeled endpoint policy."

@@ -865,7 +865,7 @@ fn build_case(cache: &mut Cache, ir: &PointerResolverIr, base_ir: Option<&Pointe
 
             if let Some(ref ew) = proof.empty_token_extension.witness {
                 observations.push(format!(
-                    "Empty-token extension probe (`{}` on {}): 1 / 1 wrong — returns {} instead of {}.",
+                    "Empty-token extension probe (`{}` on {}): 1 / 1 wrong; returns {} instead of {}.",
                     ew.fragment, ew.doc_json, ew.actual, ew.expected,
                 ));
             } else {

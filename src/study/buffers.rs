@@ -894,14 +894,14 @@ fn build_case(
     let scope = match ir.topology {
         QueueTopology::MultiQueueDemux => {
             format!(
-                "{CANONICAL_CHUNKS} x {} multiplexed chunks · 3 frames/chunk (1 B -> q0, 1 B -> q1, {} B drained)",
+                "{CANONICAL_CHUNKS} x {} multiplexed chunks, 3 frames/chunk (1 B -> q0, 1 B -> q1, {} B drained)",
                 fmt_bytes(CANONICAL_CHUNK_CAPACITY),
                 fmt_num(u64::from(LARGE_PAYLOAD_DEMUX))
             )
         }
         QueueTopology::SingleQueue => {
             format!(
-                "{CANONICAL_CHUNKS} x {} chunks · 2 frames/chunk (1 B -> q0, {} B drained)",
+                "{CANONICAL_CHUNKS} x {} chunks, 2 frames/chunk (1 B -> q0, {} B drained)",
                 fmt_bytes(CANONICAL_CHUNK_CAPACITY),
                 fmt_num(u64::from(LARGE_PAYLOAD_SINGLE))
             )

@@ -834,11 +834,11 @@ fn build_case(cache: &mut Cache, ev: &SameValueEvaluatorIr, base_ev: Option<&Sam
             )];
 
             if let Some(ref ew) = proof.shortest_expr_witness {
-                observations.push(format!("Shortest expression witness: `{}` — {}.", ew.expr, ew.observer));
+                observations.push(format!("Shortest expression witness: `{}`; {}.", ew.expr, ew.observer));
             }
             if let Some(ref jw) = proof.shortest_join_witness {
                 observations.push(format!(
-                    "Shortest conditional join witness: `{}` — {} vs {}; {}.",
+                    "Shortest conditional join witness: `{}`; {} vs {}; {}.",
                     jw.expr, jw.ref_summary, jw.cand_summary, jw.observer
                 ));
             }

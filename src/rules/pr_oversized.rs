@@ -62,7 +62,7 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
         return;
     }
     let Some((_, path)) = largest.or_else(|| head.files.first().map(|f| (0, &f.path))) else { return };
-    let message = format!("this change touches {files} source files and {lines} lines of production code");
+    let message = format!("this pull request touches {files} source files and {lines} lines of production code");
     let mut finding = Finding::at_file(&RULE, path, message);
     finding.measure = lines as u32;
     out.push(finding);

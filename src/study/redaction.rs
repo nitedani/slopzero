@@ -298,7 +298,7 @@ struct ShapeSpec {
 impl ShapeSpec {
     fn describe(self) -> String {
         format!(
-            "{} · {} · {} · {} · {}",
+            "{}, {}, {}, {}, {}",
             self.proto.label(),
             if self.key_case == KeyCase::Lower { "lowercase" } else { "MixedCase" },
             if self.copy_sibling { "copy-sibling" } else { "no-copy-sibling" },
@@ -565,7 +565,7 @@ fn eval_shared_alias_identity_cache(
     let json_clean = json_a == json_b && !json_a.contains(MARK_A) && !json_b.contains(MARK_B);
 
     PairObservation {
-        shape_label: "PlainObject · shared-alias identity cache · box.mark".to_string(),
+        shape_label: "PlainObject, shared-alias identity cache, box.mark".to_string(),
         sink_a,
         sink_b,
         json_a,

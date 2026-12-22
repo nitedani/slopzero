@@ -1271,7 +1271,7 @@ fn build_proved_case(
     let mut observations = Vec::new();
     if let Some(w) = &proof.minimal_witness {
         observations.push(format!(
-            "Minimal witness ({} nested pair): {} — client depth stays 0 at `<!--{}-->`, returns at inner `<!--{}-->` (index {}), leaving {} sibling(s) before outer `<!--{}-->` (index {}).",
+            "Minimal witness ({} nested pair): {}; client depth stays 0 at `<!--{}-->`, returns at inner `<!--{}-->` (index {}), leaving {} sibling(s) before outer `<!--{}-->` (index {}).",
             w.nested_pairs,
             w.tape_tokens.join(" "),
             w.missed_token,

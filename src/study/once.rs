@@ -1067,7 +1067,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "<= {MAX_NESTED_ENTRIES} nested entries · <= {MAX_INNER_WRITES} inner writes over {{0, 1, 2}} · {TOTAL_HISTORIES} histories · <= {MAX_STATES} states"
+            "<= {MAX_NESTED_ENTRIES} nested entries, <= {MAX_INNER_WRITES} inner writes over {{0, 1, 2}}, {TOTAL_HISTORIES} histories, <= {MAX_STATES} states"
         ),
         assumptions,
         source_digests: cand.source_digests.clone(),
@@ -1090,7 +1090,7 @@ fn build_unknown_case(id: String, title: String, cand: &OnceCandidateIr, reason:
         headline: format!("Reentrant one-shot callback proof for `{}` is unknown: {reason}.", cand.registration_name),
         status: StudyStatus::Unknown,
         scope: format!(
-            "<= {MAX_NESTED_ENTRIES} nested entries · <= {MAX_INNER_WRITES} inner writes over {{0, 1, 2}} · {TOTAL_HISTORIES} histories · <= {MAX_STATES} states"
+            "<= {MAX_NESTED_ENTRIES} nested entries, <= {MAX_INNER_WRITES} inner writes over {{0, 1, 2}}, {TOTAL_HISTORIES} histories, <= {MAX_STATES} states"
         ),
         assumptions: vec![
             "Soundness requires a resolved synchronous scheduler/feedback edge, statically evaluable claim/cleanup logic, no async cleanup, and no dynamic handler replacement."

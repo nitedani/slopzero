@@ -939,9 +939,9 @@ fn eval_cold(site: &MemoSiteIr, call: &CallAssignment, omitted_effects: &[Output
         let projection = match eff.kind {
             EffectKind::EarlyReturnGate => {
                 if branch_active {
-                    "[] (0 · skipped by early return)".to_owned()
+                    "[] (0, skipped by early return)".to_owned()
                 } else {
-                    "[item] (1 · appended)".to_owned()
+                    "[item] (1, appended)".to_owned()
                 }
             }
             EffectKind::ConditionalAppendOrWrite => {
@@ -1058,7 +1058,7 @@ fn evaluate_site(site: &MemoSiteIr, base_site: Option<&MemoSiteIr>, used_ids: &m
     let base_eval = base_site.map(|s| evaluate_memo(s, cache));
 
     let id = unique_id(site, used_ids);
-    let title = format!("{} · {}", site.function_name, site.file_path);
+    let title = format!("{}: {}", site.function_name, site.file_path);
 
     let headline = build_headline(site, &head_eval, base_eval.as_ref());
     let sites = build_sites(site, &head_eval);
@@ -1106,7 +1106,7 @@ fn evaluate_site(site: &MemoSiteIr, base_site: Option<&MemoSiteIr>, used_ids: &m
         title,
         headline,
         status: head_eval.status,
-        scope: format!("Two-call cold/warm cache equivalence · {} (`{}`)", site.cache_kind.label(), site.cache_name),
+        scope: format!("Two-call cold/warm cache equivalence, {} (`{}`)", site.cache_kind.label(), site.cache_name),
         assumptions,
         source_digests,
         sites,

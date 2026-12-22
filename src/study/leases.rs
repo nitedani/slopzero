@@ -1055,7 +1055,7 @@ fn eval_concrete_scenario(
 
     let summary = match analysis.verdict {
         RaceVerdict::StrictlySafe => format!(
-            "Renewal applies at {} ({} before {} server expiry) — `{state_label}` stays continuously held.",
+            "Renewal applies at {} ({} before {} server expiry); `{state_label}` stays continuously held.",
             fmt_ms(apply_ms),
             fmt_ms(margin_ms),
             fmt_ms(spec.expire_ms),
@@ -1065,7 +1065,7 @@ fn eval_concrete_scenario(
             fmt_ms(spec.expire_ms),
         ),
         RaceVerdict::EarlyExpiryGap => format!(
-            "Server expires `{state_label}` at {} before renewal applies at {} — {} disagreement gap.",
+            "Server expires `{state_label}` at {} before renewal applies at {}; {} disagreement gap.",
             fmt_ms(spec.expire_ms),
             fmt_ms(apply_ms),
             fmt_ms(gap_ms),
@@ -1287,7 +1287,7 @@ fn build_case(
     }
 
     let title = format!("{} → {} lease deadline", pair.renewer.owner_name, pair.holder.owner_name);
-    let scope = format!("{} · {} · {}", pair.renewer.topology.label(), pair.basis.label(), "monotone reference clock");
+    let scope = format!("{}, {}, {}", pair.renewer.topology.label(), pair.basis.label(), "monotone reference clock");
     let assumptions = vec![
         pair.basis.assumption_line(),
         "Uses one monotone reference clock with no early timer expiration; scheduling overhead is folded into jitter J_i.".to_string(),
@@ -1394,10 +1394,7 @@ fn build_known_case(
                 "non-blocking interval".to_string()
             },
         ),
-        (
-            "DBM grid".to_string(),
-            format!("{} early · {} tie · {} late ({} runs)", kp.grid_early, kp.grid_tie, kp.grid_late, kp.grid_checked),
-        ),
+        ("DBM grid".to_string(), format!("{} early, {} tie, {} late ({} runs)", kp.grid_early, kp.grid_tie, kp.grid_late, kp.grid_checked)),
     ];
     if let Some(safe_f) = kp.max_safe_failure_ms {
         summary_metrics.push((

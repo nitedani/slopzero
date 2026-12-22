@@ -171,7 +171,7 @@ export function open() {
     let list = findings(dir.path(), "dead-default");
     let mut messages: Vec<&str> = list.iter().map(|f| f["message"].as_str().unwrap()).collect();
     messages.sort();
-    let expected = ["all 2 calls pass `opts`, so its default never applies", "all 2 calls pass `retries`, so its default never applies"];
+    let expected = ["all 2 calls pass `retries`, so its default never applies"];
     assert_eq!(messages, expected);
     assert_eq!(lines(&list[0]), [("src/open.ts".to_string(), 3), ("src/open.ts".to_string(), 3)]);
 

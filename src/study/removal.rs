@@ -928,7 +928,7 @@ fn build_proved_case(
         format_trace(&w.trace, build_name, remove_name)
     } else {
         format!(
-            "<= {MAX_KEYS} keys · <= {MAX_CALLS} calls · <= {MAX_HANDLES} handles · {} removals ({} live + {} empty + {} displaced)",
+            "<= {MAX_KEYS} keys, <= {MAX_CALLS} calls, <= {MAX_HANDLES} handles, {} removals ({} live + {} empty + {} displaced)",
             proof.total_removals, proof.live_controls, proof.empty_controls, proof.displaced_removals
         )
     };
@@ -1008,7 +1008,7 @@ fn build_proved_case(
         title,
         headline,
         status,
-        scope: format!("<= {MAX_KEYS} keys · <= {MAX_CALLS} calls · <= {MAX_HANDLES} handles · <= {MAX_STATES} states"),
+        scope: format!("<= {MAX_KEYS} keys, <= {MAX_CALLS} calls, <= {MAX_HANDLES} handles, <= {MAX_STATES} states"),
         assumptions,
         source_digests: reg.source_digests.clone(),
         sites,
@@ -1029,7 +1029,7 @@ fn build_unknown_case(id: String, title: String, reg: &HandleRegistryIr, reason:
         title,
         headline: format!("Stale removal identity for `{}.{}` is unknown: {reason}.", reg.registry_name, reg.remove_method.method_name),
         status: StudyStatus::Unknown,
-        scope: format!("<= {MAX_KEYS} keys · <= {MAX_CALLS} calls · <= {MAX_HANDLES} handles · <= {MAX_STATES} states"),
+        scope: format!("<= {MAX_KEYS} keys, <= {MAX_CALLS} calls, <= {MAX_HANDLES} handles, <= {MAX_STATES} states"),
         assumptions: vec![
             "Identity proof requires an encapsulated Map/Record store, immutable handle key, non-reentrant destructor, lowerable guards, and a matching add/remove subscriber protocol."
                 .to_string(),

@@ -529,7 +529,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "L = {MIN_LENGTH}..={MAX_LENGTH} · {GRID_TRIPLES_PER_REPR} triples x 2 representations · <= {MAX_DECISIONS} decisions"
+            "L = {MIN_LENGTH}..={MAX_LENGTH}, {GRID_TRIPLES_PER_REPR} triples x 2 representations, <= {MAX_DECISIONS} decisions"
         ),
         assumptions,
         source_digests: pipe.source_digests.clone(),
@@ -551,7 +551,7 @@ fn build_unknown_case(id: String, title: String, pipe: &InvalidationPipelineIr, 
         title,
         headline: format!("Reactive array-length invalidation for `{}` is unknown: {reason}.", pipe.trigger_name),
         status: StudyStatus::Unknown,
-        scope: format!("L = {MIN_LENGTH}..={MAX_LENGTH} · {GRID_TRIPLES_PER_REPR} triples x 2 representations · <= {MAX_DECISIONS} decisions"),
+        scope: format!("L = {MIN_LENGTH}..={MAX_LENGTH}, {GRID_TRIPLES_PER_REPR} triples x 2 representations, <= {MAX_DECISIONS} decisions"),
         assumptions: vec![
             "Soundness requires resolved read-trap tracking and write-trap trigger sharing one dependency map, standard `Reflect.set` / `Array.isArray` semantics, provable length coercion, and no custom `Symbol.toPrimitive` / `valueOf`."
                 .to_string(),
@@ -705,7 +705,7 @@ fn format_input_summary(proof: &InvalidationProof) -> String {
         parts.push(format!("length {} -> {}, tracked index {}", w.old_length, w.repr.format_length(w.new_length), w.tracked_index));
     }
     if parts.is_empty() {
-        format!("L = {MIN_LENGTH}..={MAX_LENGTH} · 0 <= d < L · 0 <= i < L · {GRID_TRIPLES_PER_REPR} triples x 2 representations")
+        format!("L = {MIN_LENGTH}..={MAX_LENGTH}, 0 <= d < L, 0 <= i < L, {GRID_TRIPLES_PER_REPR} triples x 2 representations")
     } else {
         parts.join("; ")
     }

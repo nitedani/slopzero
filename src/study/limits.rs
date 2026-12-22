@@ -981,7 +981,7 @@ fn build_unknown_case(
         headline: format!("SQL cardinality could not be proved within the bounded scope: {reason}."),
         status: StudyStatus::Unknown,
         scope: format!(
-            "{} · bounded <= {MAX_NESTED_BLOCKS} nested blocks, <= {MAX_FRAGMENTS} fragments, <= {MAX_GUARD_PARTITIONS} guard partitions",
+            "{}, bounded <= {MAX_NESTED_BLOCKS} nested blocks, <= {MAX_FRAGMENTS} fragments, <= {MAX_GUARD_PARTITIONS} guard partitions",
             q.block.kind.label()
         ),
         assumptions: vec![
@@ -1117,7 +1117,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "{} · bounded <= {MAX_NESTED_BLOCKS} nested blocks, <= {MAX_FRAGMENTS} fragments, <= {MAX_GUARD_PARTITIONS} guard partitions",
+            "{}, bounded <= {MAX_NESTED_BLOCKS} nested blocks, <= {MAX_FRAGMENTS} fragments, <= {MAX_GUARD_PARTITIONS} guard partitions",
             proof.query_kind.label()
         ),
         assumptions,

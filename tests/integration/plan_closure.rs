@@ -473,7 +473,7 @@ fn finite_budget_streams_independent_moves_beyond_the_old_materialization_cap() 
         .map(|i| {
             (
                 format!("module{i}.ts"),
-                format!("export function matches{i}(items: string[]) {{ return items.some((s) => /(foo{i}|bar)/.test(s)) }}\n"),
+                format!("export function matches{i}(items: string[]) {{ return items.some((s) => new RegExp('(foo{i}|bar)').test(s)) }}\n"),
             )
         })
         .collect();
@@ -519,7 +519,7 @@ fn fix_rules_never_exports_a_new_floating_promise_at_the_caller() {
 #[test]
 fn compatible_hoists_share_a_header_and_reserve_names_across_moves() {
     use crate::support::{code, repo, slopzero};
-    let source = "'use strict';\nexport function has(items: string[]) {\n  return items.some((s) => /(foo|baz)/.test(s) || /(foo|baz)/i.test(s) || /(bar|qux)/.test(s) || /(skip|keep)/g.test(s));\n}\n";
+    let source = "'use strict';\nexport function has(items: string[]) {\n  return items.some((s) => new RegExp('(foo|baz)').test(s) || new RegExp('(foo|baz)', 'i').test(s) || new RegExp('(bar|qux)').test(s) || new RegExp('(skip|keep)', 'g').test(s));\n}\n";
     let td = repo(&[("match.ts", source)]);
     let result = slopzero(td.path(), &["--only", "hoist-regex", "--fix", "--fail-on", "none"]);
     assert_eq!(code(&result), 0, "{}", String::from_utf8_lossy(&result.stderr));
@@ -527,7 +527,7 @@ fn compatible_hoists_share_a_header_and_reserve_names_across_moves() {
     assert!(after.starts_with("'use strict';\nconst "), "{after}");
     assert_eq!(after.matches("const ").count(), 3, "{after}");
     assert!(after.contains("const FOO_BAZ_RE2 = "), "{after}");
-    assert!(after.contains("|| /(skip|keep)/g.test(s)"), "{after}");
+    assert!(after.contains("|| new RegExp('(skip|keep)', 'g').test(s)"), "{after}");
 }
 
 #[test]

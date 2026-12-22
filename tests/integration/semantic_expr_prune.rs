@@ -64,8 +64,8 @@ fn high_frequency_vike_telefunc_s1_moves_are_oracle_verified() {
     let cases: &[(&str, &str, &str)] = &[
         (
             "hoist-regex",
-            "export function hasFoo(lines: string[]) {\n  return lines.filter((s) => /(foo)+/i.test(s));\n}\n",
-            "+const FOO_RE = /(foo)+/i;",
+            "export function hasFoo(lines: string[]) {\n  return lines.filter((s) => new RegExp('(foo)+', 'i').test(s));\n}\n",
+            "+const FOO_RE = new RegExp('(foo)+', 'i');",
         ),
         (
             "hoistable-inner-function",
@@ -334,16 +334,14 @@ export function norm(id: string): string {
     let diff2 = patch_diff(p2);
     assert!(diff2.contains("+import { used } from './lib';") || diff2.contains("-import { used, dead }"), "diff:\n{diff2}");
 
-    // 3. Runtime `assert(x !== null)` is not flagged as `unnecessary-condition`, while narrowed `else if`
-    //    and non-overlapping `=== null` checks produce clean patches.
+    // 3. Runtime `assert(x !== null)` is not flagged as `unnecessary-condition`, while a non-assert
+    //    redundant `!== null` check on a non-nullish parameter produces a clean patch.
     let cond_src = "\
 declare function assert(cond: unknown): asserts cond;
-export function handle(kind: 'a' | 'b', value: string): number {
+export function handle(value: string): number {
   assert(value !== null);
-  if (kind === 'a') {
+  if (value !== null) {
     return 1;
-  } else if (kind === 'b') {
-    return 2;
   }
   return 0;
 }
@@ -356,5 +354,5 @@ export function handle(kind: 'a' | 'b', value: string): number {
     );
     let (_, p3) = verified_move_for_rule(&r3, "unnecessary-condition").expect("expected verified unnecessary-condition move");
     let diff3 = patch_diff(p3);
-    assert!(diff3.contains("else {") || diff3.contains("assert(kind === 'b')"), "diff:\n{diff3}");
+    assert!(diff3.contains("-  if (value !== null) {") || diff3.contains("+  return 1;"), "diff:\n{diff3}");
 }

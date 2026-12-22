@@ -1531,7 +1531,7 @@ fn build_study_case(
     ];
 
     let scope = format!(
-        "static CI discovery · {} declared tsconfig(s) · {} compiler run(s) (cap {MAX_COMPILER_RUNS})",
+        "static CI discovery, {} declared tsconfig(s), {} compiler run(s) (cap {MAX_COMPILER_RUNS})",
         eval.declared_configs.len(),
         eval.compiler_runs
     );

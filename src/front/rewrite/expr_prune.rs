@@ -5322,6 +5322,9 @@ fn derive_regex_const_name(raw: &str) -> String {
         && let Some((inner, _flags)) = rest.rsplit_once('/')
     {
         inner
+    } else if let Some(rest) = raw.strip_prefix("new RegExp(").and_then(|s| s.strip_suffix(')')) {
+        let first = rest.split(',').next().unwrap_or(rest).trim();
+        first.trim_matches(|c| c == '\'' || c == '"' || c == '`')
     } else {
         raw
     };

@@ -347,7 +347,7 @@ mod tests {
         let runner = ("src/runner.ts", "export type Runner = (args: string[]) => string\n");
         let open = |name: &str| {
             format!(
-                "export function {name}(run: Runner | undefined, a: string, b: string, c: string, d: string) {{\n  return run?.([a, b, c, d])\n}}\n"
+                "export function {name}(run: Runner | undefined, a: string, b: string, c: string, d: string, e: string, f: string) {{\n  return run?.([a, b, c, d, e, f])\n}}\n"
             )
         };
         let p = format!("import type {{ Runner }} from './runner'\n\n{}{}", open("open"), open("close"));

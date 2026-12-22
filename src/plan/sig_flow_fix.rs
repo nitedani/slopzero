@@ -603,10 +603,10 @@ fn handle_data_clump(
     first_file: FileId,
     finding: &crate::finding::Finding,
 ) -> Option<Move> {
-    // Parse the three backtick-quoted parameter names from the rule's message: `` `a`, `b`, `c` travel together ... ``
+    // Parse the backtick-quoted parameter names from the rule's message: `` `a`, `b`, `c`, `d` travel together ... ``
     let head = finding.message.split(" travel together").next()?;
     let param_names: Vec<&str> = head.split(", ").map(|s| s.trim().trim_matches('`')).filter(|s| !s.is_empty()).collect();
-    if param_names.len() != 3 {
+    if param_names.len() < 3 {
         return None;
     }
     let mut fn_ids = Vec::new();
@@ -781,10 +781,13 @@ mod tests {
 
     #[test]
     fn seeds_signature_mutation_and_control_flow_moves() {
-        let main = ("src/main.ts", "import { formatBox } from './helper'\nexport const run = () => formatBox('a', 'b', 'c', 'd', 'e')\n");
+        let main = (
+            "src/main.ts",
+            "import { formatBox } from './helper'\nexport const run = () => formatBox('a', 'b', 'c', 'd', 'e', 'f', 'g')\n",
+        );
         let helper = (
             "src/helper.ts",
-            "export function formatBox(a: string, b: string, c: string, d: string, e: string) {\n  return `${a}-${b}-${c}-${d}-${e}`\n}\n",
+            "export function formatBox(a: string, b: string, c: string, d: string, e: string, f: string, g: string) {\n  return `${a}-${b}-${c}-${d}-${e}-${f}-${g}`\n}\n",
         );
         let (rules, moves) = seed_moves(&[main, helper]);
         assert!(rules.contains(&"too-many-positional".to_string()), "{rules:?}");
@@ -795,11 +798,12 @@ mod tests {
     fn seeds_long_condition_and_control_flow_table_moves() {
         let main = (
             "src/main.ts",
-            "export function check(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean) {\n\
-               if (a && b && c && d && e) {\n\
-                 return 1\n\
+            "export function check(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean, f: boolean) {\n\
+               let result = 0\n\
+               if (a && b && c && d && e && f) {\n\
+                 result = 1\n\
                }\n\
-               return 0\n\
+               return result\n\
              }\n\
              export function label(code: string): string {\n\
                if (code === 'a') return 'alpha'\n\

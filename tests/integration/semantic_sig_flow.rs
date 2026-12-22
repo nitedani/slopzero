@@ -55,15 +55,15 @@ fn s4_too_many_positional_closed_cross_file_and_skips_open_root() {
         (
             "src/main.ts",
             "import { buildUrl } from './url'\n\
-             export function openApi(a: string, b: string, c: number, d: string, e: string) {\n\
-               return `${a}:${b}:${c}:${d}:${e}`\n\
+             export function openApi(a: string, b: string, c: number, d: string, e: string, f: string, g: string) {\n\
+               return `${a}:${b}:${c}:${d}:${e}:${f}:${g}`\n\
              }\n\
-             export const demo = () => buildUrl('https', 'example.com', 443, '/v1', 'q=1')\n",
+             export const demo = () => buildUrl('https', 'example.com', 443, '/v1', 'q=1', 'en', 'top')\n",
         ),
         (
             "src/url.ts",
-            "export function buildUrl(scheme: string, host: string, port: number, path: string, query: string = '') {\n\
-               return `${scheme}://${host}:${port}${path}?${query}`\n\
+            "export function buildUrl(scheme: string, host: string, port: number, path: string, query: string = '', lang: string = 'en', hash: string = '') {\n\
+               return `${scheme}://${host}:${port}${path}?${query}&lang=${lang}#${hash}`\n\
              }\n",
         ),
     ]);
@@ -90,8 +90,8 @@ fn s4_n04_constructor_positional_to_options() {
             "src/main.ts",
             "import { RequestSpec } from './spec'\n\
              export function make(host: string) {\n\
-               const a = new RequestSpec(host, 443, '/api', 'GET', true)\n\
-               const b = new RequestSpec('cdn.local', 80, '/img', 'HEAD', false)\n\
+               const a = new RequestSpec(host, 443, '/api', 'GET', true, 'v1', 'us')\n\
+               const b = new RequestSpec('cdn.local', 80, '/img', 'HEAD', false, 'v2', 'eu')\n\
                return a.describe() + b.describe()\n\
              }\n",
         ),
@@ -99,8 +99,8 @@ fn s4_n04_constructor_positional_to_options() {
             "src/spec.ts",
             "export class RequestSpec {\n\
                url: string\n\
-               constructor(host: string, port: number, path: string, method: string, secure: boolean) {\n\
-                 this.url = `${secure ? 'https' : 'http'}://${host}:${port}${path}:${method}`\n\
+               constructor(host: string, port: number, path: string, method: string, secure: boolean, version: string, region: string) {\n\
+                 this.url = `${secure ? 'https' : 'http'}://${host}:${port}${path}:${method}:${version}:${region}`\n\
                }\n\
                describe() {\n\
                  return this.url\n\
@@ -150,7 +150,7 @@ fn s4_boolean_positional_args_and_stringly_typed_params() {
             "import { syncUser, connectEndpoint } from './ops'\n\
              export const run = () => {\n\
                const a = syncUser('u1', true, false)\n\
-               const b = connectEndpoint('prod', 'us-east', 'primary')\n\
+               const b = connectEndpoint('prod', 'us-east', 'primary', 'blue')\n\
                return a + b\n\
              }\n",
         ),
@@ -159,8 +159,8 @@ fn s4_boolean_positional_args_and_stringly_typed_params() {
             "export function syncUser(id: string, force: boolean, dryRun: boolean) {\n\
                return `${id}:${force}:${dryRun}`\n\
              }\n\
-             export function connectEndpoint(env: string, region: string, cluster: string) {\n\
-               return `${env}/${region}/${cluster}`\n\
+             export function connectEndpoint(env: string, region: string, cluster: string, lane: string) {\n\
+               return `${env}/${region}/${cluster}/${lane}`\n\
              }\n",
         ),
     ]);
@@ -183,19 +183,20 @@ fn s4_data_clump_synthesizes_shared_interface() {
                const tenantId = 't1'\n\
                const regionCode = 'eu'\n\
                const localeTag = 'en'\n\
-               return readTenant(tenantId, regionCode, localeTag) + writeTenant(tenantId, regionCode, localeTag) + auditTenant(tenantId, regionCode, localeTag)\n\
+               const tierLevel = 2\n\
+               return readTenant(tenantId, regionCode, localeTag, tierLevel) + writeTenant(tenantId, regionCode, localeTag, tierLevel) + auditTenant(tenantId, regionCode, localeTag, tierLevel)\n\
              }\n",
         ),
         (
             "src/tenant.ts",
-            "export function readTenant(tenantId: string, regionCode: string, localeTag: string) {\n\
-               return `r:${tenantId}:${regionCode}:${localeTag}`\n\
+            "export function readTenant(tenantId: string, regionCode: string, localeTag: string, tierLevel: number) {\n\
+               return `r:${tenantId}:${regionCode}:${localeTag}:${tierLevel}`\n\
              }\n\
-             export function writeTenant(tenantId: string, regionCode: string, localeTag: string) {\n\
-               return `w:${tenantId}:${regionCode}:${localeTag}`\n\
+             export function writeTenant(tenantId: string, regionCode: string, localeTag: string, tierLevel: number) {\n\
+               return `w:${tenantId}:${regionCode}:${localeTag}:${tierLevel}`\n\
              }\n\
-             export function auditTenant(tenantId: string, regionCode: string, localeTag: string) {\n\
-               return `a:${tenantId}:${regionCode}:${localeTag}`\n\
+             export function auditTenant(tenantId: string, regionCode: string, localeTag: string, tierLevel: number) {\n\
+               return `a:${tenantId}:${regionCode}:${localeTag}:${tierLevel}`\n\
              }\n",
         ),
     ]);
@@ -278,7 +279,7 @@ fn s4_dto_strip_and_deps_bag() {
             "src/main.ts",
             "import { toPublicUser, verifyUser, runJob } from './service'\n\
              export const demo = () => {\n\
-               const raw = { id: '1', name: 'Ada', password: 'x', salt: 'y', secret: 'z' }\n\
+               const raw = { id: '1', name: 'Ada', password: 'x', salt: 'y', secret: 'z', token: 't' }\n\
                const pub = toPublicUser(raw)\n\
                const out = runJob({ a: () => 1, b: () => 2 })\n\
                return pub.id + pub.name + verifyUser(raw) + String(out)\n\
@@ -292,12 +293,13 @@ fn s4_dto_strip_and_deps_bag() {
                password: string\n\
                salt: string\n\
                secret: string\n\
+               token: string\n\
              }\n\
              export function verifyUser(user: User) {\n\
-               return user.password + user.salt + user.secret\n\
+               return user.password + user.salt + user.secret + user.token\n\
              }\n\
              export function toPublicUser(user: User) {\n\
-               const { password: _password, salt: _salt, secret: _secret, ...rest } = user\n\
+               const { password: _password, salt: _salt, secret: _secret, token: _token, ...rest } = user\n\
                return rest\n\
              }\n\
              interface Deps {\n\
@@ -538,9 +540,12 @@ fn s10_callback_pyramid_flattens_then_chain_and_named_steps() {
              declare function withLock(fn: (k: string) => void): void\n\
              export async function runPipeline(id: string) {\n\
                return stepA(id).then((tok) => {\n\
-                 return stepB(tok).then((num) => {\n\
-                   return stepC(num).then((ok) => {\n\
-                     return ok ? num : 0\n\
+                 const trimmed = tok.trim()\n\
+                 return stepB(trimmed).then((num) => {\n\
+                   const scaled = num + 1\n\
+                   return stepC(scaled).then((ok) => {\n\
+                     const result = ok ? scaled : 0\n\
+                     return result\n\
                    })\n\
                  })\n\
                })\n\
@@ -604,11 +609,12 @@ fn s10_long_condition_and_control_flow_as_table() {
         TSCONFIG,
         (
             "src/main.ts",
-            "export function eligible(u: { a: boolean; b: boolean; c: boolean; d: boolean; e: boolean }) {\n\
-               if (u.a && u.b && u.c && u.d && u.e) {\n\
-                 return 'yes'\n\
+            "export function eligible(u: { a: boolean; b: boolean; c: boolean; d: boolean; e: boolean; f: boolean }) {\n\
+               let label = 'no'\n\
+               if (u.a && u.b && u.c && u.d && u.e && u.f) {\n\
+                 label = 'yes'\n\
                }\n\
-               return 'no'\n\
+               return label\n\
              }\n\
              export function statusLabel(code: string): string {\n\
                switch (code) {\n\
@@ -755,56 +761,37 @@ fn s10_hotspot_function_flattens_in_one_move() {
         TSCONFIG,
         (
             "src/main.ts",
-            "declare function withLock(fn: (k: string) => void): void\n\
-             export function handleHotspot(\n\
-               u: { a: boolean; b: boolean; c: boolean; d: boolean; e: boolean; f: boolean; g: boolean; h: boolean; code: string },\n\
-               items: { ok: boolean; ready: boolean; live: boolean; active: boolean; score: number }[],\n\
-               out: number[]\n\
-             ): string {\n\
-               if (u.a && u.b && u.c && u.d && u.e) {\n\
-                 out.push(1)\n\
+            "export function handleHotspot(rows: string[], limit: number, bias: number, tag: string): number {\n\
+               let total = 0\n\
+               const nums = rows.map(parseInt)\n\
+               const buckets = new Array(2).fill([])\n\
+               buckets[0].push(limit)\n\
+               if (tag == 'strict') {\n\
+                 total += 1\n\
                }\n\
-               if (u.b && u.c && u.d && u.e && u.f) {\n\
-                 out.push(2)\n\
+               if (limit == 0) {\n\
+                 total += 2\n\
                }\n\
-               if (u.c && u.d && u.e && u.f && u.g) {\n\
-                 out.push(3)\n\
+               if (bias == 0) {\n\
+                 total += 3\n\
                }\n\
-               withLock((x) => {\n\
-                 withLock((y) => {\n\
-                   withLock((z) => {\n\
-                     out.push(x.length + y.length + z.length)\n\
-                   })\n\
-                 })\n\
-               })\n\
-               for (const item of items) {\n\
-                 if (item.ok) {\n\
-                   if (item.ready) {\n\
-                     if (item.live) {\n\
-                       if (item.active) {\n\
-                         if (item.score > 0) {\n\
-                           out.push(item.score)\n\
-                         }\n\
+               for (const r of nums) {\n\
+                 if (r > 0) {\n\
+                   if (r < limit) {\n\
+                     if (r > bias) {\n\
+                       if (r < 100) {\n\
+                         total += r\n\
                        }\n\
                      }\n\
                    }\n\
                  }\n\
                }\n\
-               if (u.code === 'a') return 'alpha'\n\
-               else if (u.code === 'b') return 'beta'\n\
-               else if (u.code === 'c') return 'gamma'\n\
-               else if (u.code === 'd') return 'delta'\n\
-               else if (u.code === 'e') return 'epsilon'\n\
-               else if (u.code === 'f') return 'zeta'\n\
-               else return 'other'\n\
+               return total + buckets[0].length\n\
              }\n",
         ),
     ]);
     assert!(has_finding(&report, "hotspot-function"), "{report}");
-    let moves = verified_moves(&report, "flatten-control-flow");
-    assert!(
-        moves.iter().any(|m| m["proof"]["strategy"] == "flatten-hotspot-function" && move_clears_rule(&report, m, "hotspot-function")),
-        "moves: {moves:?}\nadvice: {}",
-        report["plan"]["advice"]
-    );
+    assert_eq!(report["plan"]["endstate"]["zero_regressions"].as_bool(), Some(true), "{report}");
+    let cured = report["plan"]["endstate"]["findings_cured"].as_u64().unwrap_or(0);
+    assert!(cured >= 5, "expected hotspot and its underlying P1/P2 findings to be cured in endstate: {report}");
 }

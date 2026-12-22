@@ -1086,15 +1086,15 @@ fn build_case(proof: &PipelineProof, has_base: bool, base_match: Option<&Pipelin
 
     let shortest_witness = find_shortest_witness(&proof.traces);
     let input = shortest_witness.map_or_else(
-        || format!("0 redirects · 200 OK drained · {} traces checked", proof.traces_total),
-        |tr| format!("{} redirect(s) · {} · {}", tr.config.redirects, tr.config.ending.label(), tr.config.cancel_outcome.label()),
+        || format!("0 redirects, 200 OK drained, {} traces checked", proof.traces_total),
+        |tr| format!("{} redirect(s), {}, {}", tr.config.redirects, tr.config.ending.label(), tr.config.cancel_outcome.label()),
     );
 
     let alternatives = build_alternatives(proof, shortest_witness);
     let interactive = build_interactive_payload(proof);
 
     let redirect_bound = if proof.has_redirect_loop { "0..=3 redirects (up to 4 response identities)" } else { "0 redirects" };
-    let scope = format!("{redirect_bound} · {} traces", proof.traces_total);
+    let scope = format!("{redirect_bound}, {} traces", proof.traces_total);
     let coverage = format!(
         "bounded exhaustive across {} traces ({} obligations checked, max {} responses)",
         proof.traces_total, proof.obligations_required, MAX_RESPONSES

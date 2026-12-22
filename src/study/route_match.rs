@@ -1123,10 +1123,10 @@ fn build_proved_case(
         } else if let Some(w) = &proof.shortest_changed_capture {
             parts.push(format!("changed capture `{}`", w.path));
         }
-        parts.join(" · ")
+        parts.join(", ")
     } else {
         format!(
-            "pattern `{}` · 5 first-segment spellings × 9 parameter IDs × 3 trailing-slash counts = {} paths",
+            "pattern `{}`, 5 first-segment spellings × 9 parameter IDs × 3 trailing-slash counts = {} paths",
             proof.pattern, proof.total_paths
         )
     };
@@ -1223,7 +1223,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "root route `/` · <= {MAX_LITERAL_SEGMENTS} literal segments + {MAX_PARAMS} param · <= {MAX_PATH_BYTES} bytes/path · <= {MAX_GENERATED_PATHS} paths"
+            "root route `/`, <= {MAX_LITERAL_SEGMENTS} literal segments + {MAX_PARAMS} param, <= {MAX_PATH_BYTES} bytes/path, <= {MAX_GENERATED_PATHS} paths"
         ),
         assumptions,
         source_digests: pair.source_digests.clone(),
@@ -1249,7 +1249,7 @@ fn build_unknown_case(id: String, title: String, pair: &ReaderPairIr, reason: St
         ),
         status: StudyStatus::Unknown,
         scope: format!(
-            "root route `/` · <= {MAX_LITERAL_SEGMENTS} literal segments + {MAX_PARAMS} param · <= {MAX_PATH_BYTES} bytes/path · <= {MAX_GENERATED_PATHS} paths"
+            "root route `/`, <= {MAX_LITERAL_SEGMENTS} literal segments + {MAX_PARAMS} param, <= {MAX_PATH_BYTES} bytes/path, <= {MAX_GENERATED_PATHS} paths"
         ),
         assumptions: vec![
             "Parity proof requires lowerable preprocessing pipelines, deterministic branch ranking, and valid UTF-8 escape handling."
@@ -1289,7 +1289,7 @@ fn build_unpaired_case(up: &UnpairedReaderIr) -> StudyCase {
         ),
         status: StudyStatus::Unknown,
         scope: format!(
-            "root route `/` · <= {MAX_LITERAL_SEGMENTS} literal segments + {MAX_PARAMS} param · <= {MAX_PATH_BYTES} bytes/path · <= {MAX_GENERATED_PATHS} paths"
+            "root route `/`, <= {MAX_LITERAL_SEGMENTS} literal segments + {MAX_PARAMS} param, <= {MAX_PATH_BYTES} bytes/path, <= {MAX_GENERATED_PATHS} paths"
         ),
         assumptions: vec!["Parity proof requires both readers to share both a location source and a resolved matcher.".to_string()],
         source_digests: up.source_digests.clone(),

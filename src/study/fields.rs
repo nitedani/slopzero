@@ -585,7 +585,7 @@ fn build_case(
 
     let alternatives = build_alternatives(codec.container, array_promo_proof, ordered_pairs_proof);
     let title = format!("{} codec fidelity in {} ({}:{})", codec.container.as_str(), codec.name, codec.path, codec.encoder_site.line);
-    let scope = format!("{} round-trip · 341 finite words (lengths 0..=4 over {{pet, tag}} x {{dog, cat}})", codec.container.as_str());
+    let scope = format!("{} round-trip, 341 finite words (lengths 0..=4 over {{pet, tag}} x {{dog, cat}})", codec.container.as_str());
 
     let Some(proof) = proof else {
         let mut reasons = Vec::new();
@@ -615,7 +615,7 @@ fn build_case(
             observations: vec![format!("Abstained because {reason_text}.")],
             alternatives,
             interactive: None,
-            coverage: "unknown — opaque or File/Blob-only codec outside finite string model".to_string(),
+            coverage: "unknown; opaque or File/Blob-only codec outside finite string model".to_string(),
             unknown_reason: Some(reason_text),
         };
     };

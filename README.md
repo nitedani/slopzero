@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer, verified multi-file patcher, and TypeScript model checker. It ships a built-in TypeScript 7.1 type checker, cross-file dataflow and taint provers, whole-program offline proof engines, and [525 rules](docs/rules.md) in one zero-config binary.
+`slopzero` is a pure-Rust static analyzer, verified multi-file patcher, and TypeScript model checker. It ships a built-in TypeScript 7.1 type checker, cross-file dataflow and taint provers, whole-program offline proof engines, and [523 rules](docs/rules.md) in one zero-config binary.
 
 ```sh
 pnpm dlx slopzero
@@ -144,4 +144,4 @@ Run `slopzero --init-github` (or copy [.github/workflows/slopzero.yml](.github/w
 
 For coding agents, `slopzero --format html > report.html` generates a shareable report with the full `--format json` payload embedded gzip+base64 inside `<script type="application/gzip+base64" id="slopzero-data-gz">` ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [525 rules](docs/rules.md) · [Verification](docs/verification.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md), [523 rules](docs/rules.md), [Verification](docs/verification.md), [How it works](docs/architecture.md), [MIT](LICENSE)

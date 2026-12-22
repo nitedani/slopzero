@@ -9,7 +9,7 @@ use crate::markdown::{self, Kind, Markdown, Paragraph};
 pub static RULE: Rule = Rule {
     id: "ai-markdown-slop",
     summary: "Markdown in a generated shape: bullets led by decorative emoji, three `- **Lead-in.** text` bullets in a row, em-dashes packed into the prose, three sentences or bullets opening the same way (`This ensures …`), a closing recap that restates the sections",
-    help: "write plain list items and sentences that say different things; use a comma, colon or parentheses for most `—`; end without a recap",
+    help: "write plain list items and sentences that say different things; use a comma, colon or parentheses instead of em dashes; end without a recap",
     profile: None,
     priority: Priority::P4,
     category: Category::Comments,

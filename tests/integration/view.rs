@@ -150,9 +150,9 @@ fn explain_prints_a_rule_and_rejects_an_unknown_one() {
         "  priority  P2 (high)",
         "  lane      shape",
         "  category  readability",
-        "  limit     max = 20",
+        "  limit     max = 25",
         "// slopzero-ignore cognitive-complexity: <reason>",
-        "\"cognitive-complexity\" = { priority = \"p3\", max = 20 }",
+        "\"cognitive-complexity\" = { priority = \"p3\", max = 25 }",
     ] {
         assert!(card.contains(line), "{line} missing from {card}");
     }
@@ -201,7 +201,7 @@ fn the_history_line_says_how_much_history_the_run_read() {
     let out = Command::new("git").args(["clone", "-q", "--depth", "2", &source, "."]).current_dir(shallow.path()).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let out = text(shallow.path(), &[]);
-    assert!(out.contains("\nhistory: 1 commits read (shallow clone — run `git fetch --unshallow` for full history)\n"), "{out}");
+    assert!(out.contains("\nhistory: 1 commits read (shallow clone; run `git fetch --unshallow` for full history)\n"), "{out}");
 }
 
 fn strip_timings(mut value: Value) -> Value {

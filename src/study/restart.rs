@@ -473,7 +473,7 @@ fn evaluate_pair(
     };
     let n = direct_sim.total_bytes;
     let id = unique_id(pair, used_ids);
-    let title = format!("{} · {}", pair.store_name, pair.file_path);
+    let title = format!("{}: {}", pair.store_name, pair.file_path);
 
     let (status, headline) = build_status_and_headline(pair, base_pair, direct_sim, atomic_sim);
     let sites = build_sites(pair);
@@ -495,7 +495,7 @@ fn evaluate_pair(
         title,
         headline,
         status,
-        scope: "one writer · process exit · byte-prefix truncation + same-fs rename".to_owned(),
+        scope: "one writer, process exit, byte-prefix truncation + same-fs rename".to_owned(),
         assumptions: vec![
             "Single writer; process terminates immediately after writing k bytes (pending callbacks and finally blocks do not run)."
                 .to_owned(),

@@ -748,7 +748,7 @@ fn build_case(cache: &mut Cache, pair: &FormCodecPairIr, base_pair: Option<&Form
                     observations.push(s.to_string());
                 }
                 observations.push(format!(
-                    "Second-decode mode: {} — all {} decisions round-trip identically",
+                    "Second-decode mode: {}; all {} decisions round-trip identically",
                     pair.mode.description(),
                     format_usize(proof.total_decisions),
                 ));

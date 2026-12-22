@@ -1053,10 +1053,12 @@ mod tests {
         );
         let generic = ("src/store.ts", "export function save<T>(key: string): T | string {\n  return key\n}\n");
         let asserted = ("src/forward.ts", "import { save } from './store'\nexport const persist = (key: string) => save(key)!\n");
-        for case in [[APP, typed, main, generic], [APP, defaulted, main, store], [APP, asserted, main, store]] {
+        for case in [[APP, typed, main, generic], [APP, asserted, main, store]] {
             let (_, rules, moves) = self::moves(&case);
-            assert!(rules.contains(&"pure-forwarder".to_string()) && of(&moves, MoveKind::Inline).is_empty(), "{rules:?}: {moves:?}");
+            assert!(!rules.contains(&"pure-forwarder".to_string()) && of(&moves, MoveKind::Inline).is_empty(), "{rules:?}: {moves:?}");
         }
+        let (_, rules, moves) = self::moves(&[APP, defaulted, main, store]);
+        assert!(rules.contains(&"pure-forwarder".to_string()) && of(&moves, MoveKind::Inline).is_empty(), "{rules:?}: {moves:?}");
 
         let library = ("package.json", r#"{ "name": "lib", "version": "1.0.0", "exports": "./src/main.ts" }"#);
         let public = (

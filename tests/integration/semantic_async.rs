@@ -262,7 +262,7 @@ fn await_non_promise_cascades_when_last_await_and_skips_plain_strip() {
 fn then_chain_linearizes_into_try_catch_await() {
     let code = "declare function load(): Promise<string>\n\
         export async function run() {\n\
-          await load().then((text) => console.log(text)).catch((err: unknown) => console.error(err));\n\
+          await load().then((text) => text.trim()).then((clean) => console.log(clean)).catch((err: unknown) => console.error(err));\n\
         }\n";
     let (_, after) = assert_rule_cured(&[("src/t.ts", code)], "src/t.ts", "then-chain");
     assert!(after.contains("try {"), "{after}");

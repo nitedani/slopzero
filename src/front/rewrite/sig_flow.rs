@@ -761,10 +761,11 @@ pub fn refactor_mixed_positional_options(
     })
 }
 
-/// `data-clump`: synthesize a shared interface for a recurring 3-parameter clump across closed functions
+/// `data-clump`: synthesize a shared interface for a recurring parameter clump across closed functions
 /// and rewrite every function signature + callsite atomically.
 pub fn refactor_data_clump(members: &[ClumpFn<'_>], param_names: &[&str]) -> Option<RewriteCandidate> {
-    if members.len() < 3 || param_names.len() != 3 {
+    let clump_len = param_names.len();
+    if members.len() < 3 || clump_len < 3 {
         return None;
     }
     let owner = &members[0];
@@ -791,11 +792,11 @@ pub fn refactor_data_clump(members: &[ClumpFn<'_>], param_names: &[&str]) -> Opt
             if params.rest.is_some() {
                 return None;
             }
-            let start_idx = params.items.windows(3).position(|w| {
+            let start_idx = params.items.windows(clump_len).position(|w| {
                 w.iter().zip(param_names).all(|(p, expected)| p.pattern.get_binding_identifier().is_some_and(|id| id.name == *expected))
             })?;
-            let mut specs = Vec::with_capacity(3);
-            for p in &params.items[start_idx..start_idx + 3] {
+            let mut specs = Vec::with_capacity(clump_len);
+            for p in &params.items[start_idx..start_idx + clump_len] {
                 if p.accessibility.is_some() || p.readonly {
                     return None;
                 }
@@ -804,7 +805,7 @@ pub fn refactor_data_clump(members: &[ClumpFn<'_>], param_names: &[&str]) -> Opt
                 let def = p.initializer.as_ref().map(|e| e.span().source_text(member.text).to_string());
                 specs.push(ParamSpec { name: id.name.to_string(), type_text: Some(ty), optional: p.optional, default: def });
             }
-            let span = (params.items[start_idx].span.start, params.items[start_idx + 2].span.end);
+            let span = (params.items[start_idx].span.start, params.items[start_idx + clump_len - 1].span.end);
             Some((start_idx, span, specs))
         })??;
 
@@ -850,17 +851,17 @@ pub fn refactor_data_clump(members: &[ClumpFn<'_>], param_names: &[&str]) -> Opt
         for cs in &member.callsites {
             let rep = with_semantic(cs.path, cs.text, |_, semantic| {
                 let args = find_call_or_new_args(semantic, cs.span)?;
-                if args.iter().any(|a| matches!(a, Argument::SpreadElement(_))) || args.len() < start_idx + 3 {
+                if args.iter().any(|a| matches!(a, Argument::SpreadElement(_))) || args.len() < start_idx + clump_len {
                     return None;
                 }
                 let mut out_args: Vec<String> = args[..start_idx].iter().map(|a| a.span().source_text(cs.text).to_string()).collect();
-                let props: Vec<String> = args[start_idx..start_idx + 3]
+                let props: Vec<String> = args[start_idx..start_idx + clump_len]
                     .iter()
                     .zip(param_names)
                     .map(|(a, name)| format_prop_arg(name, a.span().source_text(cs.text)))
                     .collect();
                 out_args.push(format!("{{ {} }}", props.join(", ")));
-                out_args.extend(args[start_idx + 3..].iter().map(|a| a.span().source_text(cs.text).to_string()));
+                out_args.extend(args[start_idx + clump_len..].iter().map(|a| a.span().source_text(cs.text).to_string()));
                 let (open, close) = find_call_parens(cs.text, cs.span)?;
                 Some(TextReplacement { file: cs.file, start: (open + 1) as u32, end: close as u32, text: out_args.join(", ") })
             })??;
@@ -2773,6 +2774,7 @@ pub fn flatten_callback_pyramid(cx: &FileRewriteCx<'_>, callback_span: (u32, u32
 struct ThenStep {
     receiver_text: String,
     param_text: Option<String>,
+    prefix_stmts: Vec<String>,
 }
 
 fn try_flatten_then_pyramid(
@@ -2844,26 +2846,31 @@ fn try_flatten_then_pyramid(
         }
         let receiver_text = mem.object.span().source_text(cx.text).to_string();
         let cb_expr = cur_call.arguments[0].as_expression()?.get_inner_expression();
-        let (param_text, next_expr_or_body) = match cb_expr {
+        let (param_text, prefix_stmts, next_expr_or_body) = match cb_expr {
             Expression::ArrowFunctionExpression(f) => {
                 if f.params.items.len() > 1 || f.params.rest.is_some() {
                     return None;
                 }
                 let p = f.params.items.first().map(|p| p.pattern.span().source_text(cx.text).to_string());
-                let body = match &f.body {
+                let (prefix, body) = match &f.body {
                     ArrowFunctionBody::FunctionBody(b) => {
-                        if b.statements.len() == 1 {
-                            match &b.statements[0] {
-                                Statement::ReturnStatement(r) => (r.argument.as_ref(), Some(b.statements.as_slice())),
-                                _ => (None, Some(b.statements.as_slice())),
-                            }
+                        let tail_ret = b.statements.last().and_then(|s| match s {
+                            Statement::ReturnStatement(r) => r.argument.as_ref(),
+                            _ => None,
+                        });
+                        if let Some(arg) = tail_ret
+                            && b.statements[..b.statements.len() - 1].iter().all(|s| !matches!(s, Statement::ReturnStatement(_)))
+                        {
+                            let pre =
+                                b.statements[..b.statements.len() - 1].iter().map(|s| s.span().source_text(cx.text).to_string()).collect();
+                            (pre, (Some(arg), Some(b.statements.as_slice())))
                         } else {
-                            (None, Some(b.statements.as_slice()))
+                            (Vec::new(), (None, Some(b.statements.as_slice())))
                         }
                     }
-                    _ => (f.body.as_expression(), None),
+                    _ => (Vec::new(), (f.body.as_expression(), None)),
                 };
-                (p, body)
+                (p, prefix, body)
             }
             Expression::FunctionExpression(f) => {
                 if f.params.items.len() > 1 || f.params.rest.is_some() {
@@ -2871,19 +2878,22 @@ fn try_flatten_then_pyramid(
                 }
                 let p = f.params.items.first().map(|p| p.pattern.span().source_text(cx.text).to_string());
                 let b = f.body.as_ref()?;
-                let ret_expr = if b.statements.len() == 1 {
-                    match &b.statements[0] {
-                        Statement::ReturnStatement(r) => r.argument.as_ref(),
-                        _ => None,
-                    }
+                let tail_ret = b.statements.last().and_then(|s| match s {
+                    Statement::ReturnStatement(r) => r.argument.as_ref(),
+                    _ => None,
+                });
+                let (prefix, ret_expr) = if let Some(arg) = tail_ret
+                    && b.statements[..b.statements.len() - 1].iter().all(|s| !matches!(s, Statement::ReturnStatement(_)))
+                {
+                    let pre = b.statements[..b.statements.len() - 1].iter().map(|s| s.span().source_text(cx.text).to_string()).collect();
+                    (pre, Some(arg))
                 } else {
-                    None
+                    (Vec::new(), None)
                 };
-                (p, (ret_expr, Some(b.statements.as_slice())))
+                (p, prefix, (ret_expr, Some(b.statements.as_slice())))
             }
             _ => return None,
         };
-        steps.push(ThenStep { receiver_text, param_text });
 
         // Does the body continue with another `.then(...)` call?
         if let Some(Expression::CallExpression(next_call)) = next_expr_or_body.0.map(Expression::get_inner_expression)
@@ -2891,9 +2901,11 @@ fn try_flatten_then_pyramid(
             && nm.property.name == "then"
             && next_call.arguments.len() == 1
         {
+            steps.push(ThenStep { receiver_text, param_text, prefix_stmts });
             cur_call = next_call.as_ref();
             continue;
         }
+        steps.push(ThenStep { receiver_text, param_text, prefix_stmts: Vec::new() });
         // Terminal callback body.
         final_body_stmts = if let Some(stmts) = next_expr_or_body.1 {
             stmts.iter().map(|s| s.span().source_text(cx.text).to_string()).collect()
@@ -2925,6 +2937,7 @@ fn try_flatten_then_pyramid(
             Some(p) => lines.push(format!("const {p} = await {};", step.receiver_text)),
             None => lines.push(format!("await {};", step.receiver_text)),
         }
+        lines.extend(step.prefix_stmts.iter().cloned());
     }
     let is_expr_stmt = matches!(nodes.kind(outer_parent), AstKind::ExpressionStatement(_));
     for stmt in &final_body_stmts {

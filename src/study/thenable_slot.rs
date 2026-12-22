@@ -582,7 +582,7 @@ fn build_case(
                     observations.push(s.to_string());
                 }
                 observations.push(format!(
-                    "Retention policy: {} — capacity bound holds across all {} schedules",
+                    "Retention policy: {}; capacity bound holds across all {} schedules",
                     dispatcher.retention_policy.label(),
                     format_usize(proof.total_schedules),
                 ));

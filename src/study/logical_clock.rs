@@ -979,7 +979,7 @@ fn build_case(
                     observations.push(s.to_string());
                 }
                 observations.push(format!(
-                    "Layout: {}-bit sequence (M = {}), backward: {}, carry: {} — all {} clock histories produce strictly unique packed IDs",
+                    "Layout: {}-bit sequence (M = {}), backward: {}, carry: {}; all {} clock histories produce strictly unique packed IDs",
                     generator.layout.sequence_bits,
                     format_i64(generator.layout.sequence_modulus),
                     generator.backward_action.label(),

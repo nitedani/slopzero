@@ -493,10 +493,10 @@ fn check_url_extension_check_with_query(cx: &Cx, out: &mut Vec<Finding>) {
         let target_snippet = target.span().source_text(cx.text()).trim();
         let message = match ext_label {
             Some(ext) => format!(
-                "`{target_snippet}.endsWith('{ext}')` checks a file extension directly on an unstripped URL; query strings or hashes like `{ext}?v=1` make it return `false` — parse with `new URL(...)` and check `.pathname`, or strip `?`/`#` first"
+                "`{target_snippet}.endsWith('{ext}')` checks a file extension directly on an unstripped URL; query strings or hashes like `{ext}?v=1` make it return `false`. Parse with `new URL(...)` and check `.pathname`, or strip `?`/`#` first"
             ),
             None => format!(
-                "`extname({target_snippet})` inspects an unstripped URL; query strings or hashes like `.js?v=1` corrupt the extension — parse with `new URL(...)` and pass `.pathname`, or strip `?`/`#` first"
+                "`extname({target_snippet})` inspects an unstripped URL; query strings or hashes like `.js?v=1` corrupt the extension. Parse with `new URL(...)` and pass `.pathname`, or strip `?`/`#` first"
             ),
         };
         out.push(cx.finding(&URL_EXTENSION_CHECK_WITH_QUERY, node.id(), message));

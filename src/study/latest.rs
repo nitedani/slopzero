@@ -1111,7 +1111,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "1..={MAX_REQUESTS} requests · 1..={MAX_WRITES_PER_REQUEST} writes · <= {MAX_EVENTS} events · {TOTAL_SCHEDULES} schedules"
+            "1..={MAX_REQUESTS} requests, 1..={MAX_WRITES_PER_REQUEST} writes, <= {MAX_EVENTS} events, {TOTAL_SCHEDULES} schedules"
         ),
         assumptions,
         source_digests: cand.source_digests.clone(),
@@ -1133,7 +1133,7 @@ fn build_unknown_case(id: String, title: String, cand: &LatestCandidateIr, reaso
         title,
         headline: format!("Superseded stream write proof for `{}` is unknown: {reason}.", cand.submit_name),
         status: StudyStatus::Unknown,
-        scope: format!("1..={MAX_REQUESTS} requests · 1..={MAX_WRITES_PER_REQUEST} writes · <= {MAX_EVENTS} events · {TOTAL_SCHEDULES} schedules"),
+        scope: format!("1..={MAX_REQUESTS} requests, 1..={MAX_WRITES_PER_REQUEST} writes, <= {MAX_EVENTS} events, {TOTAL_SCHEDULES} schedules"),
         assumptions: vec![
             "Soundness requires a latest-wins overwrite target (not a merging/append reducer), a shared key across submissions, no unresolved suspension between ownership guard and write, and no callback resubmission.".to_string(),
         ],

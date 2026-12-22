@@ -251,7 +251,7 @@ fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts:
     mv.explanation = format!("{files} file{} changed", if files == 1 { "" } else { "s" });
     if !users.is_empty() {
         let n = users.len();
-        mv.explanation.push_str(&format!(" · used by {n} production declaration{}", if n == 1 { "" } else { "s" }));
+        mv.explanation.push_str(&format!(", used by {n} production declaration{}", if n == 1 { "" } else { "s" }));
     }
 }
 

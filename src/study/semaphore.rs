@@ -965,7 +965,7 @@ fn build_case(cache: &mut ProofCache, pool: &SemaphorePoolIr, base_pool: Option<
                     observations.push(s.to_string());
                 }
                 observations.push(format!(
-                    "Policy: {}, {}, {} — permit conservation and full capacity restoration hold across all {} histories",
+                    "Policy: {}, {}, {}; permit conservation and full capacity restoration hold across all {} histories",
                     pool.grant_mode.label(),
                     pool.partial_retention.label(),
                     pool.rotation_mode.label(),

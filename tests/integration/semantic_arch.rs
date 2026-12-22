@@ -570,14 +570,17 @@ fn s5_prop_drilling_bundles_drilled_param_into_ctx() {
     let report = scan(
         &[
             APP_PKG,
-            ("src/main.ts", "import { hop1 } from './a'\nexport function run() {\n  return hop1('tok')\n}\nconsole.log(run())\n"),
-            ("src/a.ts", "import { hop2 } from './b'\nexport function hop1(token: string) {\n  const x = 1\n  return hop2(token) + x\n}\n"),
+            ("src/main.tsx", "import { Hop1 } from './a'\nexport function Run() {\n  return Hop1('tok')\n}\nconsole.log(Run())\n"),
             (
-                "src/b.ts",
-                "export function hop2(token: string) {\n  const y = 2\n  return hop3(token) + y\n}\n\
-                 function hop3(token: string) {\n  const z = 3\n  return hop4(token) + z\n}\n\
-                 function hop4(token: string) {\n  const w = 4\n  return leaf(token) + w\n}\n\
-                 function leaf(token: string) {\n  return token.length\n}\n",
+                "src/a.tsx",
+                "import { Hop2 } from './b'\nexport function Hop1(token: string) {\n  const x = 1\n  return Hop2(token) + x\n}\n",
+            ),
+            (
+                "src/b.tsx",
+                "export function Hop2(token: string) {\n  const y = 2\n  return Hop3(token) + y\n}\n\
+                 function Hop3(token: string) {\n  const z = 3\n  return Hop4(token) + z\n}\n\
+                 function Hop4(token: string) {\n  const w = 4\n  return Leaf(token) + w\n}\n\
+                 function Leaf(token: string) {\n  return token.length\n}\n",
             ),
         ],
         &["--only", "prop-drilling"],

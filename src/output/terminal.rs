@@ -134,7 +134,7 @@ impl Terminal {
         for line in text.lines() {
             match line.strip_prefix("== ").and_then(|l| l.strip_suffix(" ==")) {
                 Some(title) => {
-                    let (name, detail) = title.split_once(" · ").or_else(|| title.split_once(": ")).unwrap_or((title, ""));
+                    let (name, detail) = title.split_once(": ").unwrap_or((title, ""));
                     self.heading(name, detail);
                 }
                 None if line.is_empty() => {}

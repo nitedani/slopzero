@@ -680,7 +680,7 @@ fn build_case(pair: &ParityPair, has_base: bool, base_outcome: Option<&BaseOutco
             title: format!("Fast-path parity: {} vs {}", pair.fast_name, pair.fallback_name),
             headline: format!("Cannot prove transcript equivalence between `{}` and `{}`", pair.fast_name, pair.fallback_name),
             status: StudyStatus::Unknown,
-            scope: "fast-path vs fallback stderr transcript equivalence · bounded 4-register transducer".to_owned(),
+            scope: "fast-path vs fallback stderr transcript equivalence, bounded 4-register transducer".to_owned(),
             assumptions: vec!["Both paths must forward equivalent arguments and use supported line-selection transforms.".to_owned()],
             source_digests: pair.source_digests.clone(),
             sites,
@@ -810,8 +810,8 @@ fn build_proven_case(
     }
 
     let input = match &proof.shortest_witness {
-        Some(w) => format!("exit {} · writes {}", w.exit_code, format_writes(&w.writes)),
-        None => "exit [1, 2] · 84 nonempty transcripts + blank/CRLF alphabet".to_owned(),
+        Some(w) => format!("exit {}, writes {}", w.exit_code, format_writes(&w.writes)),
+        None => "exit [1, 2], 84 nonempty transcripts + blank/CRLF alphabet".to_owned(),
     };
 
     let alternatives = build_alternatives(pair, fallback, fast, &proof);
@@ -823,7 +823,7 @@ fn build_proven_case(
         title: format!("Fast-path parity: {} vs {}", pair.fast_name, pair.fallback_name),
         headline,
         status: proof.status,
-        scope: "shared stderr write sequence · 4-register product automaton · ordinary nonzero exits".to_owned(),
+        scope: "shared stderr write sequence, 4-register product automaton, ordinary nonzero exits".to_owned(),
         assumptions: vec![
             "Both handlers observe the same sequence of stderr writes and terminal nonzero exit code.".to_owned(),
             "Empty stderr fallback strings, stdout JSON parsing, timeouts, and thrown exceptions are tracked separately.".to_owned(),

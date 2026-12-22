@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 525 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 523 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 192 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 190 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 43 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -534,7 +534,7 @@ One walk per pack over a file's syntax, a rule per node kind; `type-only-import-
 
 These read the types TypeScript infers, through tsrs, the TypeScript 7.1 checker built into the binary. Each snapshot is checked as committed, with the repository's `tsconfig.json` (a strict one when there is none) and the types of installed packages when `node_modules` is there. They run on production source files.
 
-A type the checker cannot find (a package that is not installed, a missing `@types/node`) reads as `any`, so in a file that reads one, itself or through its imports, the rules `any` could mislead stay silent: `implied-eval`, `unnecessary-type-assertion`, `redundant-type-constituent`, `duplicate-type-constituent`, `object-to-string`, `unsorted-array-sort`, `inconsistent-return`, `reject-non-error`, `unsafe-type-assertion`, `unsafe-template-value`, `unnecessary-type-conversion`, `unsafe-any-leak`, `unsafe-argument`, `non-instance-assignment`, `unchecked-rejection-parameter` and `nullish-default-opportunity`. In a JavaScript file every parameter is `any`, so `unsafe-any-leak` and `unsafe-argument` skip it. `unnecessary-condition` leaves alone what TypeScript cannot judge: a property or reassigned variable a call may have changed, an index read, a global some runtimes lack, and `while (true)`; a rule that needs `strictNullChecks` stays silent in files without it.
+A type the checker cannot find (a package that is not installed, a missing `@types/node`) reads as `any`, so in a file that reads one, itself or through its imports, the rules `any` could mislead stay silent: `implied-eval`, `unnecessary-type-assertion`, `redundant-type-constituent`, `duplicate-type-constituent`, `object-to-string`, `reject-non-error`, `unsafe-type-assertion`, `unsafe-template-value`, `unnecessary-type-conversion`, `unsafe-any-leak`, `unsafe-argument`, `non-instance-assignment`, `unchecked-rejection-parameter` and `nullish-default-opportunity`. In a JavaScript file every parameter is `any`, so `unsafe-any-leak` and `unsafe-argument` skip it. `unnecessary-condition` leaves alone what TypeScript cannot judge: a property or reassigned variable a call may have changed, an index read, a global some runtimes lack, and `while (true)`; a rule that needs `strictNullChecks` stays silent in files without it.
 
 | Rule | Priority | Lane | Category | What it catches |
 |---|---|---|---|---|
@@ -548,7 +548,6 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `unsafe-unary-minus` | P1 | local | correctness | `-x` on a value that is not a number or a bigint |
 | `exhaustive-union` | P2 | local | types | A `switch` on a union or enum that misses some of its members |
 | `for-in-array` | P2 | local | correctness | `for..in` over an array |
-| `inconsistent-return` | P2 | local | correctness | A function that returns a value on some paths and nothing on others, unless it declares its return type |
 | `non-instance-assignment` | P2 | local | types | A plain object where a class instance is expected |
 | `object-to-string` | P2 | local | correctness | An object without its own `toString()` turned into a string: `[object Object]` |
 | `reject-non-error` | P2 | local | errors | A promise rejected with a value that is not an `Error` |
@@ -558,7 +557,6 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `unsafe-enum-comparison` | P2 | local | types | An enum compared with a raw value or another enum |
 | `unsafe-template-value` | P2 | local | correctness | An object, array or symbol in a template literal |
 | `unsafe-type-assertion` | P2 | local | types | An `as T` that narrows to a type the checker cannot prove; it replaces `type-assertion` there |
-| `unsorted-array-sort` | P2 | local | correctness | `.sort()` without a comparator on an array that is not of strings |
 | `useless-default-assignment` | P2 | local | types | A default for a value the types say is never `undefined` |
 | `async-without-await` | P3 | local | async | An `async` function with no `await` |
 | `await-non-promise` | P3 | local | async | `await` on a value whose type is not Promise-like |

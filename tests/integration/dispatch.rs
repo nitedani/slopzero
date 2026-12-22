@@ -41,23 +41,29 @@ fn repeated_dispatch_names_each_dispatcher_and_needs_four() {
         "src/c.ts",
         "import type { Run } from './status'\n\nexport const live = (runs: Run[]) =>\n  runs.filter(run => ['queued', 'running'].includes(run.status!))\n",
     );
-    // Three dispatchers in three files: one short.
-    assert_eq!(findings(td.path(), "repeated-dispatch"), []);
+    // Four dispatchers in three files: one short.
     write(
         td.path(),
         "src/c.ts",
         "import type { Run, Status } from './status'\n\nexport const live = (runs: Run[]) =>\n  runs.filter(run => ['queued', 'running'].includes(run.status!))\n\nexport function tone(status: Status): string {\n  if (status === 'failed') return 'red'\n  return status === 'done' ? 'green' : 'blue'\n}\n",
+    );
+    assert_eq!(findings(td.path(), "repeated-dispatch"), []);
+    write(
+        td.path(),
+        "src/c.ts",
+        "import type { Run, Status } from './status'\n\nexport const live = (runs: Run[]) =>\n  runs.filter(run => ['queued', 'running'].includes(run.status!))\n\nexport function tone(status: Status): string {\n  if (status === 'failed') return 'red'\n  return status === 'done' ? 'green' : 'blue'\n}\n\nexport function badge(status: Status): string {\n  return status === 'queued' ? 'wait' : status === 'done' ? 'ok' : 'other'\n}\n",
     );
     let notes = [
         "src/a.ts:4 `label` tests 2 of 4 members",
         "src/b.ts:4 `over` tests 3 of 4 members",
         "src/c.ts:4 `live` tests 2 of 4 members",
         "src/c.ts:7 `tone` tests 2 of 4 members",
+        "src/c.ts:12 `badge` tests 2 of 4 members",
     ];
-    let message = "`Status` is tested member by member in 4 functions across 3 files";
+    let message = "`Status` is tested member by member in 5 functions across 3 files";
     assert_eq!(
         findings(td.path(), "repeated-dispatch"),
-        [("src/status.ts:1".to_string(), message.to_string(), 4, notes.map(String::from).to_vec())]
+        [("src/status.ts:1".to_string(), message.to_string(), 5, notes.map(String::from).to_vec())]
     );
 }
 
@@ -66,7 +72,7 @@ fn a_union_inside_a_larger_one_is_reported_as_the_larger_one() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/status.ts", STATUS);
     write(td.path(), "src/ended.ts", "export type Ended = 'running' | 'done' | 'failed'\n");
-    for name in ["a", "b", "c", "d"] {
+    for name in ["a", "b", "c", "d", "e"] {
         let text = format!(
             "import type {{ Status }} from './status'\n\nexport function {name}(status: Status): boolean {{\n  return status === 'running' || status === 'done' || status === 'failed'\n}}\n"
         );
@@ -85,7 +91,7 @@ fn a_value_its_file_compares_with_another_literal_is_no_member() {
             "export function {name}(checks: {{ state: string }}[]): number {{\n  return checks.filter(check => check.state === 'failed' || check.state === 'running').length\n}}\n"
         )
     };
-    for name in ["a", "b", "c", "d"] {
+    for name in ["a", "b", "c", "d", "e"] {
         write(td.path(), &format!("src/{name}.ts"), &check(name));
     }
     assert_eq!(findings(td.path(), "repeated-dispatch").len(), 1);

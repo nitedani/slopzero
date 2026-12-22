@@ -706,7 +706,7 @@ fn build_case(
     let repair_code = synthesize_render_resolution(effect);
     let alternatives = build_alternatives(effect, proof, &repair_code);
     let title = format!("Strict Mode effect replay in {} ({}:{})", effect.component_name, effect.path, anchor.line);
-    let scope = "React 18 development Strict Mode (setup -> cleanup -> setup) · 48-mount matrix (3 bases x 2 children x 2 modes x {relative, absolute} x {Strict, Plain})".to_string();
+    let scope = "React 18 development Strict Mode (setup -> cleanup -> setup), 48-mount matrix (3 bases x 2 children x 2 modes x {relative, absolute} x {Strict, Plain})".to_string();
     let assumptions = vec![
         "Immutable render closure shared across Mount 1 setup and Mount 2 Strict Mode replay.".to_string(),
         "Synchronous navigation publication before cleanup (no pending loaders, redirects, or suspense boundaries).".to_string(),
@@ -742,7 +742,7 @@ fn build_case(
             observations: vec![format!("Abstained: {reason}")],
             alternatives,
             interactive: None,
-            coverage: "unknown — ref guard, async scheduling, cleanup rollback, or route-dependent parent traversal outside synchronous mount model".to_string(),
+            coverage: "unknown; ref guard, async scheduling, cleanup rollback, or route-dependent parent traversal outside synchronous mount model".to_string(),
             unknown_reason: Some(reason),
         };
     };
@@ -924,10 +924,10 @@ fn build_headline(effect: &ReplayEffectIr, proof: &ReplayProof, diff_note: Optio
     }
     match &effect.target_kind {
         TargetKind::AbsoluteLiteral(path) => {
-            format!("0/{} Strict Mode mounts drift — absolute literal `{path}` is replay-invariant", proof.strict_relative_total)
+            format!("0/{} Strict Mode mounts drift; absolute literal `{path}` is replay-invariant", proof.strict_relative_total)
         }
         TargetKind::ResolvedAtRender { resolver, .. } => {
-            format!("0/{} relative Strict Mode mounts drift — destination resolved at render via `{resolver}`", proof.strict_relative_total)
+            format!("0/{} relative Strict Mode mounts drift; destination resolved at render via `{resolver}`", proof.strict_relative_total)
         }
         _ => format!("0/{} relative Strict Mode mounts drift", proof.strict_relative_total),
     }
@@ -979,7 +979,7 @@ fn build_observations(effect: &ReplayEffectIr, proof: &ReplayProof, diff_note: O
     };
 
     obs.push(format!(
-        "Navigation count stays identical ({} published across Strict mounts = 2 per mount; {} across plain mounts = 1 per mount) — the defect is destination drift, not duplicate calls.",
+        "Navigation count stays identical ({} published across Strict mounts = 2 per mount; {} across plain mounts = 1 per mount); the defect is destination drift, not duplicate calls.",
         proof.strict_published_total, proof.plain_published_total
     ));
 

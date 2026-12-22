@@ -22,6 +22,9 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if uses_fake_timers(cx) {
+        return;
+    }
     let mut flagged = BTreeSet::new();
     for node in cx.nodes() {
         let clock = match node.kind() {
@@ -34,15 +37,37 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if !clock {
             continue;
         }
-        let expect = cx
-            .ancestors(node.id())
-            .find(|(_, kind)| matches!(kind, AstKind::CallExpression(c) if super::callee_chain(&c.callee).first() == Some(&"expect")));
-        if let Some((id, _)) = expect
+        // Only flag when the clock expression is asserted directly (not merely passed as a timestamp
+        // argument into another function call inside `expect(sut.check(now))`).
+        let mut inside_non_expect_call = false;
+        let mut expect_id = None;
+        for (anc_id, kind) in cx.ancestors(node.id()) {
+            if let AstKind::CallExpression(c) = kind {
+                if super::callee_chain(&c.callee).first() == Some(&"expect") {
+                    expect_id = Some(anc_id);
+                    break;
+                }
+                inside_non_expect_call = true;
+            }
+        }
+        if !inside_non_expect_call
+            && let Some(id) = expect_id
             && flagged.insert(id.index())
         {
             out.push(cx.finding(&RULE, id, "this assertion measures wall-clock time".to_string()));
         }
     }
+}
+
+fn uses_fake_timers(cx: &Cx) -> bool {
+    cx.nodes().any(|node| {
+        let AstKind::CallExpression(call) = node.kind() else { return false };
+        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
+        matches!(
+            m.property.name.as_str(),
+            "useFakeTimers" | "advanceTimersByTime" | "advanceTimersByTimeAsync" | "advanceTimersToNextTimer" | "setSystemTime"
+        )
+    })
 }
 
 fn is_clock(call: &CallExpression) -> bool {

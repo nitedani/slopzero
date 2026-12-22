@@ -68,7 +68,7 @@ fn witness_to_finding(rule: &'static Rule, program: &Program, case: &StudyCase) 
     let inline_input = compact_inline(&case.input, MAX_INLINE_INPUT_CHARS);
     let headline = if case.headline.trim().is_empty() { case.title.trim() } else { case.headline.trim() };
     let message = if !inline_input.is_empty() && !headline.contains(&inline_input) {
-        format!("{headline} — counterexample: {inline_input}")
+        format!("{headline}; counterexample: {inline_input}")
     } else {
         headline.to_string()
     };

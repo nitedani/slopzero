@@ -445,7 +445,7 @@ fn build_case(
         title: format!("Destructuring range deletion in {} ({}:{})", site.function_name, site.path, site.line),
         headline,
         status,
-        scope: "arities 2..=6 · 114 nonempty proper array subsets (300 surviving bindings) + 114 object controls".to_string(),
+        scope: "arities 2..=6, 114 nonempty proper array subsets (300 surviving bindings) + 114 object controls".to_string(),
         assumptions: vec![
             "Constant-width destructuring declarations with trailing commas (`const [B0, B1, ...] = src()`).".to_string(),
             "Half-open UTF-8 byte ranges applied in source order without overlapping edits.".to_string(),
@@ -477,7 +477,7 @@ fn build_unknown_case(id: String, site: &BindingEditorSite, sites: Vec<StudySite
         title: format!("Destructuring range deletion in {} ({}:{})", site.function_name, site.path, site.line),
         headline: "Cannot statically verify array-destructuring elision preservation for this transform".to_string(),
         status: StudyStatus::Unknown,
-        scope: "arities 2..=6 · 114 nonempty proper array subsets + 114 object controls".to_string(),
+        scope: "arities 2..=6, 114 nonempty proper array subsets + 114 object controls".to_string(),
         assumptions: vec![
             "Requires exact affine range deletion (`end` vs `end + 1` / trailing comma) and empty or `,` replacement text.".to_string(),
         ],

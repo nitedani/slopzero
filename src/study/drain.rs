@@ -1034,7 +1034,7 @@ fn build_unknown_case(id: String, title: String, lp: &DrainLoopIr, reason: &str,
         headline: format!("Stream backpressure could not be proved within the bounded scope: {reason}."),
         status: StudyStatus::Unknown,
         scope: format!(
-            "{} · bounded <= {MAX_STATES} states, <= {MAX_SINKS} sinks, <= {MAX_HELPER_FRAMES} helper frames",
+            "{}, bounded <= {MAX_STATES} states, <= {MAX_SINKS} sinks, <= {MAX_HELPER_FRAMES} helper frames",
             lp.source_kind.label()
         ),
         assumptions: vec![
@@ -1180,7 +1180,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "{} · bounded <= {MAX_STATES} states, <= {MAX_SINKS} sinks, <= {MAX_HELPER_FRAMES} helper frames",
+            "{}, bounded <= {MAX_STATES} states, <= {MAX_SINKS} sinks, <= {MAX_HELPER_FRAMES} helper frames",
             lp.source_kind.label()
         ),
         assumptions,

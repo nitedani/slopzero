@@ -162,7 +162,7 @@ fn replay_delete_export_checks_the_entire_class() {
         ("src/main.ts", "import { ready } from './client'\nconsole.log(ready())\n"),
         (
             "src/client.ts",
-            "export class Client {\n  available = true\n  // one\n  // two\n  // three\n  // four\n  // five\n  // six\n  // seven\n  // eight\n  // nine\n  // ten\n  // eleven\n  // twelve\n  // thirteen\n  ready() { return this.available }\n}\nexport function ready() { return new Client().ready() }\n",
+            "export class Client {\n  available = true\n  // one\n  // two\n  // three\n  // four\n  // five\n  // six\n  // seven\n  // eight\n  // nine\n  // ten\n  // eleven\n  // twelve\n  // thirteen\n  // fourteen\n  // fifteen\n  // sixteen\n  // seventeen\n  // eighteen\n  // nineteen\n  // twenty\n  // twenty-one\n  ready() { return this.available }\n}\nexport function ready() { return new Client().ready() }\n",
         ),
     ]);
     let aim = r.iter().position(|f| f.finding.rule.name() == "unused-export").unwrap();
@@ -525,7 +525,7 @@ fn replay_adaptive_batching_commits_clean_moves_and_bisects_failing_culprit() {
     }
     mixed_files.push((
         "src/client.ts".to_string(),
-        "export class Client {\n  available = true\n  // one\n  // two\n  // three\n  // four\n  // five\n  // six\n  // seven\n  // eight\n  // nine\n  // ten\n  // eleven\n  // twelve\n  // thirteen\n  ready() { return this.available }\n}\nexport function ready() { return new Client().ready() }\n"
+        "export class Client {\n  available = true\n  // one\n  // two\n  // three\n  // four\n  // five\n  // six\n  // seven\n  // eight\n  // nine\n  // ten\n  // eleven\n  // twelve\n  // thirteen\n  // fourteen\n  // fifteen\n  // sixteen\n  // seventeen\n  // eighteen\n  // nineteen\n  // twenty\n  // twenty-one\n  ready() { return this.available }\n}\nexport function ready() { return new Client().ready() }\n"
             .to_string(),
     ));
     mixed_files.push(("src/main.ts".to_string(), mixed_main));

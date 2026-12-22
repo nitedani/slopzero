@@ -1208,7 +1208,7 @@ fn build_proved_case(
         headline,
         status,
         scope: format!(
-            "1 HTTP/1 response · 0..={MAX_CHUNKS} writes · <= {MAX_LISTENERS} listeners · <= {MAX_PRODUCT_STATES} states · {TOTAL_HISTORIES} histories"
+            "1 HTTP/1 response, 0..={MAX_CHUNKS} writes, <= {MAX_LISTENERS} listeners, <= {MAX_PRODUCT_STATES} states, {TOTAL_HISTORIES} histories"
         ),
         assumptions,
         source_digests: cand.source_digests.clone(),
@@ -1230,7 +1230,7 @@ fn build_unknown_case(id: String, title: String, cand: &ResponseCompletionCandid
         title,
         headline: format!("Response-completion proof for `{}` is unknown: {reason}.", cand.fn_name),
         status: StudyStatus::Unknown,
-        scope: format!("1 HTTP/1 response · 0..={MAX_CHUNKS} writes · <= {MAX_LISTENERS} listeners · <= {MAX_PRODUCT_STATES} states · {TOTAL_HISTORIES} histories"),
+        scope: format!("1 HTTP/1 response, 0..={MAX_CHUNKS} writes, <= {MAX_LISTENERS} listeners, <= {MAX_PRODUCT_STATES} states, {TOTAL_HISTORIES} histories"),
         assumptions: vec![
             "Soundness requires a handler-completes promise contract, a proven default middleware path, no escaped resolver holders, standard HTTP/1 response semantics, proven abort cleanup, and a terminating inner job.".to_string(),
         ],

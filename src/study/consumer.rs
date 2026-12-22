@@ -720,10 +720,10 @@ fn build_study_case(
     StudyCase {
         study: "consumers".into(),
         id: item.id.clone(),
-        title: format!("{} · {}", display_module(&item.head), item.head.export_name),
+        title: format!("{}: {}", display_module(&item.head), item.head.export_name),
         headline,
         status: StudyStatus::Witness,
-        scope: "source declarations · strict native TypeScript 7.1 checker".into(),
+        scope: "source declarations, strict native TypeScript 7.1 checker".into(),
         assumptions: vec![
             "Strict TypeScript compilation against snapshot declarations and bundled lib.".into(),
             "Possible downstream consumer; count of affected real callers is unknown.".into(),

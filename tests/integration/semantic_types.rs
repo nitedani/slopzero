@@ -180,16 +180,17 @@ export function publicGreet<T extends string>(name: T): string {
 #[test]
 fn in_narrowing_uses_undefined_check_or_object_has_own_tournament() {
     let code = "\
-interface Circle { radius?: number; side?: number }
+interface Circle { radius?: number; side?: number; toString?: () => string }
 interface A { alpha: number }
 interface B { beta: string }
-export function sharedProp(c: Circle): number {
-  if ('radius' in c) {
-    return c.radius ?? 0
+interface C { gamma: boolean }
+export function sharedProp(c: Circle): boolean {
+  if ('toString' in c) {
+    return Boolean(c.toString)
   }
-  return 0
+  return false
 }
-export function disjointUnion(u: A | B): boolean {
+export function disjointUnion(u: A | B | C): boolean {
   if ('alpha' in u) {
     return true
   }
@@ -199,7 +200,7 @@ export function disjointUnion(u: A | B): boolean {
     let (reported, plan) = run_s3(&[("src/a.ts", code)], &["in-narrowing"]);
     assert_eq!(reported.len(), 2, "reported={:?}", rule_names(&reported));
     let after = endstate_text(&plan, "src/a.ts");
-    assert!(after.contains("c.radius !== undefined"), "got:\n{after}");
+    assert!(after.contains("c.toString !== undefined"), "got:\n{after}");
     assert!(after.contains("Object.hasOwn(u, 'alpha')"), "disjoint union should fall back to Object.hasOwn:\n{after}");
 }
 

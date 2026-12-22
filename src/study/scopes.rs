@@ -970,7 +970,7 @@ fn build_schedule_trace(
         expected_active: scope_name(spec.current()).to_string(),
         actual_active: scope_name(imp.active).to_string(),
         chain: imp.format_chain(model),
-        cleanup: "—".to_string(),
+        cleanup: "none".to_string(),
         mismatch: imp.active != spec.current(),
     });
 

@@ -361,7 +361,7 @@ fn html_violation(ctx: &HtmlContext, tag: &str, component_name: Option<&str>) ->
         ))
     } else if tag == "tr" && ctx.direct_table {
         Some(format!(
-            "{subject} cannot be a direct child of `<table>`: browsers auto-insert `<tbody>`, causing a React hydration mismatch — wrap rows in `<tbody>`, `<thead>`, or `<tfoot>`"
+            "{subject} cannot be a direct child of `<table>`: browsers auto-insert `<tbody>`, causing a React hydration mismatch; wrap rows in `<tbody>`, `<thead>`, or `<tfoot>`"
         ))
     } else {
         None

@@ -732,7 +732,7 @@ fn build_proved_case(
     let input = match proof.primary_witness() {
         Some(w) => w.format_trace(),
         None => format!(
-            "0..={MAX_WRITES} writes over {{0, 1, 2}} split into (prefix, gap, suffix) · {EXPECTED_HISTORIES} histories ({EXPECTED_EMPTY_GAP_CONTROLS} empty-gap controls)"
+            "0..={MAX_WRITES} writes over {{0, 1, 2}} split into (prefix, gap, suffix), {EXPECTED_HISTORIES} histories ({EXPECTED_EMPTY_GAP_CONTROLS} empty-gap controls)"
         ),
     };
 
@@ -787,7 +787,7 @@ fn build_proved_case(
         title,
         headline,
         status,
-        scope: format!("0..={MAX_WRITES} writes over {{0, 1, 2}} · {EXPECTED_HISTORIES} histories · <= {MAX_HISTORIES} cap"),
+        scope: format!("0..={MAX_WRITES} writes over {{0, 1, 2}}, {EXPECTED_HISTORIES} histories, <= {MAX_HISTORIES} cap"),
         assumptions,
         source_digests: pipe.source_digests.clone(),
         sites,
@@ -808,7 +808,7 @@ fn build_unknown_case(id: String, title: String, pipe: &SubscribeGapPipelineIr, 
         title,
         headline: format!("Subscription-gap snapshot freshness for `{}` is unknown: {reason}.", pipe.adapter_fn),
         status: StudyStatus::Unknown,
-        scope: format!("0..={MAX_WRITES} writes over {{0, 1, 2}} · {EXPECTED_HISTORIES} histories · <= {MAX_HISTORIES} cap"),
+        scope: format!("0..={MAX_WRITES} writes over {{0, 1, 2}}, {EXPECTED_HISTORIES} histories, <= {MAX_HISTORIES} cap"),
         assumptions: vec![
             "Soundness requires resolved subscribe and snapshot callbacks, a proved listener-set registration boundary, synchronous projection updates without external state, and a resolved store write path."
                 .to_string(),
