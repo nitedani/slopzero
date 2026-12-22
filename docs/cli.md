@@ -24,7 +24,7 @@ The base supplies the configuration and allowlist (`--allow` cannot be combined 
 
 ## GitHub Actions
 
-Copy [slopzero.yml](../.github/workflows/slopzero.yml) and [slopzero-comment.yml](../.github/workflows/slopzero-comment.yml) into `.github/workflows/` on your default branch. Existing single-file installations should replace `slopzero.yml` with the updated caller and add `slopzero-comment.yml`. Releases after `v0.0.6` (and builds from `main`) also install both files via `slopzero --init-github` (`slopzero --init-github=link` prints prefilled GitHub editor links).
+Run `slopzero --init-github` to write [slopzero.yml](../.github/workflows/slopzero.yml) and [slopzero-comment.yml](../.github/workflows/slopzero-comment.yml) into `.github/workflows/` on your default branch (`slopzero --init-github=link` prints prefilled GitHub editor links). Existing single-file installations should replace `slopzero.yml` with the updated caller and add `slopzero-comment.yml`.
 
 When a pull request is ready, `github-actions[bot]` updates one comment and links to the scanned lines. New commits or base-branch retargets trigger another review. The workflow saves the full JSON report as an artifact. Findings alone do not fail the job.
 
