@@ -82,6 +82,9 @@ fn clone_groups(program: &Program) -> Vec<CloneGroup> {
     let mut packages = Groups::new();
     let mut directories = BTreeMap::<&str, Groups<'_>>::new();
     for (file, facts) in program.files.iter().enumerate().filter(|(i, _)| bodies[*i].is_some()) {
+        if is_example_or_boilerplate(facts.path.as_str()) {
+            continue;
+        }
         let name = facts.path.file_name();
         let dir = parent(facts.path.as_str());
         if !dir.is_empty() {
@@ -116,6 +119,16 @@ fn clone_groups(program: &Program) -> Vec<CloneGroup> {
         }
     }
     result
+}
+
+/// Standalone example apps, demos, templates, and CLI scaffold boilerplates are intentionally
+/// copyable independent projects rather than duplicated adapters.
+fn is_example_or_boilerplate(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        matches!(lower.as_str(), "examples" | "example" | "demo" | "demos" | "templates" | "template" | "starters" | "starter")
+            || lower.contains("boilerplate")
+    })
 }
 
 fn basename(dir: &str) -> &str {

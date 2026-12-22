@@ -44,19 +44,67 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 }
 
 fn counts(cx: &Cx, function: NodeId) -> bool {
-    match cx.parent(function).1 {
+    let (parent_id, parent_kind) = cx.parent(function);
+    match parent_kind {
         AstKind::CallExpression(call) => {
-            cx.is_callback(function)
-                && !super::root_name(&call.callee).is_some_and(|n| STRUCTURE.contains(&n))
-                && !matches!(call.callee.get_inner_expression(), Expression::Identifier(id) if HOOKS.contains(&id.name.as_str()))
-                && !state_updater(cx, call)
-                && !(matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
-                    if ARRAY_METHODS.contains(&m.property.name.as_str()))
-                    && single_expression(cx.semantic.nodes().kind(function)))
+            if !cx.is_callback(function)
+                || super::root_name(&call.callee).is_some_and(|n| STRUCTURE.contains(&n))
+                || matches!(call.callee.get_inner_expression(), Expression::Identifier(id) if HOOKS.contains(&id.name.as_str()))
+                || state_updater(cx, call)
+            {
+                return false;
+            }
+            // JSX event handler wrappers (`onClick={inPlace(() => ...)}`).
+            if matches!(cx.parent(parent_id).1, AstKind::JSXExpressionContainer(_)) {
+                return false;
+            }
+            let kind = cx.semantic.nodes().kind(function);
+            // Concise single-expression callbacks on array methods or promise handlers (`.catch(() => [])`).
+            if single_expression(kind)
+                && matches!(
+                    call.callee.get_inner_expression(),
+                    Expression::StaticMemberExpression(m)
+                        if ARRAY_METHODS.contains(&m.property.name.as_str())
+                            || matches!(m.property.name.as_str(), "then" | "catch" | "finally")
+                )
+            {
+                return false;
+            }
+            // `Promise.all(xs.map(async ...))` concurrent fan-out is not an imperative callback pyramid.
+            if is_async_function(&kind)
+                && matches!(
+                    call.callee.get_inner_expression(),
+                    Expression::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "map" | "flatMap")
+                )
+                && is_promise_combinator_arg(cx, parent_id)
+            {
+                return false;
+            }
+            // Require an imperative body (block with statements) for the innermost/counted callback.
+            !single_expression(kind)
         }
         AstKind::NewExpression(new) => !matches!(new.callee.get_inner_expression(), Expression::Identifier(id) if id.name == "Promise"),
         _ => false,
     }
+}
+
+fn is_async_function(kind: &AstKind<'_>) -> bool {
+    match kind {
+        AstKind::Function(f) => f.r#async,
+        AstKind::ArrowFunctionExpression(f) => f.r#async,
+        _ => false,
+    }
+}
+
+fn is_promise_combinator_arg(cx: &Cx, call_id: NodeId) -> bool {
+    matches!(
+        cx.parent(call_id).1,
+        AstKind::CallExpression(outer)
+            if matches!(
+                super::callee_chain(&outer.callee).as_slice(),
+                ["Promise", "all" | "allSettled" | "race" | "any"]
+            )
+    )
 }
 
 fn single_expression(kind: AstKind<'_>) -> bool {

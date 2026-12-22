@@ -22,7 +22,7 @@ const STOPWORDS: &[&str] = &[
     "the", "a", "an", "of", "to", "and", "or", "in", "on", "for", "with", "is", "it", "we", "then", "this", "that", "be", "by", "from",
     "as", "at", "into",
 ];
-const OVERLAP: f64 = 0.7;
+const OVERLAP: f64 = 0.85;
 /// Two words overlap a line by chance too often to mean anything.
 const MIN_WORDS: usize = 3;
 
@@ -42,6 +42,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let lower = body.trim().to_lowercase();
+        if explains_why(&lower) {
+            continue;
+        }
         let opener = OPENERS.iter().find(|o| lower.starts_with(*o));
         let message = match opener {
             Some(opener) => Some(format!("this comment narrates (`{opener}`…)")),
@@ -55,6 +58,34 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
+fn explains_why(lower: &str) -> bool {
+    [
+        "otherwise",
+        "because",
+        "instead of",
+        "crash",
+        "avoid",
+        "prevent",
+        "workaround",
+        "must ",
+        "needed",
+        "needs to",
+        "required",
+        "since ",
+        "doesn't",
+        "does not",
+        "cannot",
+        "can't",
+        "won't",
+        "so that",
+        "invariant",
+        "http://",
+        "https://",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 fn next_line(text: &str, from: usize) -> &str {
     let rest = &text[from..];
     let rest = rest.split_once('\n').map_or("", |(_, after)| after);
@@ -65,29 +96,7 @@ fn restates(comment: &str, line: &str) -> bool {
     if line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
         return false;
     }
-    let lower = comment.to_lowercase();
-    if [
-        "otherwise",
-        "because",
-        "instead of",
-        "crash",
-        "avoid",
-        "prevent",
-        "workaround",
-        "must ",
-        "needed",
-        "required",
-        "since ",
-        "http://",
-        "https://",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
-        return false;
-    }
-    // Single-token section headings like `// ZodMiniString` split into 3+ camelCase words
-    // but are not prose narration.
+    // Single-token or short section headings are not prose narration.
     if comment.split_whitespace().count() < MIN_WORDS {
         return false;
     }

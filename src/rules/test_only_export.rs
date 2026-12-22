@@ -29,10 +29,18 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             if !referrers.iter().all(|r| is_test(r.file)) {
                 continue;
             }
-            // An internal helper used inside its own module and exported solely for co-located
-            // `*.spec.*`/`*.test.*` unit tests is idiomatic TypeScript testing, not a public leak.
+            // Exempt deliberate test-isolation reset/clear/forget hooks.
+            if is_test_reset_hook(&export.name) {
+                continue;
+            }
+            // An internal helper used inside its own module and exported for same-package unit
+            // tests is idiomatic TypeScript testing, not a dead production export.
+            let src_pkg = program.workspace.package_of(&facts.path).map(|p| p.dir.as_str());
             if matches!(export.source, ExportSource::Local { used_locally: true })
-                && referrers.iter().all(|r| is_colocated_test(&facts.path, &program.files[r.file].path))
+                && referrers.iter().all(|r| {
+                    let test_path = &program.files[r.file].path;
+                    is_colocated_test(&facts.path, test_path) || program.workspace.package_of(test_path).map(|p| p.dir.as_str()) == src_pkg
+                })
             {
                 continue;
             }
@@ -46,6 +54,12 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             out.push(finding);
         }
     }
+}
+
+fn is_test_reset_hook(name: &str) -> bool {
+    ["reset", "clear", "forget"].iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_uppercase() || c == '_'))
+    })
 }
 
 /// Whether `test_path` is co-located with `source_path`: in the same directory, or in a child

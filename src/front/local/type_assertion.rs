@@ -37,11 +37,123 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if !is_const
             && !widening_unknown
             && !double
+            && !idiomatic_safe_cast(expression, ty)
             && !guarded_unknown_record(cx, node.id(), expression, ty)
             && !guarded_array_cast(cx, node.id(), expression, ty)
         {
             out.push(cx.finding(&RULE, node.id(), "this cast asserts a type the compiler cannot check".to_string()));
         }
+    }
+}
+
+fn idiomatic_safe_cast(expr: &Expression, ty: &TSType) -> bool {
+    let inner = expr.get_inner_expression();
+    if is_errno_exception(ty) || is_partial_or_ref_object(ty) || is_readonly_primitive_array(ty) {
+        return true;
+    }
+    if matches!(inner, Expression::ArrayExpression(a) if a.elements.is_empty()) && is_array_or_readonly_array(ty) {
+        return true;
+    }
+    if matches!(inner, Expression::ObjectExpression(o) if o.properties.is_empty()) && is_record_type(ty) {
+        return true;
+    }
+    if is_dom_element_type(ty) && is_dom_node_source(inner) {
+        return true;
+    }
+    if let Expression::CallExpression(call) = inner {
+        let chain = super::callee_chain(&call.callee);
+        if matches!(chain.as_slice(), ["Object", "keys" | "values" | "entries"]) && is_array_or_readonly_array(ty) {
+            return true;
+        }
+        if chain.as_slice() == ["Object", "fromEntries"] && is_record_type(ty) {
+            return true;
+        }
+    }
+    false
+}
+
+fn type_ref_name<'a>(ty: &'a TSType<'a>) -> Option<&'a str> {
+    let TSType::TSTypeReference(r) = ty else { return None };
+    match &r.type_name {
+        TSTypeName::IdentifierReference(id) => Some(id.name.as_str()),
+        TSTypeName::QualifiedName(q) => Some(q.right.name.as_str()),
+        TSTypeName::ThisExpression(_) => None,
+    }
+}
+
+fn is_errno_exception(ty: &TSType) -> bool {
+    matches!(type_ref_name(ty), Some("ErrnoException"))
+}
+
+fn is_partial_or_ref_object(ty: &TSType) -> bool {
+    matches!(type_ref_name(ty), Some("Partial" | "RefObject" | "MutableRefObject"))
+}
+
+fn is_readonly_primitive_array(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSTypeOperatorType(o) => {
+            matches!(o.type_annotation, TSType::TSArrayType(ref a)
+                if matches!(a.element_type, TSType::TSStringKeyword(_) | TSType::TSNumberKeyword(_) | TSType::TSUnknownKeyword(_)))
+        }
+        TSType::TSTypeReference(r)
+            if matches!(type_ref_name(ty), Some("ReadonlyArray"))
+                && matches!(
+                    r.type_arguments.as_ref().map(|a| a.params.as_slice()).unwrap_or_default(),
+                    [TSType::TSStringKeyword(_) | TSType::TSNumberKeyword(_) | TSType::TSUnknownKeyword(_)]
+                ) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_array_or_readonly_array(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSArrayType(_) => true,
+        TSType::TSTypeOperatorType(o) => matches!(o.type_annotation, TSType::TSArrayType(_)),
+        TSType::TSTypeReference(_) => matches!(type_ref_name(ty), Some("Array" | "ReadonlyArray")),
+        _ => false,
+    }
+}
+
+fn is_record_type(ty: &TSType) -> bool {
+    matches!(type_ref_name(ty), Some("Record" | "Partial"))
+}
+
+fn is_dom_element_type(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSUnionType(u) => {
+            u.types.iter().any(is_dom_element_type)
+                && u.types.iter().all(|t| is_dom_element_type(t) || matches!(t, TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)))
+        }
+        _ => type_ref_name(ty).is_some_and(|name| {
+            matches!(name, "HTMLElement" | "Element" | "SVGElement" | "Node" | "EventTarget" | "Document" | "Window")
+                || (name.starts_with("HTML") && name.ends_with("Element"))
+                || (name.starts_with("SVG") && name.ends_with("Element"))
+        }),
+    }
+}
+
+fn is_dom_node_source(expr: &Expression) -> bool {
+    match expr {
+        Expression::StaticMemberExpression(m) => {
+            matches!(
+                m.property.name.as_str(),
+                "target"
+                    | "currentTarget"
+                    | "relatedTarget"
+                    | "activeElement"
+                    | "parentElement"
+                    | "firstElementChild"
+                    | "lastElementChild"
+                    | "current"
+            )
+        }
+        Expression::CallExpression(c) => {
+            matches!(super::callee_name(&c.callee), Some("getElementById" | "querySelector" | "closest" | "createElement"))
+        }
+        _ => false,
     }
 }
 

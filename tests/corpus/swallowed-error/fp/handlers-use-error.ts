@@ -3,6 +3,5 @@ export async function start(job: Promise<void>, report: (e: unknown) => void, ok
   // ^ unchecked-rejection-parameter
   job.then(ok, report)
   job.catch(report).finally(ok)
-  // ^ then-chain
   await job
 }

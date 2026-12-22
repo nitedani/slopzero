@@ -20,12 +20,15 @@ pub static RULE: Rule = Rule {
     lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
-    max: Some(20),
+    max: Some(25),
     run: Run::Local(check),
     rewitness: None,
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     let max = cx.max(&RULE);
     for node in cx.functions() {
         if !has_body(&node.kind()) {
@@ -64,16 +67,29 @@ pub fn score(cx: &Cx, function: NodeId) -> u32 {
             continue;
         }
         let kind = nodes.kind(id);
-        let nested = || 1 + base + nesting(cx, id, function);
+        let depth = nesting(cx, id, function);
+        let nested = || 1 + base + depth;
         score += match kind {
             AstKind::IfStatement(s) => {
                 let else_if =
                     matches!(cx.parent(id).1, AstKind::IfStatement(p) if p.alternate.as_ref().is_some_and(|a| a.span() == s.span));
-                let plain_else = matches!(&s.alternate, Some(a) if !matches!(a, Statement::IfStatement(_)));
-                (if else_if { 1 } else { nested() }) + u32::from(plain_else)
+                if !else_if && depth == 0 && s.alternate.is_none() && is_flat_guard(&s.consequent) {
+                    0
+                } else {
+                    let plain_else = matches!(&s.alternate, Some(a) if !matches!(a, Statement::IfStatement(_)));
+                    (if else_if { 1 } else { nested() }) + u32::from(plain_else)
+                }
             }
-            AstKind::ConditionalExpression(_)
-            | AstKind::SwitchStatement(_)
+            AstKind::ConditionalExpression(_) => {
+                if in_jsx_expression(cx, id, function)
+                    && !cx.ancestors(id).take_while(|(a, _)| *a != function).any(|(_, k)| matches!(k, AstKind::ConditionalExpression(_)))
+                {
+                    0
+                } else {
+                    nested()
+                }
+            }
+            AstKind::SwitchStatement(_)
             | AstKind::ForStatement(_)
             | AstKind::ForInStatement(_)
             | AstKind::ForOfStatement(_)
@@ -83,7 +99,9 @@ pub fn score(cx: &Cx, function: NodeId) -> u32 {
             AstKind::BreakStatement(s) => u32::from(s.label.is_some()),
             AstKind::ContinueStatement(s) => u32::from(s.label.is_some()),
             AstKind::LogicalExpression(e) if !e.operator.is_coalesce() => {
-                if let Some((top, spine)) = dispatch_chain(cx, id) {
+                if in_jsx_expression(cx, id, function) {
+                    0
+                } else if let Some((top, spine)) = dispatch_chain(cx, id) {
                     if spine.contains(&id) { if top == id { nested() } else { 0 } } else { 0 }
                 } else {
                     let continues = matches!(cx.parent(id).1, AstKind::LogicalExpression(p) if p.operator == e.operator);
@@ -99,8 +117,51 @@ pub fn score(cx: &Cx, function: NodeId) -> u32 {
     score
 }
 
-/// How many branches, loops and handlers hold `node` inside `function`. An `else if` adds no
-/// level beyond its own `if`.
+/// A flat early-return bailout guard clause (`if (!x) return`, `if (!x) return null`, `if (bad) throw ...`),
+/// excluding value-computing dispatch ladders (`if (x === 1) return x + 1`).
+fn is_flat_guard(consequent: &Statement) -> bool {
+    fn is_bailout(s: &Statement) -> bool {
+        match s {
+            Statement::ThrowStatement(_) | Statement::ContinueStatement(_) | Statement::BreakStatement(_) => true,
+            Statement::ReturnStatement(r) => r.argument.as_ref().is_none_or(|a| {
+                let inner = a.get_inner_expression();
+                inner.is_null_or_undefined()
+                    || matches!(inner, Expression::BooleanLiteral(b) if !b.value)
+                    || matches!(inner, Expression::StringLiteral(s) if s.value.is_empty())
+                    || matches!(inner, Expression::ArrayExpression(a) if a.elements.is_empty())
+            }),
+            _ => false,
+        }
+    }
+    match consequent {
+        s if is_bailout(s) => true,
+        Statement::BlockStatement(b) => {
+            b.body.len() <= 2
+                && b.body.last().is_some_and(is_bailout)
+                && b.body.iter().all(|s| {
+                    !matches!(
+                        s,
+                        Statement::IfStatement(_)
+                            | Statement::ForStatement(_)
+                            | Statement::ForInStatement(_)
+                            | Statement::ForOfStatement(_)
+                            | Statement::WhileStatement(_)
+                            | Statement::DoWhileStatement(_)
+                            | Statement::SwitchStatement(_)
+                            | Statement::TryStatement(_)
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn in_jsx_expression(cx: &Cx, node: NodeId, function: NodeId) -> bool {
+    cx.ancestors(node).take_while(|(a, _)| *a != function).any(|(_, k)| matches!(k, AstKind::JSXExpressionContainer(_)))
+}
+
+/// How many branches, loops and handlers hold `node` inside `function`. An `else if`, exhaustive
+/// `switch` arms, and JSX conditional branches add no extra nesting level.
 fn nesting(cx: &Cx, node: NodeId, function: NodeId) -> u32 {
     let nodes = cx.semantic.nodes();
     let mut level = 0;
@@ -114,8 +175,8 @@ fn nesting(cx: &Cx, node: NodeId, function: NodeId) -> u32 {
                 let else_if = matches!(&s.alternate, Some(Statement::IfStatement(a)) if a.span == child);
                 s.test.span() != child && !else_if
             }
-            AstKind::ConditionalExpression(e) => e.test.span() != child,
-            AstKind::SwitchStatement(s) => s.discriminant.span() != child,
+            AstKind::ConditionalExpression(e) => e.test.span() != child && !in_jsx_expression(cx, id, function),
+            AstKind::SwitchStatement(_) => false,
             AstKind::ForStatement(s) => s.body.span() == child,
             AstKind::ForInStatement(s) => s.body.span() == child,
             AstKind::ForOfStatement(s) => s.body.span() == child,

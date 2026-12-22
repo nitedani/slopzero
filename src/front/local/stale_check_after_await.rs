@@ -30,6 +30,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let Some(subject) = checked(&s.test).filter(|e| shared(cx, e)) else { continue };
         let text = subject.span().source_text(cx.text());
         let function = cx.enclosing_function(node.id());
+        if function.is_some_and(|f| super::pillar2_bugs::serialized_by_chain(cx, f)) {
+            continue;
+        }
         let body = s.consequent.span();
         let inside = || cx.in_span(body).filter(|n| cx.enclosing_function(n.id()) == function);
         let Some(suspension) = inside().find(|n| matches!(n.kind(), AstKind::AwaitExpression(_))).map(|n| n.span()) else {

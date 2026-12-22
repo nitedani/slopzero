@@ -37,6 +37,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             || program.roots.contains(&file)
             || dynamic_targets[file]
             || facts.path.file_name().starts_with("index.")
+            || is_package_entry_or_sub_barrel(program, &facts.path)
         {
             continue;
         }
@@ -82,5 +83,58 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 out.push(finding);
             }
         }
+    }
+}
+
+/// Exempt package entrypoints and sub-entry barrels listed in `package.json`
+/// (`exports`/`main`/`module`/`browser`) as well as standard client/browser/server sub-barrels.
+fn is_package_entry_or_sub_barrel(program: &Program, path: &crate::model::RepoPath) -> bool {
+    let stem = path.file_name().split('.').next().unwrap_or("");
+    if matches!(stem, "client" | "browser" | "server" | "shared" | "public" | "node" | "worker" | "edge") {
+        return true;
+    }
+    let Some(pkg) = program.workspace.package_of(path) else { return false };
+    let rel = if pkg.dir.is_empty() {
+        path.as_str()
+    } else {
+        path.as_str().strip_prefix(&pkg.dir).and_then(|s| s.strip_prefix('/')).unwrap_or(path.as_str())
+    };
+    let rel_stem = strip_ext(rel);
+    let mut targets = Vec::new();
+    for key in ["exports", "main", "module", "browser"] {
+        collect_manifest_paths(&pkg.manifest[key], &mut targets);
+    }
+    targets.into_iter().any(|target| {
+        let norm = target.trim_start_matches("./");
+        let t_stem = strip_ext(norm);
+        t_stem == rel_stem
+            || t_stem.strip_prefix("dist/").is_some_and(|rest| rel_stem == format!("src/{rest}") || rel_stem == rest)
+            || t_stem.strip_prefix("build/").is_some_and(|rest| rel_stem == format!("src/{rest}") || rel_stem == rest)
+    })
+}
+
+fn strip_ext(path: &str) -> &str {
+    for ext in [".d.ts", ".d.mts", ".d.cts", ".tsx", ".jsx", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"] {
+        if let Some(stem) = path.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    path
+}
+
+fn collect_manifest_paths<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.as_str()),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_manifest_paths(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_manifest_paths(v, out);
+            }
+        }
+        _ => {}
     }
 }

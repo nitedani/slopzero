@@ -4,7 +4,7 @@ use crate::model::{FileKind, Program};
 
 pub static RULE: Rule = Rule {
     id: "dto-strip",
-    summary: "A destructuring with a rest element that drops three or more properties into `_`-prefixed names",
+    summary: "A destructuring with a rest element that drops four or more properties into `_`-prefixed names",
     help: "give the target a type of its own and pick the fields it needs, instead of stripping a wider one",
     profile: None,
     priority: Priority::P3,
@@ -18,7 +18,7 @@ pub static RULE: Rule = Rule {
 };
 
 /// Properties a strip drops before it reads as a narrower type in disguise.
-const MIN_DROPPED: usize = 3;
+const MIN_DROPPED: usize = 4;
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for facts in program.files.iter().filter(|f| f.kind == FileKind::Source) {

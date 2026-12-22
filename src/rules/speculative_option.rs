@@ -63,6 +63,9 @@ fn unpassed(program: &Program) -> Vec<Unpassed> {
             if event && position == last && param.type_text.as_deref().is_some_and(|t| t.contains("=>")) {
                 continue;
             }
+            if is_di_seam(param) {
+                continue;
+            }
             let left_out = |(caller, call): &(FunctionId, usize)| {
                 matches!(program.function(*caller).calls[*call].shapes.get(position), None | Some(ArgShape::Undefined))
             };
@@ -73,6 +76,42 @@ fn unpassed(program: &Program) -> Vec<Unpassed> {
         }
     }
     out
+}
+
+/// Dependency injection and testability seams (`env`, `git`, `gh`, `fs`, `deps`, `now`, `clock`, `fetch`,
+/// `spawn`, `places`, `host`, `*Runner`, `*Deps`, `*Fs`, `ProcessEnv`, `Date` defaults).
+fn is_di_seam(param: &crate::model::Param) -> bool {
+    if let Some(name) = param.name.as_deref() {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "env" | "git" | "gh" | "fs" | "deps" | "now" | "clock" | "fetch" | "spawn" | "places" | "host" | "signal" | "wiring"
+        ) || name.ends_with("Runner")
+            || name.ends_with("Deps")
+            || name.ends_with("Fs")
+            || name.ends_with("Clock")
+            || name.ends_with("Places")
+            || name.ends_with("Wiring")
+        {
+            return true;
+        }
+    }
+    if let Some(ty) = param.type_text.as_deref()
+        && (ty.contains("ProcessEnv")
+            || ty.contains("AbortSignal")
+            || ty == "Date"
+            || ty.ends_with("Runner")
+            || ty.ends_with("Deps")
+            || ty.ends_with("Fs"))
+    {
+        return true;
+    }
+    if let Some(def) = param.default.as_deref()
+        && (def.contains("process.env") || def.contains("new Date") || def.contains("Date.now") || def.contains("hostname("))
+    {
+        return true;
+    }
+    false
 }
 
 /// A closed function of production code that only calls reach.

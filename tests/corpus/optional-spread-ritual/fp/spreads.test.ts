@@ -1,5 +1,4 @@
 function one(a?: string, b?: string, c?: string, d?: string, e?: string) {
-// ^ too-many-positional
   return {
     ...(a !== undefined ? { a } : {}),
     ...(b !== undefined ? { b } : {}),
@@ -10,7 +9,6 @@ function one(a?: string, b?: string, c?: string, d?: string, e?: string) {
 }
 
 function two(a?: string, b?: string, c?: string, d?: string, e?: string) {
-// ^ too-many-positional
   return {
     ...(a === undefined ? {} : { a }),
     ...(b === undefined ? {} : { b }),
@@ -21,7 +19,6 @@ function two(a?: string, b?: string, c?: string, d?: string, e?: string) {
 }
 
 function three(a?: string, b?: string, c?: string, d?: string, e?: string) {
-// ^ too-many-positional
   return {
     ...(a != null ? { a: a } : {}),
     ...(b != null ? { b: b } : {}),
@@ -32,7 +29,6 @@ function three(a?: string, b?: string, c?: string, d?: string, e?: string) {
 }
 
 function four(a?: string, b?: string, c?: string, d?: string, e?: string) {
-// ^ too-many-positional
   return {
     ...(undefined !== a ? { a } : {}),
     ...(undefined !== b ? { b } : {}),
@@ -43,7 +39,6 @@ function four(a?: string, b?: string, c?: string, d?: string, e?: string) {
 }
 
 function five(a?: string, b?: string, c?: string, d?: string, e?: string) {
-// ^ too-many-positional
   return {
     ...(a !== undefined ? { a } : {}),
     ...(b !== undefined ? { b } : {}),

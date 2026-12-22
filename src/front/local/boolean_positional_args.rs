@@ -20,6 +20,9 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     for node in cx.nodes() {
         let (callee, arguments) = match node.kind() {
             AstKind::CallExpression(c) => (&c.callee, &c.arguments),

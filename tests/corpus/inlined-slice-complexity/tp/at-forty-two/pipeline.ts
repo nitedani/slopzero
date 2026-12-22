@@ -15,6 +15,8 @@ export function entry(x: number, y: number, z: number) {
     if (x === 13) return x + 13;
     if (x === 14) return x + 14;
     if (x === 15) return x + 15;
+    if (x === 16) return x + 16;
+    if (x === 17) return x + 17;
     return align(x, y, z) + scale(z, x, y);
 }
 function align(x: number, y: number, z: number) {
@@ -33,6 +35,8 @@ function align(x: number, y: number, z: number) {
     if (y === 13) return y + 13;
     if (y === 14) return y + 14;
     if (y === 15) return y + 15;
+    if (y === 16) return y + 16;
+    if (y === 17) return y + 17;
     return x + y + z;
 }
 function scale(x: number, y: number, z: number) {
@@ -51,5 +55,7 @@ function scale(x: number, y: number, z: number) {
     if (z === 13) return z + 13;
     if (z === 14) return z + 14;
     if (z === 15) return z + 15;
+    if (z === 16) return z + 16;
+    if (z === 17) return z + 17;
     return x + y + z;
 }

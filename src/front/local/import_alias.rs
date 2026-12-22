@@ -104,6 +104,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             || imported == "default"
             || is_strict_assert(cx, node.id(), imported, local)
             || names_more(imported, local, type_only(cx, node.id(), s))
+            || clarifies_generic_or_package(cx, node.id(), imported, local)
         {
             continue;
         }
@@ -114,6 +115,62 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.finding(&RULE, node.id(), format!("`{imported}` is renamed to `{local}` with nothing to collide with")));
         }
     }
+}
+
+const GENERIC_EXPORTS: &[&str] = &[
+    "constants",
+    "transform",
+    "glob",
+    "parse",
+    "format",
+    "render",
+    "compile",
+    "create",
+    "build",
+    "resolve",
+    "load",
+    "init",
+    "config",
+    "options",
+    "client",
+    "server",
+];
+
+/// Aliases that clarify generic stdlib/library exports (`constants as zlib`, `glob as tinyglobby`,
+/// `transform as detype`), disambiguate colliding/generic types (`LogType as LoggerType`), or name
+/// the imported package.
+fn clarifies_generic_or_package(cx: &Cx, specifier: NodeId, imported: &str, local: &str) -> bool {
+    let AstKind::ImportDeclaration(declaration) = cx.parent(specifier).1 else { return false };
+    let source = declaration.source.value.as_str().unwrap_or("");
+    let local_lower = local.to_ascii_lowercase();
+    // External/stdlib package-derived alias: `import { constants as zlib } from 'node:zlib'`,
+    // `import { glob as tinyglobby } from 'tinyglobby'`, `import { transform as detype } from 'detype'`.
+    if !source.starts_with('.') {
+        let pkg_name = source
+            .strip_prefix("node:")
+            .unwrap_or(source)
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "");
+        if pkg_name.len() >= 3 && (local_lower == pkg_name || local_lower.contains(&pkg_name)) {
+            return true;
+        }
+    }
+    if GENERIC_EXPORTS.contains(&imported) {
+        return true;
+    }
+    // Clarifying expansion of a shared root word (`LogType as LoggerType`).
+    let (imp_words, loc_words) = (super::words(imported), super::words(local));
+    imp_words.len() >= 2
+        && loc_words.len() >= imp_words.len()
+        && imp_words.last() == loc_words.last()
+        && loc_words[0].starts_with(&imp_words[0])
+        && loc_words[0].len() > imp_words[0].len()
 }
 
 /// The local name says more than the imported one: it keeps every word of `imported`, in order, and

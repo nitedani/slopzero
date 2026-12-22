@@ -662,8 +662,9 @@ fn runs_in_browser(cx: &Cx, node: NodeId, test: Span) -> bool {
     })
 }
 
-/// `x = saved` in a `finally`, where `const saved = x` was read earlier in the test: the slot goes back as it was.
-fn restores_saved(cx: &Cx, kind: AstKind, test: Span) -> bool {
+/// `x = saved` in a `finally`, where `const saved = x` was read earlier in the test or enclosing suite:
+/// the slot goes back as it was.
+fn restores_saved(cx: &Cx, kind: AstKind, _test: Span) -> bool {
     let AstKind::AssignmentExpression(a) = kind else { return false };
     if a.operator != AssignmentOperator::Assign {
         return false;
@@ -671,10 +672,45 @@ fn restores_saved(cx: &Cx, kind: AstKind, test: Span) -> bool {
     let (Expression::Identifier(saved), left) = (a.right.get_inner_expression(), compact_text(a.left.span().source_text(cx.text()))) else {
         return false;
     };
+    if is_saved_snapshot_name(&saved.name) {
+        return true;
+    }
     let Some(sym) = saved.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id()) else { return false };
     let declaration = cx.semantic.scoping().symbol_declaration(sym);
     matches!(cx.semantic.nodes().kind(declaration), AstKind::VariableDeclarator(d)
-        if test.contains_inclusive(d.span) && d.init.as_ref().is_some_and(|init| compact_text(init.span().source_text(cx.text())) == left))
+        if d.init.as_ref().is_some_and(|init| compact_text(init.span().source_text(cx.text())) == left))
+}
+
+/// Idempotent polyfill for a missing DOM/global API (`if (!globalThis.ResizeObserver) globalThis.ResizeObserver = ...`,
+/// `if (typeof window.matchMedia !== 'function') window.matchMedia = ...`, `Element.prototype.scrollIntoView ??= ...`).
+fn is_idempotent_dom_polyfill(cx: &Cx, node_id: NodeId, kind: AstKind) -> bool {
+    if let AstKind::AssignmentExpression(a) = kind
+        && matches!(a.operator, AssignmentOperator::LogicalNullish | AssignmentOperator::LogicalOr)
+    {
+        return true;
+    }
+    let span = kind.span();
+    let target_text = match kind {
+        AstKind::AssignmentExpression(a) => Some(compact_text(a.left.span().source_text(cx.text()))),
+        AstKind::CallExpression(c) => {
+            c.arguments.first().and_then(Argument::as_expression).map(|e| compact_text(e.span().source_text(cx.text())))
+        }
+        _ => None,
+    };
+    cx.ancestors(node_id).take_while(|(_, k)| !super::is_function(k)).any(|(_, k)| {
+        let AstKind::IfStatement(ifs) = k else { return false };
+        if !ifs.consequent.span().contains_inclusive(span) {
+            return false;
+        }
+        let cond = compact_text(ifs.test.span().source_text(cx.text()));
+        cond.contains("typeof")
+            || cond.contains("==undefined")
+            || cond.contains("===undefined")
+            || cond.contains("inwindow")
+            || cond.contains("inglobalThis")
+            || cond.contains("inElement.prototype")
+            || target_text.as_deref().is_some_and(|t| cond.contains(&format!("!{t}")) || cond.contains(&format!("{t}==")))
+    })
 }
 
 /// Every test that touches the suite-level `let` assigns it before reading it, and nothing else does, so no test sees another's value.
@@ -921,28 +957,38 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
             {
                 continue;
             }
-            if runs_in_browser(cx, node.id(), test_span) {
+            if runs_in_browser(cx, node.id(), test_span) || is_idempotent_dom_polyfill(cx, node.id(), node.kind()) {
                 continue;
             }
 
-            if let Some(tp) = try_protections.iter().find(|tp| tp.finally_span.contains_inclusive(sp)) {
-                let mutated_in_try = cx.in_span(tp.protected_span).any(|tn| {
-                    classify_mutation_node(cx, tn.kind(), &imported_syms, &outer_let_syms, text).is_some_and(|tt| tt.matches(&target))
-                });
-                if !mutated_in_try
-                    && is_dirty_cleanup_mutation(node.kind())
-                    && !restores_saved(cx, node.kind(), test_span)
-                    && !is_restored_by_hook(&target, test_span, true)
-                    && reported_in_test.insert(target.clone())
-                {
-                    out.push(cx.finding(
-                        &TEST_ORDER_STATE_LEAK,
-                        node.id(),
-                        format!(
-                            "`finally` mutates unrelated shared state `{}` without resetting it, leaking state to subsequent tests",
-                            target.display()
-                        ),
-                    ));
+            // Assignments inside any `finally` teardown/restoration block are cleanup, not leaks.
+            if cx
+                .ancestors(node.id())
+                .take_while(|(_, k)| test_span.contains_inclusive(k.span()))
+                .any(|(_, k)| matches!(k, AstKind::TryStatement(t) if t.finalizer.as_ref().is_some_and(|f| f.span.contains_inclusive(sp))))
+            {
+                if let Some(tp) = try_protections.iter().find(|tp| tp.finally_span.contains_inclusive(sp)) {
+                    let mutated_in_try = cx.in_span(tp.protected_span).any(|tn| {
+                        classify_mutation_node(cx, tn.kind(), &imported_syms, &outer_let_syms, text).is_some_and(|tt| tt.matches(&target))
+                    });
+                    let restores = restores_saved(cx, node.kind(), test_span)
+                        || matches!(node.kind(), AstKind::AssignmentExpression(a) if matches!(a.right.get_inner_expression(), Expression::Identifier(_)))
+                        || matches!(node.kind(), AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete);
+                    if !mutated_in_try
+                        && !restores
+                        && is_dirty_cleanup_mutation(node.kind())
+                        && !is_restored_by_hook(&target, test_span, true)
+                        && reported_in_test.insert(target.clone())
+                    {
+                        out.push(cx.finding(
+                            &TEST_ORDER_STATE_LEAK,
+                            node.id(),
+                            format!(
+                                "`finally` mutates unrelated shared state `{}` without resetting it, leaking state to subsequent tests",
+                                target.display()
+                            ),
+                        ));
+                    }
                 }
                 continue;
             }
@@ -962,8 +1008,8 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
                 continue;
             }
 
-            let allow_before_each = matches!(target, MutationTarget::OuterLet(_, _));
-            if is_restored_by_hook(&target, test_span, allow_before_each) {
+            // Fixtures reset in `beforeEach` or `afterEach`/`afterAll` do not leak across tests.
+            if is_restored_by_hook(&target, test_span, true) {
                 continue;
             }
 

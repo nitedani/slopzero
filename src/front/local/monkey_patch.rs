@@ -52,6 +52,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 match (prototype_of_foreign(cx, target), owner(cx, target), plain_value(&call.arguments)) {
                     (true, ..) => "this defines a property on another class's prototype",
                     (_, Owner::Module, _) => continue,
+                    // Utility helpers (`objectAssign(obj, ...)`, `changeEnumerable(obj, prop, ...)`,
+                    // `preservePropertyGetters(obj, ...)`, or dynamic-key `Object.defineProperty(obj, key, desc)`)
+                    // operate on a parameter by contract rather than monkey-patching a named method.
+                    (_, Owner::Parameter, _) if is_define_property_utility(cx, node.id(), call) => continue,
                     // A descriptor that only sets an ordinary value is an assignment, judged as one.
                     (_, Owner::Parameter | Owner::Import, Some(value)) if !is_function_value(value) => continue,
                     (_, Owner::Parameter | Owner::Import, Some(_)) => "this replaces a method of an object the module does not own",
@@ -94,12 +98,13 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// The names the file declares inside `declare global { … }` and `declare module '…' { … }`: members it adds to
-/// types and globals it does not own.
+/// The names the file declares inside `declare global { … }` and `declare module '…' { … }`,
+/// including members of local type aliases/interfaces referenced by those module augmentations.
 fn declared_members<'a>(cx: &Cx<'_, 'a>) -> BTreeSet<&'a str> {
     let ambient =
         |node: NodeId| cx.ancestors(node).any(|(_, kind)| matches!(kind, AstKind::TSModuleBlock(_) | AstKind::TSGlobalDeclaration(_)));
-    cx.nodes()
+    let mut names: BTreeSet<&'a str> = cx
+        .nodes()
         .filter_map(|n| {
             let name = match n.kind() {
                 AstKind::TSPropertySignature(p) => super::key_name(&p.key),
@@ -109,7 +114,32 @@ fn declared_members<'a>(cx: &Cx<'_, 'a>) -> BTreeSet<&'a str> {
             };
             name.filter(|_| ambient(n.id()))
         })
-        .collect()
+        .collect();
+    // Follow type references inside module augmentations (`declare module 'zustand/vanilla' { ... WithQueryString ... }`).
+    let scoping = cx.semantic.scoping();
+    let mut referenced_decls = Vec::new();
+    for n in cx.nodes() {
+        if !ambient(n.id()) {
+            continue;
+        }
+        if let AstKind::TSTypeReference(r) = n.kind()
+            && let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &r.type_name
+            && let Some(sym) = id.reference_id.get().and_then(|ref_id| scoping.get_reference(ref_id).symbol_id())
+        {
+            referenced_decls.push(scoping.symbol_declaration(sym));
+        }
+    }
+    for decl_id in referenced_decls {
+        let span = cx.semantic.nodes().kind(decl_id).span();
+        for inner in cx.in_span(span) {
+            match inner.kind() {
+                AstKind::TSPropertySignature(p) => names.extend(super::key_name(&p.key)),
+                AstKind::TSMethodSignature(m) => names.extend(super::key_name(&m.key)),
+                _ => {}
+            }
+        }
+    }
+    names
 }
 
 /// The assignment is under `if (typeof name === 'undefined')` or `if (!g.name)`: it installs a global that is not there.
@@ -176,6 +206,36 @@ fn initializes_lazily(cx: &Cx, e: &oxc_ast::ast::AssignmentExpression) -> bool {
 fn is_define_property(callee: &Expression) -> bool {
     matches!(callee, Expression::StaticMemberExpression(m)
         if m.object.is_specific_id("Object") && matches!(m.property.name.as_str(), "defineProperty" | "defineProperties"))
+}
+
+/// Property-descriptor utility helpers (`objectAssign`, `changeEnumerable`, `freezePartial`,
+/// `preservePropertyGetters`, or dynamic-key `Object.defineProperty(obj, key, desc)` / `Object.defineProperties`).
+fn is_define_property_utility(cx: &Cx, call_id: NodeId, call: &oxc_ast::ast::CallExpression) -> bool {
+    if let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+        && m.property.name == "defineProperties"
+    {
+        return true;
+    }
+    // Dynamic property key (variable/parameter/expression, not a hardcoded string literal).
+    if call
+        .arguments
+        .get(1)
+        .and_then(Argument::as_expression)
+        .is_some_and(|e| !matches!(e.get_inner_expression(), Expression::StringLiteral(_)))
+    {
+        return true;
+    }
+    cx.enclosing_function(call_id).and_then(|f| cx.function_name(f)).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("object")
+            || lower.contains("property")
+            || lower.contains("properties")
+            || lower.contains("enumerable")
+            || lower.contains("freeze")
+            || lower.contains("getter")
+            || lower.contains("descriptor")
+            || lower.starts_with("define")
+    })
 }
 
 /// `Object.defineProperty(x, Symbol.for(..), { configurable: true, … })`.

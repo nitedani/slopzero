@@ -24,9 +24,9 @@ pub static RULE: Rule = Rule {
 /// Directories of programs whose output is the console: scripts, command lines, examples.
 const CONSOLE_DIRS: &[&str] = &["scripts", "bin", "cli", "examples", "example", "demo", "demos"];
 
-/// Modules that exist to print: their `log*`, `debug*` and `print*` functions are the project's logger.
-const PRINTER_MODULES: &[&str] = &["log", "summary", "debug", "assert"];
-const PRINTERS: &[&str] = &["log", "debug", "print"];
+/// Modules that exist to print: their `log*`, `debug*`, `report*`, `summary*` and `print*` functions are the project's logger.
+const PRINTER_MODULES: &[&str] = &["log", "summary", "report", "print", "debug", "assert"];
+const PRINTERS: &[&str] = &["log", "debug", "print", "report", "summary"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let console_program = cx.is_bin()
@@ -48,15 +48,16 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// The call is in a function named `log…`, `debug…` or `print…`, in a module named `log…`, `summary…`, `debug…` or `assert…`.
+/// The call is in a function named `*log*`/`*debug*`/`*print*`/`*report*`/`*summary*`,
+/// in a module whose name contains `log`/`summary`/`report`/`print`/`debug`/`assert`.
 fn in_printer(cx: &Cx, node: NodeId) -> bool {
     let module = cx.path().file_name().to_ascii_lowercase();
-    PRINTER_MODULES.iter().any(|m| module.starts_with(m))
+    PRINTER_MODULES.iter().any(|m| module.contains(m))
         && cx.ancestors(node).any(|(id, kind)| {
             super::is_function(&kind)
                 && cx.function_name(id).is_some_and(|name| {
                     let name = name.to_ascii_lowercase();
-                    PRINTERS.iter().any(|p| name.starts_with(p))
+                    PRINTERS.iter().any(|p| name.contains(p))
                 })
         })
 }

@@ -15,3 +15,16 @@ export function label(status: Status, name: string): string {
 export function isOver(status: Status): boolean {
   return ['done', 'failed'].includes(status)
 }
+
+export function badgeText(status: Status): string {
+  switch (status) {
+    case 'queued':
+      return 'Q'
+    case 'running':
+      return 'R'
+    case 'done':
+      return 'D'
+    case 'failed':
+      return 'F'
+  }
+}

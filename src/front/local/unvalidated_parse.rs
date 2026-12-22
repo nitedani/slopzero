@@ -101,44 +101,147 @@ fn quoted_capture(cx: &Cx, call: &oxc_ast::ast::CallExpression, ty: &TSType) -> 
             Some(Expression::CallExpression(c)) if matches!(super::callee_name(&c.callee), Some("exec" | "match"))))
 }
 
-/// `const data = JSON.parse(text) as T` followed by a statement that checks `data` before anything uses it:
-/// `if (!isT(data)) throw …`, `assert(data)`, `schema.parse(data)`.
+/// `const data = JSON.parse(text) as T` followed by post-parse validation, `.filter(...)`,
+/// `.every(...)`, field checks, or a validating/projecting helper call.
 fn validated_next(cx: &Cx, cast: NodeId) -> bool {
+    // Immediate chained filter/every/predicate: `(JSON.parse(x) as T[]).filter(isItem)`.
+    if let (member_id, AstKind::StaticMemberExpression(m)) = cx.parent(cast)
+        && matches!(m.property.name.as_str(), "filter" | "every")
+        && matches!(cx.parent(member_id).1, AstKind::CallExpression(_))
+    {
+        return true;
+    }
     let (declarator, AstKind::VariableDeclarator(d)) = cx.parent(cast) else { return false };
-    let Some(binding) = d.id.get_binding_identifier() else { return false };
+    let bound_names: Vec<&str> = match &d.id {
+        oxc_ast::ast::BindingPattern::BindingIdentifier(id) => vec![id.name.as_str()],
+        oxc_ast::ast::BindingPattern::ObjectPattern(o) => {
+            o.properties.iter().filter_map(|p| p.value.get_binding_identifier().map(|id| id.name.as_str())).collect()
+        }
+        _ => return false,
+    };
+    if bound_names.is_empty() {
+        return false;
+    }
     let (declaration, _) = cx.parent(declarator);
     let Some(statements) = cx.sibling_statements(declaration) else { return false };
     let at = cx.semantic.nodes().kind(declaration).span();
-    let Some(next) = statements.iter().find(|s| s.span().start >= at.end) else { return false };
-    let checks_binding = |call: &oxc_ast::ast::CallExpression| {
-        call.arguments
-            .iter()
-            .filter_map(|a| a.as_expression())
-            .any(|a| matches!(a.get_inner_expression(), Expression::Identifier(id) if id.name == binding.name))
+    let text = cx.text();
+    let mentions_bound = |span: oxc_span::Span| {
+        cx.in_span(span).any(|n| matches!(n.kind(), AstKind::IdentifierReference(id) if bound_names.contains(&id.name.as_str())))
     };
-    let validator = |call: &oxc_ast::ast::CallExpression| {
-        super::callee_name(&call.callee).is_some_and(|name| {
-            let name = name.to_ascii_lowercase();
-            ["assert", "validate", "check", "verify", "ensure", "invariant", "expect", "parse", "is", "has"]
-                .iter()
-                .any(|p| name.starts_with(p))
-        }) && checks_binding(call)
+    let is_validator_name = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        [
+            "assert",
+            "validate",
+            "check",
+            "verify",
+            "ensure",
+            "invariant",
+            "expect",
+            "parse",
+            "is",
+            "has",
+            "problem",
+            "normalize",
+            "sanitize",
+            "coerce",
+            "guard",
+            "narrow",
+            "decode",
+            "from",
+            "to",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.ends_with("problems") || lower.ends_with("valid"))
     };
-    match next {
-        Statement::IfStatement(guard) => {
-            let exits = |s: &Statement| match s {
-                Statement::ThrowStatement(_) | Statement::ReturnStatement(_) => true,
-                Statement::BlockStatement(b) => {
-                    b.body.last().is_some_and(|l| matches!(l, Statement::ThrowStatement(_) | Statement::ReturnStatement(_)))
+    let validator_call =
+        |call: &oxc_ast::ast::CallExpression| super::callee_name(&call.callee).is_some_and(is_validator_name) && mentions_bound(call.span);
+    let filter_or_every = |call: &oxc_ast::ast::CallExpression| {
+        matches!(
+            call.callee.get_inner_expression(),
+            Expression::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "filter" | "every")
+        ) && mentions_bound(call.span)
+    };
+    let checks_field_or_type = |test_span: oxc_span::Span| {
+        if !mentions_bound(test_span) {
+            return false;
+        }
+        cx.in_span(test_span).any(|n| match n.kind() {
+            AstKind::CallExpression(c) => validator_call(c) || filter_or_every(c) || super::callee_chain(&c.callee) == ["Array", "isArray"],
+            AstKind::UnaryExpression(u) => u.operator == oxc_syntax::operator::UnaryOperator::Typeof,
+            AstKind::BinaryExpression(b) => {
+                b.operator.is_in() || b.operator.is_equality() || b.operator == oxc_syntax::operator::BinaryOperator::Instanceof
+            }
+            AstKind::StaticMemberExpression(m) => {
+                matches!(m.object.get_inner_expression(), Expression::Identifier(id) if bound_names.contains(&id.name.as_str()))
+            }
+            _ => false,
+        })
+    };
+    // Inspect up to the next 4 statements after the parse declaration.
+    for next in statements.iter().filter(|s| s.span().start >= at.end).take(4) {
+        match next {
+            Statement::IfStatement(guard) => {
+                if checks_field_or_type(guard.test.span()) {
+                    return true;
                 }
-                _ => false,
-            };
-            exits(&guard.consequent)
-                && cx.in_span(guard.test.span()).any(|n| matches!(n.kind(), AstKind::CallExpression(c) if validator(c)))
+            }
+            Statement::ExpressionStatement(e) => {
+                if let Expression::CallExpression(c) = e.expression.get_inner_expression()
+                    && validator_call(c)
+                {
+                    return true;
+                }
+            }
+            Statement::VariableDeclaration(vd) => {
+                for decl in &vd.declarations {
+                    let Some(init) = &decl.init else { continue };
+                    let sp = init.span();
+                    if cx.in_span(sp).any(|n| matches!(n.kind(), AstKind::CallExpression(c) if validator_call(c) || filter_or_every(c))) {
+                        return true;
+                    }
+                    // Field projection guarded by typeof / Array.isArray / ternary on bound var.
+                    if mentions_bound(sp)
+                        && cx.in_span(sp).any(|n| {
+                            matches!(
+                                n.kind(),
+                                AstKind::UnaryExpression(u) if u.operator == oxc_syntax::operator::UnaryOperator::Typeof
+                            ) || matches!(
+                                n.kind(),
+                                AstKind::CallExpression(c) if super::callee_chain(&c.callee) == ["Array", "isArray"]
+                            )
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument {
+                    let sp = arg.span();
+                    if cx.in_span(sp).any(|n| matches!(n.kind(), AstKind::CallExpression(c) if validator_call(c) || filter_or_every(c))) {
+                        return true;
+                    }
+                    if mentions_bound(sp)
+                        && cx.in_span(sp).any(|n| {
+                            matches!(
+                                n.kind(),
+                                AstKind::UnaryExpression(u) if u.operator == oxc_syntax::operator::UnaryOperator::Typeof
+                            ) || matches!(
+                                n.kind(),
+                                AstKind::CallExpression(c) if super::callee_chain(&c.callee) == ["Array", "isArray"]
+                            )
+                        })
+                    {
+                        return true;
+                    }
+                }
+                break;
+            }
+            _ => {}
         }
-        Statement::ExpressionStatement(e) => {
-            matches!(e.expression.get_inner_expression(), Expression::CallExpression(c) if validator(c))
-        }
-        _ => false,
     }
+    let _ = text;
+    false
 }

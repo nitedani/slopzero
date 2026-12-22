@@ -29,7 +29,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
-        let Some((method, receiver)) = link(call) else { continue };
+        let Some((method, _)) = link(call) else { continue };
         let mut parents =
             cx.ancestors(node.id()).filter(|(_, kind)| !matches!(kind, AstKind::ParenthesizedExpression(_) | AstKind::ChainExpression(_)));
         let Some((_, parent)) = parents.next() else { continue };
@@ -39,16 +39,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         {
             continue;
         }
-        let previous = receiver.get_inner_expression();
-        let previous_call = match previous {
-            Expression::CallExpression(c) => Some(c.as_ref()),
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::CallExpression(c) => Some(c.as_ref()),
-                _ => None,
-            },
-            _ => None,
-        };
-        let chained = previous_call.and_then(link).is_some();
+        let then_steps = count_then_steps(call);
+        let chained = then_steps >= 2;
         let async_function = cx.enclosing_function(node.id()).is_some_and(|id| match cx.semantic.nodes().kind(id) {
             AstKind::Function(f) => f.r#async,
             AstKind::ArrowFunctionExpression(f) => f.r#async,
@@ -57,11 +49,44 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if keeps_promise(cx, node.id(), &parent, method, chained) {
             continue;
         }
-        let single_then = method == "then" && call.arguments.len() == 1 && !matches!(parent, AstKind::AwaitExpression(_)) && async_function;
+        // Exempt concise 1-step `.then().catch()` / `.catch().finally()` / `void fn().catch(() => {})` one-liners.
+        let single_then = method == "then"
+            && call.arguments.len() == 1
+            && !matches!(parent, AstKind::AwaitExpression(_))
+            && async_function
+            && has_block_callback(call);
         if chained || single_then {
             out.push(cx.finding(&RULE, node.id(), format!("this `.{method}` chain could be an `await`")));
         }
     }
+}
+
+fn count_then_steps(call: &CallExpression) -> usize {
+    let mut count = 0;
+    let mut current = Some(call);
+    while let Some(c) = current {
+        let Some((method, receiver)) = link(c) else { break };
+        if method == "then" {
+            count += 1;
+        }
+        current = match receiver.get_inner_expression() {
+            Expression::CallExpression(prev) => Some(prev.as_ref()),
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(prev) => Some(prev.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+    }
+    count
+}
+
+fn has_block_callback(call: &CallExpression) -> bool {
+    call.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| match e.get_inner_expression() {
+        Expression::ArrowFunctionExpression(f) => f.body.as_expression().is_none(),
+        Expression::FunctionExpression(_) => true,
+        _ => false,
+    })
 }
 
 /// The chain is not a step-by-step `await` in disguise: its promise is awaited with a lone `.catch` or
@@ -77,7 +102,7 @@ fn keeps_promise(cx: &Cx, call: NodeId, parent: &AstKind, method: &str, chained:
         | AstKind::NewExpression(_) => true,
         AstKind::CallExpression(outer) => outer.callee.get_inner_expression().span() != span,
         AstKind::ExpressionStatement(_) => cx.enclosing_function(call).is_none(),
-        AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => cx.enclosing_function(call).is_none(),
+        AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => !chained || cx.enclosing_function(call).is_none(),
         _ => false,
     }
 }

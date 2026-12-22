@@ -59,6 +59,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let lower: Vec<String> = body.split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_lowercase).collect();
         let message = if !negated_or_past_compat(&lower)
+            && !is_non_compat_comment(cx, comment, body)
             && let Some(word) = compat_word(&lower)
             && !(matches!(word.as_str(), "shim" | "shims") && is_runtime_polyfill_comment(&lower))
         {
@@ -71,6 +72,30 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         out.push(cx.comment_finding(&RULE, comment, message));
     }
     aliases(cx, out);
+}
+
+/// Comments mentioning a package name (`@brillout/require-shim`), JSDoc `@example` blocks,
+/// section banner headings (`/*** SHIMS ***/`), or inline parenthetical notes on external tool
+/// filenames (`'.cursorrules', // Cursor (legacy)`) are not compatibility shims in this codebase.
+fn is_non_compat_comment(cx: &Cx, comment: &oxc_ast::ast::Comment, body: &str) -> bool {
+    if body.contains("@example") {
+        return true;
+    }
+    // Inline trailing comment referencing a parenthetical label like `// Cursor (legacy)` or quoted package name.
+    if !cx.stands_alone(comment) && (body.contains("(legacy)") || body.contains("(compat)") || body.contains('"') || body.contains('\'')) {
+        return true;
+    }
+    // Package specifiers like `@brillout/require-shim` or `es-module-shims` inside quotes or with `-shim`/`-compat`.
+    let has_pkg_or_code_token = body.split_whitespace().any(|tok| {
+        let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | ',' | '.' | ':'));
+        (t.contains('/') || t.contains('-')) && (t.contains("shim") || t.contains("legacy") || t.contains("compat"))
+    });
+    if has_pkg_or_code_token {
+        return true;
+    }
+    // Decorative section heading like `/****** SHIMS *********/`.
+    let trimmed = body.trim_matches(|c: char| c == '*' || c == '=' || c == '-' || c.is_whitespace());
+    trimmed.split_whitespace().count() <= 2 && body.contains("***")
 }
 
 const HTTP_VERBS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -138,7 +163,13 @@ fn aliases(cx: &Cx, out: &mut Vec<Finding>) {
                 }
             },
             oxc_ast::ast::Statement::ExportNamedDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
                 for specifier in &d.specifiers {
+                    if specifier.export_kind.is_type() {
+                        continue;
+                    }
                     // Frameworks look a route handler up by its HTTP verb: `export { handler as GET, handler as POST }`.
                     if specifier.exported.name() == "default" || HTTP_VERBS.contains(&specifier.exported.name().as_str()) {
                         continue;
@@ -147,7 +178,7 @@ fn aliases(cx: &Cx, out: &mut Vec<Finding>) {
                     let Some(symbol) = local.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { continue };
                     let count = exported.entry(symbol).or_default();
                     *count += 1;
-                    if *count > 1 {
+                    if *count > 1 && specifier.exported.name() != local.name {
                         aliased.push((symbol, specifier.node_id.get()));
                     }
                 }

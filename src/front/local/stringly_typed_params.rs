@@ -5,7 +5,7 @@ use oxc_ast::ast::{FormalParameter, TSType};
 
 pub static RULE: Rule = Rule {
     id: "stringly-typed-params",
-    summary: "An exported function with three required parameters in a row that are all `string`, or all `number`",
+    summary: "An exported function with four required parameters in a row that are all `string`, or all `number`",
     help: "take an object with named fields, or give the values types of their own, so a call cannot swap them",
     profile: None,
     priority: Priority::P3,
@@ -18,7 +18,7 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-const RUN: usize = 3;
+const RUN: usize = 4;
 /// Numbers whose order is a convention every reader knows.
 const ORDERED: &[&str] = &[
     "x", "y", "z", "w", "h", "width", "height", "depth", "top", "left", "right", "bottom", "r", "g", "b", "a", "lat", "lng", "lon", "min",

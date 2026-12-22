@@ -1088,9 +1088,9 @@ fn fn_acquires_lock(cx: &Cx, fn_node: NodeId, body_span: Span) -> bool {
     })
 }
 
-/// A method that runs its callback after everything queued before it has finished: it keeps the last
-/// promise of a chain in a member, replaces it with one that settles when the callback is done, awaits
-/// the old one, and settles its own in a `finally`.
+/// A method or function that runs its callback after everything queued before it has finished:
+/// either `this.chain = new Promise(...)` / `map.set(k, new Promise(...))` + `await prev` + `finally { resolve() }`
+/// (`runInAuthorityChain`), or `this.tail = this.tail.then(...)` / `const next = this.tail.then(...); this.tail = next...` (`queue`).
 fn is_promise_chain_mutex(cx: &Cx, fn_node: NodeId) -> bool {
     let AstKind::Function(oxc_ast::ast::Function { body: Some(body), .. }) = cx.semantic.nodes().kind(fn_node) else { return false };
     let text = cx.text();
@@ -1098,13 +1098,42 @@ fn is_promise_chain_mutex(cx: &Cx, fn_node: NodeId) -> bool {
     let mut previous = Vec::new();
     let mut waited = Vec::new();
     let mut settles = false;
+    let mut then_chained_fields: BTreeSet<String> = BTreeSet::new();
+    let mut then_read_fields: BTreeSet<String> = BTreeSet::new();
+    let mut map_set_receivers: BTreeSet<String> = BTreeSet::new();
+    let mut map_get_receivers: BTreeSet<String> = BTreeSet::new();
     for n in cx.in_span(body.span).filter(|n| cx.enclosing_function(n.id()) == Some(fn_node)) {
         match n.kind() {
             AstKind::AssignmentExpression(a)
-                if matches!(a.left, AssignmentTarget::StaticMemberExpression(_))
-                    && matches!(a.right.get_inner_expression(), Expression::NewExpression(n) if super::callee_name(&n.callee) == Some("Promise")) =>
+                if matches!(a.left, AssignmentTarget::StaticMemberExpression(_) | AssignmentTarget::PrivateFieldExpression(_)) =>
             {
-                chain = Some(compact_text(a.left.span().source_text(text)));
+                let lhs = compact_text(a.left.span().source_text(text));
+                let rhs = a.right.get_inner_expression();
+                if matches!(rhs, Expression::NewExpression(n) if super::callee_name(&n.callee) == Some("Promise")) {
+                    chain = Some(lhs);
+                } else {
+                    let rhs_compact = compact_text(rhs.span().source_text(text));
+                    if rhs_compact.contains(&format!("{lhs}.then(")) {
+                        return true;
+                    }
+                    then_chained_fields.insert(lhs);
+                }
+            }
+            AstKind::CallExpression(call) => {
+                if let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() {
+                    if m.property.name == "then"
+                        && matches!(
+                            m.object.get_inner_expression(),
+                            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_)
+                        )
+                    {
+                        then_read_fields.insert(compact_text(m.object.span().source_text(text)));
+                    } else if m.property.name == "set" && call.arguments.len() >= 2 {
+                        map_set_receivers.insert(compact_text(m.object.span().source_text(text)));
+                    } else if m.property.name == "get" && call.arguments.len() == 1 {
+                        map_get_receivers.insert(compact_text(m.object.span().source_text(text)));
+                    }
+                }
             }
             AstKind::VariableDeclarator(d) => {
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
@@ -1126,27 +1155,31 @@ fn is_promise_chain_mutex(cx: &Cx, fn_node: NodeId) -> bool {
             _ => {}
         }
     }
+    if then_chained_fields.iter().any(|f| then_read_fields.contains(f)) {
+        return true;
+    }
+    // Keyed promise-chain mutex (`const prev = chains.get(k); chains.set(k, next); await prev; ... finally { release() }`).
+    if settles && !waited.is_empty() && map_set_receivers.iter().any(|r| map_get_receivers.contains(r)) {
+        return true;
+    }
     chain.is_some_and(|chain| settles && previous.iter().any(|(name, init)| *init == chain && waited.contains(name)))
 }
 
-/// Whether every call of the method `fn_node` defines, in this file, runs inside a callback handed
-/// to a promise-chain mutex of the same file, so no two of them overlap.
-fn serialized_by_chain(cx: &Cx, fn_node: NodeId) -> bool {
-    let AstKind::MethodDefinition(method) = cx.parent(fn_node).1 else { return false };
-    let Some(name) = super::key_name(&method.key) else { return false };
-    // A class other files can reach is called from places this file does not show.
-    let Some(AstKind::Class(class)) = cx.ancestors(fn_node).map(|(_, k)| k).find(|k| matches!(k, AstKind::Class(_))) else {
-        return false;
+/// Whether every call of the method or function `fn_node` defines, in this file, runs inside a
+/// callback handed to a promise-chain mutex of the same file (e.g. `this.tail = this.tail.then(...)`
+/// or `runInAuthorityChain`), including on exported classes.
+pub(super) fn serialized_by_chain(cx: &Cx, fn_node: NodeId) -> bool {
+    let name = match cx.parent(fn_node).1 {
+        AstKind::MethodDefinition(method) => super::key_name(&method.key),
+        _ => cx.function_name(fn_node),
     };
-    if class.id.as_ref().and_then(|id| id.symbol_id.get()).is_none_or(|symbol| cx.is_exported(symbol)) {
-        return false;
-    }
+    let Some(name) = name else { return false };
     let mutexes: BTreeSet<&str> = cx
         .of_kinds([AstType::Function])
         .filter(|n| is_promise_chain_mutex(cx, n.id()))
         .filter_map(|n| match cx.parent(n.id()).1 {
             AstKind::MethodDefinition(m) => super::key_name(&m.key),
-            _ => None,
+            _ => cx.function_name(n.id()),
         })
         .collect();
     if mutexes.is_empty() {
@@ -1155,8 +1188,13 @@ fn serialized_by_chain(cx: &Cx, fn_node: NodeId) -> bool {
     let mut calls = 0;
     for n in cx.nodes() {
         let AstKind::CallExpression(call) = n.kind() else { continue };
-        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
-        if m.property.name != name {
+        let matches_target = match call.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => m.property.name == name,
+            Expression::PrivateFieldExpression(p) => p.field.name == name,
+            Expression::Identifier(id) => id.name == name,
+            _ => false,
+        };
+        if !matches_target {
             continue;
         }
         calls += 1;
@@ -1165,7 +1203,12 @@ fn serialized_by_chain(cx: &Cx, fn_node: NodeId) -> bool {
             let span = kind.span();
             let AstKind::CallExpression(outer) = cx.parent(id).1 else { return false };
             outer.callee.span() != span
-                && matches!(outer.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if mutexes.contains(m.property.name.as_str()))
+                && match outer.callee.get_inner_expression() {
+                    Expression::StaticMemberExpression(m) => mutexes.contains(m.property.name.as_str()),
+                    Expression::PrivateFieldExpression(p) => mutexes.contains(p.field.name.as_str()),
+                    Expression::Identifier(id) => mutexes.contains(id.name.as_str()),
+                    _ => false,
+                }
         });
         if !inside {
             return false;

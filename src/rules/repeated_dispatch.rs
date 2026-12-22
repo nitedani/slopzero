@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub static RULE: Rule = Rule {
     id: "repeated-dispatch",
-    summary: "A string-literal union tested member by member in four or more functions across three or more files",
+    summary: "An internal string-literal union tested member by member in five or more functions within one package across three or more files",
     help: "handle the union in one place, such as a table or a handler per member, so a new member is added once",
     profile: None,
     priority: Priority::P3,
@@ -16,12 +16,13 @@ pub static RULE: Rule = Rule {
     lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
-    max: Some(4),
+    max: Some(5),
     run: Run::Program(run),
     rewitness: None,
 };
 
 const MIN_FILES: usize = 3;
+const MIN_FUNCTIONS: usize = 5;
 
 /// A function that tests one expression against some members of a union: how many, and where first.
 struct Dispatcher {
@@ -81,20 +82,39 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         }
     }
     for ((members, (file, union)), found) in unions.iter().zip(&dispatchers) {
-        let files = found.keys().map(|(file, _)| file).collect::<BTreeSet<_>>().len();
+        let union_pkg = program.workspace.package_of(&program.files[*file].path).map(|p| p.dir.as_str());
+        // Restrict to dispatches inside the same package as the union declaration.
+        let same_pkg: BTreeMap<(usize, usize), &Dispatcher> = found
+            .iter()
+            .filter(|((f, _), _)| program.workspace.package_of(&program.files[*f].path).map(|p| p.dir.as_str()) == union_pkg)
+            .map(|(k, v)| (*k, v))
+            .collect();
+        let files = same_pkg.keys().map(|(f, _)| f).collect::<BTreeSet<_>>().len();
+        // Skip core domain enums legitimately shared across both UI (JSX/dashboard) and backend code.
+        let has_ui = same_pkg.keys().any(|(f, _)| {
+            let p = program.files[*f].path.as_str();
+            p.ends_with(".tsx") || p.ends_with(".jsx") || p.contains("/dashboard/")
+        });
+        let has_backend = same_pkg.keys().any(|(f, _)| {
+            let p = program.files[*f].path.as_str();
+            !(p.ends_with(".tsx") || p.ends_with(".jsx") || p.contains("/dashboard/"))
+        });
+        if has_ui && has_backend {
+            continue;
+        }
         // A union inside a larger one that every one of its dispatchers also tests is reported as the larger one.
         let covered = || {
             unions.iter().zip(&dispatchers).any(|((other, _), theirs)| {
-                other.len() > members.len() && other.is_superset(members) && found.keys().all(|k| theirs.contains_key(k))
+                other.len() > members.len() && other.is_superset(members) && same_pkg.keys().all(|k| theirs.contains_key(k))
             })
         };
-        if files < MIN_FILES || covered() {
+        if same_pkg.len() < MIN_FUNCTIONS || files < MIN_FILES || covered() {
             continue;
         }
-        let message = format!("`{}` is tested member by member in {} functions across {files} files", union.name, found.len());
+        let message = format!("`{}` is tested member by member in {} functions across {files} files", union.name, same_pkg.len());
         let mut finding = Finding::new(&RULE, &program.files[*file].path, union.span, &union.anchor, &union.name, message);
-        finding.measure = found.len() as u32;
-        finding.witness = found
+        finding.measure = same_pkg.len() as u32;
+        finding.witness = same_pkg
             .iter()
             .map(|((file, function), dispatcher)| {
                 let function = &program.files[*file].functions[*function];

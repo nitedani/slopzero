@@ -20,11 +20,15 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     for node in cx.of_kind(AstType::ConditionalExpression) {
         let AstKind::ConditionalExpression(inner) = node.kind() else { continue };
         let nested = match cx.parent(node.id()).1 {
             AstKind::ConditionalExpression(outer) if outer.test.span().contains_inclusive(inner.span) => false,
-            AstKind::ConditionalExpression(outer) if outer.alternate.get_inner_expression().span() == inner.span => false,
+            // Flat unparenthesized `c1 ? v1 : c2 ? v2 : v3` chains are lookup tables, not nested ternaries.
+            AstKind::ConditionalExpression(outer) if outer.alternate.span() == inner.span => false,
             AstKind::ConditionalExpression(_) => true,
             _ => false,
         };

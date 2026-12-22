@@ -29,6 +29,51 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
+/// Synchronous context-wrapper helpers (`restoreContext(() => useData_())`, `withContext(...)`,
+/// `provideContext(...)`, `runWithContext(...)`) that invoke their callback immediately during render.
+const SYNC_CONTEXT_WRAPPER_PREFIXES: &[&str] = &["restore", "with", "provide", "runWith", "runIn", "enter"];
+
+fn in_sync_context_wrapper(program: &Program, id: FunctionId, text: &str) -> bool {
+    let function = program.function(id);
+    // Must sit directly inside a component or `use*` hook.
+    let (file, _) = program.calls.functions[id];
+    let parent_is_top = function.parent.is_some_and(|p_idx| {
+        let p = &program.files[file].functions[p_idx];
+        p.name.as_deref().is_some_and(|n| is_hook(n) || is_component(n))
+    });
+    if !parent_is_top {
+        return false;
+    }
+    let before = text.get(..function.span.start as usize).unwrap_or("").trim_end();
+    let Some(before) = before.strip_suffix('(') else { return false };
+    let before = skip_type_arguments(before.trim_end());
+    let callee_start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.')).map_or(0, |i| i + 1);
+    let callee = before[callee_start..].rsplit('.').next().unwrap_or_default();
+    SYNC_CONTEXT_WRAPPER_PREFIXES
+        .iter()
+        .any(|p| callee.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase())))
+}
+
+/// A dual-mode universal `use*` hook that selects an environment/global mode (e.g. SSR vs CSR,
+/// or a globally installed streaming/context mode) and calls the same underlying hook in each branch.
+fn is_dual_mode_universal_hook(program: &Program, id: FunctionId, text: &str, hook_name: &str) -> bool {
+    let function = program.function(id);
+    if !function.name.as_deref().is_some_and(is_hook) {
+        return false;
+    }
+    let Some(src) = text.get(function.span.start as usize..function.span.end as usize) else { return false };
+    // Either the same hook is called on multiple branches (e.g. `if (mode) return restoreContext(() => useData_()); else return useData_()`),
+    // or the hook branches on an invariant environment/mode flag (`typeof window`, `isServer`, `isBrowser`, `mode`, `getContext`).
+    let hook_call = format!("{hook_name}(");
+    if src.matches(&hook_call).count() >= 2 {
+        return true;
+    }
+    let lower = src.to_ascii_lowercase();
+    ["typeof window", "typeof document", "isserver", "isbrowser", "isclient", "isssr", "restorecontext", "globalobject"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
 /// Calls that take a component written as a function literal.
 const WRAPPERS: &[&str] = &["memo", "forwardRef", "observer"];
 
@@ -47,7 +92,8 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         let text = program.snapshot.text(&facts.path).map_or("", |t| &t[..]);
         let function = cx.function;
         let name = function.name.as_deref().filter(|n| *n != "default");
-        let top = name.is_some_and(|n| is_hook(n) || is_component(n)) || function.inline && wrapped(text, function.span.start);
+        let top = name.is_some_and(|n| is_hook(n) || is_component(n))
+            || function.inline && (wrapped(text, function.span.start) || in_sync_context_wrapper(program, id, text));
         for (at, op) in cx.body.ops.iter().enumerate() {
             let Op::Call { callee: CalleeRef::Site(site), .. } = op else { continue };
             let Some((hook, helper)) = hook(program, id, *site as usize) else { continue };
@@ -55,6 +101,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             let span = cx.body.spans[at];
             let message = if top {
                 match skippable(cx.body, at as u32, span) {
+                    Some(_) if is_dual_mode_universal_hook(program, id, text, hook) => continue,
                     Some(place) if helper => {
                         format!("`{hook}` calls a hook and is called {place}, so its hooks may not run on every render")
                     }

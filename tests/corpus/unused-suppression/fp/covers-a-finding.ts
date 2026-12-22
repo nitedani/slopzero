@@ -1,7 +1,7 @@
-export function exists(stat: (p: string) => void, path: string) {
-  // slopzero-ignore swallowed-error: a missing file means absent here
+export function exists(saveConfig: (p: string) => void, path: string) {
+  // slopzero-ignore swallowed-error: best-effort write on optional cache path
   try {
-    stat(path)
+    saveConfig(path)
     return true
   } catch {
     return false

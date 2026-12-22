@@ -430,7 +430,12 @@ fn check_spread_concat_then_iterate(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let Expression::ArrayExpression(arr) = callee.object.get_inner_expression() else { continue };
         let spreads = arr.elements.iter().filter(|el| matches!(el, ArrayExpressionElement::SpreadElement(_))).count();
-        if spreads >= 2 && runs_repeatedly(cx, node.id()) {
+        // Skip small 2-variable UI list lookups (`[...a, ...b].find(...)`) outside explicit loops.
+        let in_loop = inside_explicit_loop(cx, node.id());
+        if spreads == 2 && matches!(method, "find" | "findIndex" | "findLast" | "findLastIndex") && !in_loop {
+            continue;
+        }
+        if spreads >= 2 && (in_loop || (runs_repeatedly(cx, node.id()) && !cx.has_jsx())) {
             out.push(cx.finding(
                 &SPREAD_CONCAT_THEN_ITERATE,
                 node.id(),
@@ -438,6 +443,21 @@ fn check_spread_concat_then_iterate(cx: &Cx, out: &mut Vec<Finding>) {
             ));
         }
     }
+}
+
+fn inside_explicit_loop(cx: &Cx, node: oxc_semantic::NodeId) -> bool {
+    for (_, kind) in cx.ancestors(node) {
+        match kind {
+            AstKind::ForStatement(_)
+            | AstKind::ForInStatement(_)
+            | AstKind::ForOfStatement(_)
+            | AstKind::WhileStatement(_)
+            | AstKind::DoWhileStatement(_) => return true,
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn asserted_binding(stmt: &Statement) -> Option<String> {
@@ -579,6 +599,38 @@ fn call_uses_branch_local(cx: &Cx, call_span: oxc_span::Span, if_start: u32) -> 
     false
 }
 
+const CHEAP_BRANCH_CALLS: &[&str] = &[
+    "startsWith",
+    "endsWith",
+    "includes",
+    "join",
+    "trim",
+    "trimStart",
+    "trimEnd",
+    "toLowerCase",
+    "toUpperCase",
+    "indexOf",
+    "lastIndexOf",
+    "slice",
+    "split",
+    "charAt",
+    "at",
+    "toString",
+    "valueOf",
+    "has",
+    "get",
+];
+
+fn inside_assert_call(cx: &Cx, node: oxc_semantic::NodeId, branch_start: u32) -> bool {
+    cx.ancestors(node).take_while(|(_, kind)| kind.span().start >= branch_start).any(|(_, kind)| {
+        matches!(
+            kind,
+            AstKind::CallExpression(c)
+                if matches!(super::callee_name(&c.callee), Some("assert" | "assertUsage" | "invariant" | "expect"))
+        )
+    })
+}
+
 fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, if_start: u32, text: &'a str) -> BTreeSet<&'a str> {
     let mut calls = BTreeSet::new();
     for node in cx.in_span(span) {
@@ -592,7 +644,10 @@ fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, if_start: u32, text: 
         if !(18..=120).contains(&len) {
             continue;
         }
-        if super::callee_name(&call.callee).is_some_and(is_impure_callee) {
+        if super::callee_name(&call.callee).is_some_and(|name| is_impure_callee(name) || CHEAP_BRANCH_CALLS.contains(&name)) {
+            continue;
+        }
+        if inside_assert_call(cx, node.id(), span.start) {
             continue;
         }
         if call_uses_branch_local(cx, s, if_start) {
@@ -735,21 +790,111 @@ fn is_readonly_query_callee(callee: &Expression) -> bool {
     READONLY_PREFIXES.iter().any(|p| name.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase())))
 }
 
-fn stmt_awaits_call_with_root(cx: &Cx, stmt_span: oxc_span::Span, root: &str) -> bool {
+const RPC_OR_TRANSPORT_METHODS: &[&str] = &[
+    "call", "send", "request", "post", "put", "patch", "fetch", "notify", "emit", "publish", "log", "report", "invoke", "dispatch", "ask",
+    "query", "ping", "rpc",
+];
+
+fn stmt_awaits_call_with_root(cx: &Cx, stmt_span: oxc_span::Span, root: &str, init_text: &str) -> bool {
+    let prop = init_text.rsplit('.').next().unwrap_or("");
     for node in cx.in_span(stmt_span) {
         let AstKind::AwaitExpression(aw) = node.kind() else { continue };
         let Expression::CallExpression(call) = aw.argument.get_inner_expression() else { continue };
+        let callee_name = super::callee_name(&call.callee);
+        if callee_name.is_some_and(|n| RPC_OR_TRANSPORT_METHODS.contains(&n)) {
+            continue;
+        }
         let receiver_matches = match call.callee.get_inner_expression() {
             Expression::StaticMemberExpression(m) => root_identifier(&m.object) == Some(root),
             _ => false,
         };
         let arg_matches = !is_readonly_query_callee(&call.callee)
             && call.arguments.iter().any(|a| a.as_expression().and_then(root_identifier) == Some(root));
-        if receiver_matches || arg_matches {
+        if (receiver_matches || arg_matches) && file_mutates_field_or_unknown_callee(cx, call, root, prop) {
             return true;
         }
     }
     false
+}
+
+/// Confirm the awaited call can plausibly mutate the field read before `await`: if the callee is
+/// defined in this file, require an overlapping write to `.prop` (or `root`); otherwise require
+/// that the file mutates `.prop` or the callee name denotes mutation/state change.
+fn file_mutates_field_or_unknown_callee(cx: &Cx, call: &oxc_ast::ast::CallExpression, root: &str, prop: &str) -> bool {
+    if prop.is_empty() {
+        return false;
+    }
+    let text = cx.text();
+    let prop_written_in_file = |scope_text: &str| {
+        let dot_prop = format!(".{prop}");
+        scope_text.match_indices(&dot_prop).any(|(idx, _)| {
+            let after = scope_text[idx + dot_prop.len()..].trim_start();
+            (after.starts_with('=') && !after.starts_with("=="))
+                || after.starts_with("++")
+                || after.starts_with("--")
+                || after.starts_with("+=")
+                || after.starts_with("-=")
+                || after.starts_with("??=")
+                || after.starts_with("||=")
+                || after.starts_with("&&=")
+        })
+    };
+    // If callee is a local function in this file, check its body directly for a write to `.prop`.
+    if let Expression::Identifier(id) = call.callee.get_inner_expression()
+        && let Some(sym) = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id())
+    {
+        let decl = cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(sym));
+        let decl_span = decl.span();
+        if let Some(body_text) = text.get(decl_span.start as usize..decl_span.end as usize)
+            && matches!(decl, AstKind::Function(_) | AstKind::VariableDeclarator(_))
+        {
+            return prop_written_in_file(body_text);
+        }
+    }
+    // For `this.method(...)` or external/imported mutators, require either an overlapping write to `.prop`
+    // in this file or a mutating method verb on the object.
+    if prop_written_in_file(text) {
+        return true;
+    }
+    let _ = root;
+    super::callee_name(&call.callee).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        [
+            "update",
+            "mutate",
+            "refresh",
+            "reload",
+            "reset",
+            "clear",
+            "set",
+            "write",
+            "save",
+            "commit",
+            "apply",
+            "sync",
+            "consume",
+            "drain",
+            "flush",
+            "close",
+            "open",
+            "connect",
+            "disconnect",
+            "start",
+            "stop",
+            "advance",
+            "step",
+            "run",
+            "process",
+            "load",
+            "fetch",
+            "fill",
+            "populate",
+            "hydrate",
+            "init",
+        ]
+        .iter()
+        .any(|v| lower.starts_with(v))
+    })
 }
 
 fn check_async_read_before_await(cx: &Cx, out: &mut Vec<Finding>) {
@@ -796,7 +941,7 @@ fn check_async_read_before_await(cx: &Cx, out: &mut Vec<Finding>) {
             let stmt_span = stmt.span();
             let mut flagged = Vec::new();
             for (local, &(decl_idx, ref root, ref init_text, decl_span)) in &pre_reads {
-                if !stmt_awaits_call_with_root(cx, stmt_span, root) {
+                if !stmt_awaits_call_with_root(cx, stmt_span, root, init_text) {
                     continue;
                 }
                 // Ensure `local` was NOT read between declaration and the await statement,
@@ -1071,25 +1216,29 @@ const STREAM_CLASSES: &[&str] = &[
 ];
 
 /// The iterable is what a builder this function made with `new` yields (`generator.write()` of a
-/// `const generator = new Changelog()`), not a stream a peer or the file system feeds.
+/// `const generator = new Changelog().readPackage()...`), not a stream a peer or the file system feeds.
 fn produced_in_process(cx: &Cx, right: &Expression) -> bool {
-    let mut root = right.get_inner_expression();
-    loop {
-        root = match root {
-            Expression::CallExpression(call) => call.callee.get_inner_expression(),
-            Expression::StaticMemberExpression(member) => member.object.get_inner_expression(),
-            _ => break,
-        };
+    fn unwrap_chain<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
+        let mut root = expr.get_inner_expression();
+        loop {
+            root = match root {
+                Expression::CallExpression(call) => call.callee.get_inner_expression(),
+                Expression::StaticMemberExpression(member) => member.object.get_inner_expression(),
+                _ => break,
+            };
+        }
+        root
     }
+    let root = unwrap_chain(right);
     let built = match root {
         Expression::NewExpression(new) => Some(new),
         Expression::Identifier(id) => {
             let symbol = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id());
             symbol.and_then(|symbol| match cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(symbol)) {
-                AstKind::VariableDeclarator(d) => match d.init.as_ref().map(Expression::get_inner_expression) {
-                    Some(Expression::NewExpression(new)) => Some(new),
+                AstKind::VariableDeclarator(d) => d.init.as_ref().and_then(|init| match unwrap_chain(init) {
+                    Expression::NewExpression(new) => Some(new),
                     _ => None,
-                },
+                }),
                 _ => None,
             })
         }
@@ -1098,6 +1247,37 @@ fn produced_in_process(cx: &Cx, right: &Expression) -> bool {
     built.is_some_and(
         |new| matches!(new.callee.get_inner_expression(), Expression::Identifier(class) if !STREAM_CLASSES.contains(&class.name.as_str())),
     )
+}
+
+/// True when the `for await` iterable looks like a stream/socket/response/body/chunk source rather
+/// than a domain async generator or paginated query.
+fn is_stream_iterable(cx: &Cx, right: &Expression, chunk_name: &str) -> bool {
+    let rspan = right.span();
+    let rtext = cx.text().get(rspan.start as usize..rspan.end as usize).unwrap_or("").to_ascii_lowercase();
+    let clower = chunk_name.to_ascii_lowercase();
+    let stream_ident = |s: &str| {
+        [
+            "stream", "body", "req", "request", "res", "response", "socket", "conn", "readable", "stdin", "stdout", "stderr", "pipe",
+            "reader", "chunk", "byte", "buffer", "buf", "data", "payload", "raw",
+        ]
+        .iter()
+        .any(|kw| s.contains(kw))
+    };
+    if stream_ident(&rtext) || stream_ident(&clower) {
+        return true;
+    }
+    // Check if the iterable identifier's type annotation mentions `AsyncIterable<Uint8Array | Buffer | string>` or a stream type.
+    if let Expression::Identifier(id) = right.get_inner_expression()
+        && let Some(sym) = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id())
+    {
+        let decl = cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(sym));
+        let sp = decl.span();
+        let dtext = cx.text().get(sp.start as usize..sp.end as usize).unwrap_or("").to_ascii_lowercase();
+        if ["uint8array", "buffer", "readable", "stream", "incomingmessage", "socket", "bytes"].iter().any(|kw| dtext.contains(kw)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_bounded_event_or_stdin(cx: &Cx, right: &Expression, body_span: oxc_span::Span) -> bool {
@@ -1159,7 +1339,10 @@ fn check_unbounded_stream_buffer(cx: &Cx, out: &mut Vec<Finding>) {
                 };
                 let Some(chunk_name) = chunk_name else { continue };
                 let body_span = f.body.span();
-                if is_bounded_event_or_stdin(cx, &f.right, body_span) || produced_in_process(cx, &f.right) {
+                if is_bounded_event_or_stdin(cx, &f.right, body_span)
+                    || produced_in_process(cx, &f.right)
+                    || !is_stream_iterable(cx, &f.right, chunk_name)
+                {
                     continue;
                 }
                 let body_text = &text[body_span.start as usize..body_span.end as usize];

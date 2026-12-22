@@ -1,9 +1,9 @@
 import { expect, test } from 'vitest'
 test('debounces', async () => {
-  let calls = 0
-  const run = () => calls++
+  let result = ''
+  const run = () => { result = 'done' }
   run()
   await new Promise((resolve) => setTimeout(resolve, 50))
   // ^ time-in-test
-  expect(calls).toBe(1)
+  expect(result).toBe('done')
 })

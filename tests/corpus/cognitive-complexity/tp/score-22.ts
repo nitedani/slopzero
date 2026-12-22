@@ -14,7 +14,11 @@ export function plan(items: Array<{ kind: string; parts: number[] }>, strict: bo
       }
     } else if (item.kind === 'b') {
       while (total > 100) {
-        total = total > 1000 ? total / 10 : total - 1
+        if (strict) {
+          total = total > 1000 ? total / 10 : total - 1
+        } else {
+          total -= 2
+        }
       }
     }
   }

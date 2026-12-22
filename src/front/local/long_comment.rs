@@ -14,7 +14,7 @@ pub static RULE: Rule = Rule {
     lane: Lane::Local,
     shadows: &[],
     suppressible: true,
-    max: Some(12),
+    max: Some(20),
     run: Run::Local(check),
     rewitness: None,
 };
@@ -33,7 +33,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         i += 1;
         let (first, last) = (group[0].0, group[group.len() - 1].0);
-        if first.is_legal() || !cx.stands_alone(first) {
+        if first.is_legal() || first.is_jsdoc() || !cx.stands_alone(first) {
             continue;
         }
         let lines = group.iter().flat_map(|(_, body)| comment_lines(body)).filter(|l| !l.is_empty()).count();

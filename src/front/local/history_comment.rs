@@ -17,8 +17,7 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-const PHRASES: &[&str] =
-    &["previously", "was renamed", "was moved", "was changed", "this pr", "in this pr", "in this commit", "we now", "we changed"];
+const PHRASES: &[&str] = &["previously", "was moved", "this pr", "in this pr", "in this commit", "we now", "we changed"];
 /// Words that make `it was moved` a state of the running program or of git, not a note on an edit.
 const TEMPORAL: &[&str] = &["before", "once", "when", "whenever", "after", "until", "if", "unless", "while"];
 const NARRATIVE: &[&str] = &["was wrong", "was too narrow", "was too wide", "stopped being", "used to"];
@@ -82,7 +81,7 @@ fn edit_note(text: &str, phrase: &str) -> bool {
                 let sentence = before.trim_end_matches(|c: char| c.is_whitespace() || c == '*' || c == '/');
                 sentence.is_empty() || sentence.ends_with(['.', ';', ':', '(', ',', '!', '?'])
             }
-            "was renamed" | "was moved" | "was changed" => {
+            "was moved" => {
                 !before.split_whitespace().rev().take(3).any(|w| TEMPORAL.contains(&w.trim_matches(|c: char| !c.is_alphanumeric())))
             }
             _ => true,
@@ -93,13 +92,17 @@ fn edit_note(text: &str, phrase: &str) -> bool {
 fn with_subject(text: &str, phrase: &str) -> bool {
     text.match_indices(phrase).any(|(i, _)| {
         let before = &text[..i];
-        if !before.ends_with(char::is_whitespace) || text[i + phrase.len()..].starts_with(char::is_alphanumeric) {
+        let after = &text[i + phrase.len()..];
+        if !before.ends_with(char::is_whitespace) || after.starts_with(char::is_alphanumeric) {
+            return false;
+        }
+        // "`text` no longer than `limit`" is a length comparison, not history.
+        if phrase == "no longer" && after.trim_start().starts_with("than") {
             return false;
         }
         let mut words = before.split_whitespace().rev();
         match words.next() {
             Some("this" | "we") => true,
-            Some(word) if word.starts_with('`') && word.ends_with('`') => true,
             Some("code" | "function" | "class" | "method" | "module" | "handler" | "component") => words.next() == Some("this"),
             _ => false,
         }

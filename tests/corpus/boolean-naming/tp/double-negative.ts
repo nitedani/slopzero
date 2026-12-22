@@ -5,7 +5,7 @@ export function show(isNotReady: boolean, items: string[]) {
   if (!isNotReady && !hasNoItems) return items
   return []
 }
-export function cached(noCache: boolean) {
-  return !noCache
+export function cached(noRefresh: boolean) {
+  return !noRefresh
   // ^ boolean-naming
 }

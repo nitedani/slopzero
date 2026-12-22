@@ -121,8 +121,28 @@ fn double_negative(name: &str) -> bool {
     }
 }
 
+/// Established CLI/compiler/domain negative concepts (`noProject`, `noEmit`, `noColor`, `noCache`, `noPoll`).
+const ESTABLISHED_NEGATIVES: &[&str] = &[
+    "noproject",
+    "noemit",
+    "nocolor",
+    "nocolors",
+    "nocache",
+    "nopoll",
+    "nolevel",
+    "nomargin",
+    "nocheck",
+    "noverify",
+    "nodefault",
+    "nowatch",
+    "noretry",
+];
+
 /// A name that starts with a negative word of its own: `isNotX`, `hasNoX`, `notX`, `noX`.
 fn negated_name(name: &str) -> bool {
+    if ESTABLISHED_NEGATIVES.contains(&name.to_ascii_lowercase().as_str()) {
+        return false;
+    }
     match words(name).as_slice() {
         [first, second, _, ..] if (first == "is" && second == "not") || (first == "has" && second == "no") => true,
         [first, _, ..] => first == "not" || first == "no",

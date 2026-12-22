@@ -1,13 +1,14 @@
 export function sendEmail(
-  to: string,
+  from: string,
   // ^ stringly-typed-params
+  to: string,
   subject: string,
   body: string,
 ): string {
-  return `${to}\n${subject}\n${body}`
+  return `${from}\n${to}\n${subject}\n${body}`
 }
 
-export function scale(count: number, factor: number, offset: number): number {
+export function scale(count: number, factor: number, offset: number, clamp: number): number {
   // ^ stringly-typed-params
-  return count * factor + offset
+  return Math.min(clamp, count * factor + offset)
 }

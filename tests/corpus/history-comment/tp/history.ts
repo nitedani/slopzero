@@ -1,6 +1,6 @@
 // Previously we used a module WeakSet; since 0.3.1 this is a Symbol.for marker.
 // ^ history-comment
 export const MARKER = Symbol.for('slopzero.marker')
-// `cache` no longer stores errors.
+// We no longer store errors in the cache.
 // ^ history-comment
 export const cache = new Map<string, string>()

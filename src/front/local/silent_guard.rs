@@ -34,7 +34,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if statement.alternate.is_some() || !is_silent_exit(&statement.consequent) || !tests_presence(cx, &statement.test) {
             continue;
         }
-        if commented(cx, statement) || in_boundary(cx, node.id()) || in_event_handler(cx, node.id()) {
+        if commented(cx, statement)
+            || in_boundary(cx, node.id())
+            || in_event_handler(cx, node.id())
+            || is_ui_or_ref_void_guard(cx, node.id(), statement)
+        {
             continue;
         }
         if registered_listener(cx, node.id())
@@ -65,17 +69,31 @@ fn tests_presence(cx: &Cx, test: &Expression) -> bool {
             tests_presence(cx, &e.left) && tests_presence(cx, &e.right)
         }
         Expression::UnaryExpression(e) if e.operator == UnaryOperator::LogicalNot => is_nullable(cx, &e.argument),
-        Expression::BinaryExpression(e) if e.operator.is_equality() => {
+        Expression::BinaryExpression(e)
+            if matches!(
+                e.operator,
+                oxc_syntax::operator::BinaryOperator::Equality | oxc_syntax::operator::BinaryOperator::StrictEquality
+            ) =>
+        {
             let subject = if e.right.get_inner_expression().is_null_or_undefined() {
                 &e.left
             } else if e.left.get_inner_expression().is_null_or_undefined() {
                 &e.right
-            } else if let Some(operand) = typeof_operand(&e.left, &e.right).or_else(|| typeof_operand(&e.right, &e.left)) {
-                operand
             } else {
                 return false;
             };
             is_nullable(cx, subject)
+        }
+        Expression::BinaryExpression(e)
+            if matches!(
+                e.operator,
+                oxc_syntax::operator::BinaryOperator::Inequality | oxc_syntax::operator::BinaryOperator::StrictInequality
+            ) =>
+        {
+            let Some(operand) = typeof_operand(&e.left, &e.right).or_else(|| typeof_operand(&e.right, &e.left)) else {
+                return false;
+            };
+            is_nullable(cx, operand)
         }
         _ => false,
     }
@@ -219,6 +237,22 @@ fn documented_absence(cx: &Cx, node: NodeId, exit: &Statement) -> bool {
             TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "Promise") => {
                 r.type_arguments.as_ref().is_some_and(|a| a.params.iter().any(admits))
             }
+            TSType::TSTypeReference(r)
+                if matches!(
+                    &r.type_name,
+                    TSTypeName::IdentifierReference(n) if matches!(n.name.as_str(), "ReactNode" | "ReactElement")
+                ) =>
+            {
+                true
+            }
+            TSType::TSTypeReference(r)
+                if matches!(
+                    &r.type_name,
+                    TSTypeName::QualifiedName(q) if matches!(q.right.name.as_str(), "ReactNode" | "ReactElement" | "Element")
+                ) =>
+            {
+                true
+            }
             other => admits_missing(other),
         }
     }
@@ -261,6 +295,93 @@ fn commented(cx: &Cx, statement: &IfStatement) -> bool {
             && text[c.span.end as usize..statement.span.start as usize].trim().is_empty();
         inside || before
     })
+}
+
+/// React/UI/event-handler `void` early returns (`if (!entry) return`, `if (!ref.current) return`,
+/// `if (x === undefined) return` in React/JSX or void UI handlers) are normal no-op guards.
+fn is_ui_or_ref_void_guard(cx: &Cx, node: NodeId, statement: &IfStatement) -> bool {
+    if tests_ref_current(&statement.test) {
+        return true;
+    }
+    let bare_return = is_bare_void_return(&statement.consequent);
+    if !bare_return {
+        return false;
+    }
+    if cx.has_jsx() {
+        return true;
+    }
+    if let Some(function) = cx.enclosing_function(node) {
+        // Function-level JSDoc/comment explaining the no-op contract.
+        if function_has_comment(cx, function) {
+            return true;
+        }
+        // UI/event handler naming convention.
+        if cx.function_name(function).is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("on")
+                || lower.starts_with("handle")
+                || matches!(
+                    lower.as_str(),
+                    "pick" | "select" | "upload" | "place" | "focus" | "blur" | "toggle" | "open" | "close" | "show" | "hide"
+                )
+        }) {
+            return true;
+        }
+        // Explicitly nullable bare parameter (`x: T | null` / `x: T | undefined`, e.g. `if (!entry) return`
+        // or `if (x === undefined) return`) in a void function with no return value.
+        if returns_void_only(cx, function) && tests_only_bare_nullable_params(cx, &statement.test) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_bare_void_return(statement: &Statement) -> bool {
+    match statement {
+        Statement::BlockStatement(b) => matches!(b.body.as_slice(), [only] if is_bare_void_return(only)),
+        Statement::ReturnStatement(r) => r.argument.is_none(),
+        _ => false,
+    }
+}
+
+fn tests_ref_current(test: &Expression) -> bool {
+    match test.get_inner_expression() {
+        Expression::UnaryExpression(u) => tests_ref_current(&u.argument),
+        Expression::LogicalExpression(l) => tests_ref_current(&l.left) || tests_ref_current(&l.right),
+        Expression::BinaryExpression(b) => tests_ref_current(&b.left) || tests_ref_current(&b.right),
+        Expression::StaticMemberExpression(m) => m.property.name == "current",
+        _ => false,
+    }
+}
+
+fn returns_void_only(cx: &Cx, function: NodeId) -> bool {
+    let span = cx.semantic.nodes().kind(function).span();
+    !cx.in_span(span)
+        .any(|n| matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.is_some()) && cx.enclosing_function(n.id()) == Some(function))
+}
+
+fn tests_only_bare_nullable_params(cx: &Cx, test: &Expression) -> bool {
+    // Only exempt direct parameter guards (`!entry`, `path === undefined`), not property checks (`!config.dsn`).
+    if cx.in_span(test.span()).any(|n| matches!(n.kind(), AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_))) {
+        return false;
+    }
+    let syms = tested_symbols(cx, test);
+    !syms.is_empty() && syms.iter().all(|s| super::is_parameter(cx, *s))
+}
+
+fn function_has_comment(cx: &Cx, function: NodeId) -> bool {
+    let mut start = cx.semantic.nodes().kind(function).span().start;
+    if let (decl_id, AstKind::VariableDeclarator(_)) = cx.parent(function) {
+        let (stmt_id, _) = cx.parent(decl_id);
+        start = cx.semantic.nodes().kind(stmt_id).span().start;
+    }
+    let text = cx.text();
+    let line_start = text[..start as usize].rfind('\n').map_or(0, |i| i + 1);
+    let above = text[..line_start.saturating_sub(1)].rfind('\n').map_or(0, |i| i + 1) as u32;
+    cx.semantic
+        .comments()
+        .iter()
+        .any(|c| c.span.end <= start && c.span.end >= above && text[c.span.end as usize..start as usize].trim().is_empty())
 }
 
 /// Inside a parser, a validator or a predicate, rejecting input is the job.

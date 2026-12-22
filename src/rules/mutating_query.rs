@@ -23,8 +23,8 @@ pub static RULE: Rule = Rule {
 };
 
 const QUERY_PREFIXES: &[&str] = &["get", "is", "has", "can", "should", "find", "compute"];
-/// Names that say the query also creates what is missing.
-const CREATING: &[&str] = &["OrCreate", "OrInit", "Ensure", "ensure"];
+/// Names that say the query also creates, sets, or initializes what is missing.
+const CREATING: &[&str] = &["OrCreate", "OrInit", "Ensure", "ensure", "_set", "Set", "Init", "Create", "Update"];
 
 fn is_query(name: &str) -> bool {
     QUERY_PREFIXES.iter().any(|p| name.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase())))
@@ -52,9 +52,12 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
 fn is_benign_query_write_target(text: &str) -> bool {
     let base = text.split(['.', '[']).next().unwrap_or(text).trim();
     let lower = base.to_ascii_lowercase();
+    let full_lower = text.to_ascii_lowercase();
     lower.ends_with("cache")
         || lower.ends_with("memo")
-        || matches!(lower.as_str(), "cache" | "memo" | "visited" | "seen" | "visiting" | "walked" | "stack")
+        || full_lower.contains("cache")
+        || full_lower.contains("memo")
+        || matches!(lower.as_str(), "cache" | "memo" | "visited" | "seen" | "visiting" | "walked" | "stack" | "globalobject" | "push()")
 }
 
 /// The first change the function makes to state it does not own, outside a lazy cache filling
@@ -64,10 +67,11 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
     let facts = &program.files[program.calls.functions[id].0];
     let function = program.function(id);
     let text = program.snapshot.text(&facts.path).map_or("", AsRef::as_ref);
-    if let Some(own) = nonlocal_writes(&program.files, &program.calls, id)
-        .into_iter()
-        .find(|w| !is_benign_query_write_target(&w.text) && !is_epoch_cache_revalidation(text, function.span, w.span))
-    {
+    if let Some(own) = nonlocal_writes(&program.files, &program.calls, id).into_iter().find(|w| {
+        !is_benign_query_write_target(&w.text)
+            && !is_epoch_cache_revalidation(text, function.span, w.span)
+            && !is_lazy_init_write(text, function.span, w.span, &w.text)
+    }) {
         return Some((own.span, format!("`{}`", own.text)));
     }
     let summary = &program.summaries[id];
@@ -79,7 +83,10 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
         .collect();
     let changed = |m: &Mutation| {
         m.span.filter(|s| {
-            m.kind != MutationKind::None && !memo.iter().any(|g| g.contains(*s)) && !is_epoch_cache_revalidation(text, function.span, *s)
+            m.kind != MutationKind::None
+                && !memo.iter().any(|g| g.contains(*s))
+                && !is_epoch_cache_revalidation(text, function.span, *s)
+                && !is_lazy_init_write(text, function.span, *s, "")
         })
     };
     let mut found: Vec<(Span, String)> = Vec::new();
@@ -96,6 +103,32 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
         found.push((span, "`this`".to_string()));
     }
     found.into_iter().min_by_key(|(span, _)| span.start)
+}
+
+/// Idempotent lazy initialization (`x ??= init()`, `x ||= init()`, `if (!x) x = init()`,
+/// `if (x === undefined) { x = init() }`) inside a query.
+fn is_lazy_init_write(text: &str, fn_span: Span, write_span: Span, target: &str) -> bool {
+    let (fn_start, fn_end) = (fn_span.start as usize, fn_span.end as usize);
+    let (w_start, w_end) = (write_span.start as usize, write_span.end as usize);
+    if w_start < fn_start || w_end > fn_end {
+        return false;
+    }
+    let write_src = text.get(w_start..w_end).unwrap_or("");
+    if write_src.contains("??=") || write_src.contains("||=") {
+        return true;
+    }
+    if target.is_empty() {
+        return false;
+    }
+    let line_start = text[fn_start..w_start].rfind('\n').map_or(fn_start, |i| fn_start + i + 1);
+    let prefix = text.get(fn_start..line_start).unwrap_or("");
+    let guard_window = prefix.lines().rev().take(3).collect::<Vec<_>>().join(" ");
+    let compact_guard: String = guard_window.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_target: String = target.chars().filter(|c| !c.is_whitespace()).collect();
+    compact_guard.contains(&format!("if(!{compact_target})"))
+        || compact_guard.contains(&format!("if({compact_target}===undefined)"))
+        || compact_guard.contains(&format!("if({compact_target}==null)"))
+        || compact_guard.contains(&format!("if({compact_target}===null)"))
 }
 
 /// Epoch-stamped cache revalidation (`if (drops !== state.drops) { cache.clear(); drops = state.drops; }`):

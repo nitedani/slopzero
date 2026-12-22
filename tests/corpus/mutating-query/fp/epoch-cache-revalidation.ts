@@ -1,5 +1,4 @@
 const outputs = new Map<string, string>()
-// ^ module-state
 let outputsDrops = 0
 // ^ module-state
 

@@ -50,7 +50,6 @@ pack_rule!(
     "call `super()` once, before the first `this`"
 );
 
-/// Written out rather than with `pack_rule!`: the checker's `inconsistent-return` names the same path.
 pub static MISSING_GETTER_RETURN: Rule = Rule {
     id: "missing-getter-return",
     summary: "A getter with a path that ends without `return`: the property reads as `undefined` there",
@@ -59,7 +58,7 @@ pub static MISSING_GETTER_RETURN: Rule = Rule {
     priority: Priority::P1,
     category: Category::Correctness,
     lane: Lane::Local,
-    shadows: &["inconsistent-return"],
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Pack(super::Pack::Bindings),

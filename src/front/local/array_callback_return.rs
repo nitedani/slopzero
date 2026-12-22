@@ -16,7 +16,7 @@ pub static RULE: Rule = Rule {
     priority: Priority::P1,
     category: Category::Correctness,
     lane: Lane::Local,
-    shadows: &["inconsistent-return"],
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

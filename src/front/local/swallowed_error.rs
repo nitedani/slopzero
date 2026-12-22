@@ -64,10 +64,19 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// `p.catch(() => {}); return p;` attaches an empty handler solely to suppress premature Node
-/// unhandled-rejection warnings while the original promise `p` is still returned or passed to a caller.
+/// `p.catch(() => {}); return p;` or `p.finally(...).catch(() => {}); return p;` attaches an empty
+/// handler solely to suppress premature Node unhandled-rejection warnings while `p` is still observed.
 fn receiver_also_observed(cx: &Cx, receiver: &Expression, catch_span: oxc_span::Span) -> bool {
-    let Expression::Identifier(id) = receiver.get_inner_expression() else { return false };
+    let mut base = receiver.get_inner_expression();
+    while let Expression::CallExpression(c) = base {
+        let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else { break };
+        if m.property.name == "finally" {
+            base = m.object.get_inner_expression();
+        } else {
+            break;
+        }
+    }
+    let Expression::Identifier(id) = base else { return false };
     let Some(sym) = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id()) else { return false };
     let owner = cx.enclosing_function(cx.semantic.scoping().symbol_declaration(sym));
     cx.semantic.scoping().get_resolved_references(sym).any(|r| {
@@ -144,17 +153,31 @@ fn cleans_up_try(cx: &Cx, clause: &CatchClause) -> bool {
         && t.block.body.iter().all(|statement| matches!(statement, Statement::ExpressionStatement(s) if is_cleanup(&s.expression)))
 }
 
-/// A call, awaited or not, whose name starts with a cleanup verb: `ws.close()`, `await reader.cancel()`.
+/// A call, awaited or not, whose name starts with a cleanup verb (`ws.close()`, `await reader.cancel()`)
+/// or a CDP/RPC teardown message (`page.send('Runtime.disable')`, `Page.screencastFrameAck`, `Browser.close`).
 fn is_cleanup(e: &Expression) -> bool {
     let e = match e.get_inner_expression() {
         Expression::AwaitExpression(a) => a.argument.get_inner_expression(),
         other => other,
     };
     match e {
-        Expression::CallExpression(c) => cleanup_callee(&c.callee),
-        Expression::ChainExpression(c) => matches!(&c.expression, ChainElement::CallExpression(c) if cleanup_callee(&c.callee)),
+        Expression::CallExpression(c) => cleanup_callee(&c.callee) || is_cdp_teardown_call(c),
+        Expression::ChainExpression(c) => {
+            matches!(&c.expression, ChainElement::CallExpression(c) if cleanup_callee(&c.callee) || is_cdp_teardown_call(c))
+        }
         _ => false,
     }
+}
+
+fn is_cdp_teardown_call(call: &oxc_ast::ast::CallExpression) -> bool {
+    let Some(Argument::StringLiteral(method)) = call.arguments.first() else { return false };
+    let Some(name) = method.value.as_str() else { return false };
+    matches!(name, "Runtime.disable" | "Runtime.releaseObjectGroup" | "Page.screencastFrameAck" | "Browser.close")
+        || name.ends_with(".disable")
+        || name.ends_with(".close")
+        || name.ends_with(".detach")
+        || name.ends_with(".releaseObjectGroup")
+        || name.ends_with("Ack")
 }
 
 fn cleanup_callee(callee: &Expression) -> bool {
@@ -170,7 +193,11 @@ fn catch_message(cx: &Cx, clause: &CatchClause) -> Option<String> {
         Some(BindingPattern::BindingIdentifier(id)) => Some(id),
         Some(_) => return None,
     };
-    if rethrows(cx, clause) || probe_fallback(cx, clause) || binding.is_none() && expected_failure(clause, cx) {
+    if rethrows(cx, clause)
+        || probe_fallback(cx, clause)
+        || clause.body.body.last().is_some_and(returns_error)
+        || binding.is_none() && expected_failure(clause, cx)
+    {
         return None;
     }
     if !leaves_without_using(cx, clause, binding.and_then(|b| b.symbol_id.get())) {
@@ -218,7 +245,24 @@ fn leaves_without_using(cx: &Cx, clause: &CatchClause, error: Option<oxc_semanti
                     throws = true;
                     break;
                 }
-                InstructionKind::Return(_) | InstructionKind::ImplicitReturn | InstructionKind::Break(_) | InstructionKind::Continue(_) => {
+                InstructionKind::Return(_) => {
+                    // When the catch handles `err` on another path, an early-return of a fallback
+                    // value (e.g. `if (job) return state; return set({ error: errorMessage(err) })`)
+                    // or a structured failure (`{ ok: false, ... }`) is intentional, not a swallow.
+                    let is_structured_or_fallback = instruction.node_id.is_some_and(|id| {
+                        let AstKind::ReturnStatement(r) = nodes.kind(id) else { return false };
+                        let returns_structured = r.argument.as_ref().is_some_and(|a| is_error_object(a));
+                        let fallback_while_err_used =
+                            !uses.is_empty() && r.argument.as_ref().is_some_and(|a| !a.get_inner_expression().is_null_or_undefined());
+                        returns_structured || fallback_while_err_used
+                    });
+                    if is_structured_or_fallback {
+                        throws = true;
+                        break;
+                    }
+                    return true;
+                }
+                InstructionKind::ImplicitReturn | InstructionKind::Break(_) | InstructionKind::Continue(_) => {
                     return true;
                 }
                 _ => {}
@@ -311,23 +355,30 @@ fn expected_failure(clause: &CatchClause, cx: &Cx) -> bool {
             if matches!(t.block.body.as_slice(), [statement] if parses(statement)))
 }
 
-/// `try { return JSON.parse(text) } catch { return undefined }`: a probe of one call that has no other
-/// way to say "nothing there", answered with an absent value.
+/// `try { ... readFile/stat/git/JSON.parse ... } catch { return undefined / null / false / [] / {} / DEFAULT }`:
+/// a short probe that has no other way to say "nothing there", answered with an explicit fallback.
 fn probe_fallback(cx: &Cx, clause: &CatchClause) -> bool {
     let AstKind::TryStatement(t) = cx.parent(clause.node_id.get()).1 else { return false };
-    let [single] = t.block.body.as_slice() else { return false };
+    if t.block.body.is_empty() || t.block.body.len() > 3 {
+        return false;
+    }
     let [Statement::ReturnStatement(r)] = clause.body.body.as_slice() else { return false };
-    let absent = match r.argument.as_ref().map(Expression::get_inner_expression) {
-        None => true,
+    let fallback = match r.argument.as_ref().map(Expression::get_inner_expression) {
+        None => t.block.body.len() == 1,
         Some(Expression::NullLiteral(_)) => true,
         Some(Expression::BooleanLiteral(b)) => !b.value,
-        Some(Expression::Identifier(id)) => id.name == "undefined",
+        Some(Expression::StringLiteral(s)) => s.value.is_empty(),
+        Some(Expression::ArrayExpression(a)) => a.elements.is_empty(),
+        Some(Expression::ObjectExpression(_)) => true,
+        Some(Expression::Identifier(id)) => {
+            id.name == "undefined" || id.name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }
         _ => false,
     };
-    absent && (parses(single) || probes_environment(single))
+    fallback && t.block.body.iter().any(|s| parses(s) || probes_environment(s))
 }
 
-/// Storage and file-system lookups that throw where the environment lacks the thing asked for.
+/// Storage, file-system, and git/process lookups that throw where the environment lacks the thing asked for.
 fn probes_environment(statement: &Statement) -> bool {
     let expression = match statement {
         Statement::ExpressionStatement(s) => Some(&s.expression),
@@ -339,9 +390,10 @@ fn probes_environment(statement: &Statement) -> bool {
         _ => None,
     };
     let mut current = expression.map(Expression::get_inner_expression);
-    // `statSync(path).isDirectory()`: any call along the chain may be the probe.
+    // Unwrap `await`, member chains, and calls (`(await stat(path)).isDirectory()`).
     while let Some(e) = current {
         current = match e {
+            Expression::AwaitExpression(a) => Some(a.argument.get_inner_expression()),
             Expression::CallExpression(c) => {
                 if probe_callee(&c.callee) {
                     return true;
@@ -359,23 +411,44 @@ fn probes_environment(statement: &Statement) -> bool {
 }
 
 fn probe_callee(callee: &Expression) -> bool {
-    const FS: &[&str] = &["statSync", "lstatSync", "accessSync", "realpathSync", "readlinkSync"];
+    const PROBES: &[&str] = &[
+        "stat",
+        "statSync",
+        "lstat",
+        "lstatSync",
+        "access",
+        "accessSync",
+        "realpath",
+        "realpathSync",
+        "readlink",
+        "readlinkSync",
+        "readdir",
+        "readdirSync",
+        "readFile",
+        "readFileSync",
+        "execFile",
+        "execFileSync",
+        "execSync",
+        "git",
+        "gh",
+    ];
     match callee.get_inner_expression() {
-        Expression::Identifier(id) => FS.contains(&id.name.as_str()),
+        Expression::Identifier(id) => PROBES.contains(&id.name.as_str()),
         Expression::StaticMemberExpression(m) => match m.object.get_inner_expression() {
             Expression::Identifier(object) if matches!(object.name.as_str(), "localStorage" | "sessionStorage") => {
                 matches!(m.property.name.as_str(), "getItem" | "setItem" | "removeItem")
             }
-            Expression::Identifier(object) if matches!(object.name.as_str(), "fs" | "fsp") => FS.contains(&m.property.name.as_str()),
-            _ => false,
+            Expression::Identifier(object) if matches!(object.name.as_str(), "fs" | "fsp" | "promises" | "process") => {
+                PROBES.contains(&m.property.name.as_str()) || (object.name == "process" && m.property.name == "kill")
+            }
+            _ => PROBES.contains(&m.property.name.as_str()),
         },
         _ => false,
     }
 }
 
-fn returns_error(statement: &Statement) -> bool {
-    let Statement::ReturnStatement(r) = statement else { return false };
-    let Some(Expression::ObjectExpression(o)) = r.argument.as_ref().map(Expression::get_inner_expression) else { return false };
+fn is_error_object(expr: &Expression) -> bool {
+    let Expression::ObjectExpression(o) = expr.get_inner_expression() else { return false };
     o.properties.iter().any(|p| {
         let ObjectPropertyKind::ObjectProperty(p) = p else { return false };
         match super::key_name(&p.key) {
@@ -386,6 +459,11 @@ fn returns_error(statement: &Statement) -> bool {
             _ => false,
         }
     })
+}
+
+fn returns_error(statement: &Statement) -> bool {
+    let Statement::ReturnStatement(r) = statement else { return false };
+    r.argument.as_ref().is_some_and(is_error_object)
 }
 
 fn parses(statement: &Statement) -> bool {

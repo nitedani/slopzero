@@ -43,6 +43,34 @@ pub fn forwards(program: &Program, id: FunctionId) -> Option<FunctionId> {
         && !function.used_as_value
         && !(program.roots.contains(&file) && !function.exported_as.is_empty())
         && callee.params.len() == function.params.len()
-        && function.params.iter().zip(&callee.params).all(|(own, theirs)| own.annotation.is_none() || own.annotation == theirs.annotation);
+        && function
+            .params
+            .iter()
+            .zip(&callee.params)
+            .all(|(own, theirs)| (own.annotation.is_none() || own.annotation == theirs.annotation) && own.default == theirs.default)
+        && !specializes_types_or_asserts(program, file, function);
     eligible.then_some(target)
+}
+
+/// Exempt wrappers supplying explicit generic type arguments (`rpcClient<typeof import(...)>(host)`),
+/// non-null assertions (`parseInterval(text)!`), or `as` casts on the forwarded call.
+fn specializes_types_or_asserts(program: &Program, file: usize, function: &crate::model::Function) -> bool {
+    let Some(text) = program.snapshot.text(&program.files[file].path) else { return false };
+    let Some(slice) = text.get(function.span.start as usize..function.span.end as usize) else { return false };
+    let Some(call) = function.calls.first() else { return false };
+    let Some(call_text) = text.get(call.span.start as usize..call.span.end as usize) else { return false };
+    // Explicit generic type arguments on the forwarded call (`callee<T>(...)`).
+    if let Some(open_paren) = call_text.find('(') {
+        let before_paren = &call_text[..open_paren];
+        if before_paren.contains('<') && before_paren.contains('>') {
+            return true;
+        }
+    }
+    // Non-null assertion or cast wrapping the forwarded call (`callee(x)!` or `callee(x) as T`).
+    let after_call = text.get(call.span.end as usize..function.span.end as usize).unwrap_or("").trim_start();
+    if after_call.starts_with('!') || after_call.starts_with("as ") {
+        return true;
+    }
+    let _ = slice;
+    false
 }

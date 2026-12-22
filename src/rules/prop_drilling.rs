@@ -1,12 +1,12 @@
 use super::{Category, Lane, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::Finding;
-use crate::model::{BodyShape, FunctionId, Program};
+use crate::model::{BodyShape, FileKind, FunctionId, Program};
 use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "prop-drilling",
-    summary: "A value passed unchanged through four or more functions, over two or more files, before one reads it",
-    help: "let the function that reads the value get it where it lives, or pass the object that owns it",
+    summary: "A prop passed unchanged through four or more React/JSX components, over two or more files, before one reads it",
+    help: "let the component that reads the value get it from context or where it lives",
     profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
@@ -63,9 +63,18 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             }
             let forwarders = &chain[..chain.len() - 1];
             let files: BTreeSet<usize> = chain.iter().map(|(f, _)| program.calls.functions[*f].0).collect();
+            let all_source = files.iter().all(|f| program.files[*f].kind == FileKind::Source);
+            let is_react_component = |f: FunctionId| {
+                let file = program.calls.functions[f].0;
+                let path = program.files[file].path.as_str();
+                let is_jsx_file = path.ends_with(".tsx") || path.ends_with(".jsx");
+                !program.demand.renders[f].is_empty()
+                    || (is_jsx_file && program.function(f).name.as_deref().is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase())))
+            };
+            let is_component_chain = chain.iter().all(|(f, _)| is_react_component(*f));
             let plumbing =
                 forwarders.iter().all(|(f, _)| matches!(program.function(*f).body, BodyShape::Forward { args_verbatim: true, .. }));
-            if forwarders.len() < HOPS || files.len() < 2 || plumbing {
+            if !all_source || !is_component_chain || forwarders.len() < HOPS || files.len() < 2 || plumbing {
                 continue;
             }
             let (end, _) = chain[chain.len() - 1];

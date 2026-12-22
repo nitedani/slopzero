@@ -1,4 +1,4 @@
-export function connect(url: string, opts: { retries?: number } = {}): string {
+export function connect(url: string, config: { retries?: number } = { retries: 3 }): string {
 // ^ dead-default
-  return `${url}?retries=${opts.retries ?? 3}`
+  return `${url}?retries=${config.retries ?? 3}`
 }
