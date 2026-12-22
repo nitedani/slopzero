@@ -27,7 +27,7 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
             let at = nodes.kind(reference.node_id()).span();
             reference.is_write() && declaration.end <= at.start && at.end <= r.span.start
         };
-        if scoping.get_resolved_references(symbol).any(|reference| written(reference) && owner(reference.node_id()) != owner(declared)) {
+        if scoping.get_resolved_references(symbol).any(|reference| reference.is_write() && owner(reference.node_id()) != owner(declared)) {
             return true;
         }
         if let AstKind::VariableDeclarator(d) = nodes.kind(declared)
@@ -54,7 +54,12 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
         }
         if let AstKind::LogicalExpression(logical) = nodes.parent_kind(node)
             && logical.operator == LogicalOperator::And
-            && logical.right.get_inner_expression().span() == r.span
+            && match logical.right.get_inner_expression() {
+                Expression::BinaryExpression(b) if matches!(b.operator, BinaryOperator::StrictInequality | BinaryOperator::Inequality) => {
+                    b.left.get_inner_expression().span() == r.span && matches!(b.right.get_inner_expression(), Expression::NullLiteral(_))
+                }
+                right => right.span() == r.span,
+            }
             && let Expression::BinaryExpression(test) = logical.left.get_inner_expression()
             && matches!(test.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality)
             && let Expression::StringLiteral(kind) = test.right.get_inner_expression()

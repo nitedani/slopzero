@@ -189,17 +189,6 @@ type_rule!(
 );
 
 type_rule!(
-    INCONSISTENT_RETURN,
-    "inconsistent-return",
-    ["consistent-return"],
-    P2,
-    Correctness,
-    Local,
-    "A function that returns a value on some paths and nothing on others",
-    "return a value on every path, or say `undefined` explicitly"
-);
-
-type_rule!(
     INDEX_MEMBERSHIP,
     "index-membership",
     ["prefer-includes"],
@@ -590,17 +579,6 @@ type_rule!(
 );
 
 type_rule!(
-    UNSORTED_ARRAY_SORT,
-    "unsorted-array-sort",
-    ["require-array-sort-compare"],
-    P2,
-    Correctness,
-    Local,
-    "`.sort()` without a comparator on an array that is not of strings, which sorts numbers as text",
-    "pass a comparator such as `(a, b) => a - b`"
-);
-
-type_rule!(
     USELESS_DEFAULT_ASSIGNMENT,
     "useless-default-assignment",
     ["no-useless-default-assignment"],
@@ -632,13 +610,21 @@ static NEED_ANNOTATIONS: [&Rule; 6] =
     [&IMPLIED_EVAL, &UNSAFE_ANY_LEAK, &UNSAFE_ARGUMENT, &UNCHECKED_REJECTION_PARAMETER, &OBJECT_TO_STRING, &NULLISH_DEFAULT_OPPORTUNITY];
 
 /// The rules a missing type misleads: the checker reads it as `any`, which these take at face value.
-static NEED_EVERY_TYPE: [&Rule; 6] = [
+static NEED_EVERY_TYPE: [&Rule; 14] = [
     &DUPLICATE_TYPE_CONSTITUENT,
     &IMPLIED_EVAL,
+    &NON_INSTANCE_ASSIGNMENT,
+    &NULLISH_DEFAULT_OPPORTUNITY,
     &OBJECT_TO_STRING,
     &REDUNDANT_TYPE_CONSTITUENT,
+    &REJECT_NON_ERROR,
     &UNCHECKED_REJECTION_PARAMETER,
+    &UNNECESSARY_TYPE_ASSERTION,
     &UNNECESSARY_TYPE_CONVERSION,
+    &UNSAFE_ANY_LEAK,
+    &UNSAFE_ARGUMENT,
+    &UNSAFE_TEMPLATE_VALUE,
+    &UNSAFE_TYPE_ASSERTION,
 ];
 
 /// Prepare type-aware rules before opening a project. Only owned diagnostic
@@ -690,8 +676,27 @@ impl Checks {
             files.clear();
         }
         let root = root(program);
-        let contracts =
+        let mut contracts: BTreeMap<_, _> =
             program.files.iter().enumerate().map(|(id, f)| (format!("{root}/{}", f.path), FileContracts::collect(program, id))).collect();
+        for (&(file, index), classes) in &program.implementers {
+            let facts = &program.files[file];
+            let mut methods = BTreeSet::new();
+            for &(source, class) in classes {
+                let implementation = &program.files[source];
+                let free = &contracts[&format!("{root}/{}", implementation.path)].receiver_free;
+                for f in &implementation.functions {
+                    if f.class.as_ref() == Some(&implementation.types[class].name)
+                        && !free.contains(&f.span.end)
+                        && let Some(name) = &f.name
+                    {
+                        methods.insert(name.clone());
+                    }
+                }
+            }
+            if let Some(contract) = contracts.get_mut(&format!("{root}/{}", facts.path)) {
+                contract.receiver_methods.insert(facts.types[index].name.clone(), methods);
+            }
+        }
         Self { files, configs, saved: Vec::new(), contracts }
     }
 
@@ -907,6 +912,9 @@ fn options(tsrs: &str) -> Value {
         // `[...text]` splits a string into code points on purpose.
         "no-misused-spread" => Value::Object(JsonMap::from_iter([("allow".into(), Value::Array(vec![Value::String("string".into())]))])),
         "switch-exhaustiveness-check" => flags(&[("considerDefaultExhaustiveForUnions", true)]),
+        "prefer-string-starts-ends-with" => {
+            Value::Object(JsonMap::from_iter([("allowSingleElementEquality".into(), Value::String("always".into()))]))
+        }
         "prefer-nullish-coalescing" => Value::Object(JsonMap::from_iter([
             ("ignoreConditionalTests".into(), Value::Bool(true)),
             ("ignoreMixedLogicalExpressions".into(), Value::Bool(true)),
@@ -1018,7 +1026,6 @@ enum FileWork<'a> {
 fn needs_program(rule: &'static Rule) -> bool {
     std::ptr::eq(rule, &FILTER_FIRST)
         || std::ptr::eq(rule, &UNNECESSARY_CONDITION)
-        || std::ptr::eq(rule, &INCONSISTENT_RETURN)
         || std::ptr::eq(rule, &UNSAFE_ANY_LEAK)
         || std::ptr::eq(rule, &UNSAFE_TYPE_ASSERTION)
         || std::ptr::eq(rule, &FLOATING_PROMISE)
@@ -1057,28 +1064,44 @@ fn filter_tsrs_with_checker(context: &mut RuleContext, visited: P<Node>, start: 
                     let source = utils::get_constrained_type_at_location(checker, expr);
                     recovery_type(checker, source)
                         || source.flags().intersects(TypeFlags::Any)
-                            && (missing_context(checker, expr) || stdlib_object_collection_any(project, checker, expr))
+                            && (origin_is_error(checker, expr, &mut std::collections::HashSet::new())
+                                || stdlib_object_collection_any(project, checker, expr))
                         || (context.rule_name == "no-unsafe-assignment"
                             && site.kind() == Kind::JsxAttribute
                             && checker.get_jsx_intrinsic_tag_names_at(site).is_empty())
                         || (context.rule_name == "no-unsafe-type-assertion"
                             && (is_error(checker.get_type_at_location(site))
+                                || conventional_cast(project, checker, site)
                                 || guarded_unknown_record_cast(checker, site, source, bindings)))
                 }
-                "consistent-return" => consistent_returns(checker, visited, &frame.message.id),
                 "require-await" => async_contract(checker, visited),
                 "no-unnecessary-condition" => {
                     let subject = node();
                     inside_runtime_assert(checker, subject)
+                        || exhaustive_test(checker, subject)
                         || checks_json_stringify_undefined(project, checker, subject)
                         || platform_check(project, checker, subject)
                 }
                 "no-misused-promises" => frame.message.id == "conditional" && fluent_thenable(checker, node()),
-                "no-meaningless-void-operator" => observable_read(project, checker, visited),
-                "prefer-optional-chain" => requires_boolean(checker, node()),
-                "require-array-sort-compare" => string_sort(project, checker, visited),
-                "no-unnecessary-type-assertion" => needed_assertion(checker, visited, checks, file),
-                "unbound-method" => receiver_independent(checker, node(), checks),
+                "no-meaningless-void-operator" => {
+                    non_paren_parent(visited).is_some_and(tsrs_ast::is_arrow_function) || observable_read(project, checker, visited)
+                }
+                "prefer-includes" => visited.kind() != Kind::BinaryExpression,
+                "prefer-readonly" => ancestors(tsrs_astnav::get_token_at_position(file, range.pos))
+                    .find(|n| n.kind() == Kind::PropertyDeclaration)
+                    .and_then(|n| n.initializer())
+                    .is_some_and(|n| tsrs_ast::is_arrow_function(tsrs_ast::skip_parentheses(n))),
+                "no-unnecessary-type-parameters" => meaningful_parameter(checker, visited, node()),
+                "no-redundant-type-constituents" => partially_covered_alias(checker, visited, node()),
+                "no-unnecessary-type-arguments" => intentional_arguments(project, checker, visited),
+                "no-unnecessary-type-conversion" => tty_conversion(visited),
+                "no-unnecessary-boolean-literal-compare" => uncertain_boolean(project, checker, visited),
+                "prefer-nullish-coalescing" => inside_runtime_assert(checker, node()) || requires_boolean(checker, node()),
+                "prefer-optional-chain" => {
+                    requires_boolean(checker, node()) || inside_runtime_assert(checker, node()) || explicit_guard(node())
+                }
+                "no-unnecessary-type-assertion" => needed_assertion(project, checker, visited),
+                "unbound-method" => receiver_independent(project, checker, node(), checks),
                 "no-deprecated" => checks.internal_api(checker, file, node()),
                 "no-misused-spread" => frame.message.id == "noStringSpread" && excluded_by_includes(project, checker, node()),
                 "prefer-promise-reject-errors" => {
@@ -1143,6 +1166,9 @@ fn recovery_type(checker: &mut Checker, ty: P<Type>) -> bool {
     if is_error(ty) {
         return true;
     }
+    if ty.is_union() || ty.is_intersection() {
+        return ty.types().iter().any(|&arm| is_error(arm));
+    }
     if !reference(ty) {
         return false;
     }
@@ -1200,36 +1226,89 @@ fn stdlib_object_collection_any(project: &tsrs_compiler::Program, checker: &mut 
     false
 }
 
-/// A missing callback signature gives its unannotated parameters ordinary
-/// implicit any. Follow only the receiver of the offending operation back to
-/// that signature. An explicit any or a known call returning any stays visible.
-fn missing_context(checker: &mut Checker, expr: P<Node>) -> bool {
-    let mut root = tsrs_ast::skip_parentheses(expr);
-    while tsrs_ast::is_access_expression(root) || tsrs_ast::is_call_expression(root) {
-        root = tsrs_ast::skip_parentheses(root.expression().unwrap());
-    }
-    if matches!(root.kind(), Kind::JsxElement | Kind::JsxSelfClosingElement | Kind::JsxFragment) {
-        return checker.get_jsx_intrinsic_tag_names_at(root).is_empty();
-    }
-    if !tsrs_ast::is_identifier(root) {
+/// A missing receiver often leaves a plain any on the result. Follow value
+/// producers, stopping at an explicit annotation or an unrelated call argument.
+fn origin_is_error(checker: &mut Checker, expr: P<Node>, seen: &mut std::collections::HashSet<P<Node>>) -> bool {
+    let expr = tsrs_ast::skip_parentheses(expr);
+    if seen.len() >= 128 || !seen.insert(expr) {
         return false;
     }
-    let Some(decl) = checker.get_symbol_at_location_exported(root).and_then(|sym| sym.value_declaration()) else {
-        return false;
-    };
-    if decl.kind() != Kind::Parameter || decl.type_node().is_some() {
-        return false;
+    let ty = checker.get_type_at_location(expr);
+    if recovery_type(checker, ty) {
+        return true;
     }
-    let Some(callback) = decl.parent() else { return false };
-    let Some(owner) = callback.parent() else { return false };
-    match owner.kind() {
-        Kind::CallExpression if owner.arguments().contains(&callback) => {
-            let callee = owner.expression().unwrap();
-            is_error(checker.get_type_at_location(callee))
+    match expr.kind() {
+        Kind::Identifier => {
+            let Some(symbol) = checker.get_symbol_at_location_exported(expr) else { return false };
+            let Some(decl) = checker.skip_alias(symbol).value_declaration() else { return false };
+            if let Some(annotation) = decl.type_node() {
+                return is_error(checker.get_type_from_type_node_exported(annotation));
+            }
+            match decl.kind() {
+                Kind::VariableDeclaration if tsrs_ast::is_var_const(decl) => {
+                    decl.initializer().is_some_and(|n| origin_is_error(checker, n, seen))
+                }
+                Kind::Parameter => missing_context(checker, decl, seen),
+                _ => false,
+            }
         }
-        Kind::JsxExpression => checker.get_jsx_intrinsic_tag_names_at(owner).is_empty(),
+        Kind::PropertyAccessExpression
+        | Kind::ElementAccessExpression
+        | Kind::CallExpression
+        | Kind::NewExpression
+        | Kind::AwaitExpression
+        | Kind::NonNullExpression
+        | Kind::SpreadElement
+        | Kind::SpreadAssignment => expr.expression().is_some_and(|n| origin_is_error(checker, n, seen)),
+        Kind::ObjectLiteralExpression | Kind::ArrayLiteralExpression => expr.for_each_child(&mut |n| {
+            matches!(n.kind(), Kind::SpreadAssignment | Kind::SpreadElement)
+                && n.expression().is_some_and(|e| origin_is_error(checker, e, seen))
+        }),
+        Kind::ConditionalExpression => {
+            let branch = expr.as_conditional_expression();
+            origin_is_error(checker, branch.when_true, seen) || origin_is_error(checker, branch.when_false, seen)
+        }
+        Kind::BinaryExpression => {
+            let bin = expr.as_binary_expression();
+            origin_is_error(checker, bin.left, seen) || origin_is_error(checker, bin.right(), seen)
+        }
+        Kind::JsxElement | Kind::JsxSelfClosingElement | Kind::JsxFragment => checker.get_jsx_intrinsic_tag_names_at(expr).is_empty(),
         _ => false,
     }
+}
+
+/// Context can reach an unannotated parameter through a returned function,
+/// an object literal method or several nested callback arguments.
+fn missing_context(checker: &mut Checker, parameter: P<Node>, seen: &mut std::collections::HashSet<P<Node>>) -> bool {
+    let Some(callback) = parameter.parent() else { return false };
+    for node in ancestors(callback) {
+        let Some(owner) = node.parent() else { break };
+        match owner.kind() {
+            Kind::CallExpression | Kind::NewExpression if owner.arguments().contains(&node) => {
+                if owner.expression().is_some_and(|e| origin_is_error(checker, e, seen)) {
+                    return true;
+                }
+            }
+            Kind::JsxExpression => return checker.get_jsx_intrinsic_tag_names_at(owner).is_empty(),
+            Kind::VariableDeclaration | Kind::PropertyDeclaration | Kind::AsExpression | Kind::SatisfiesExpression => {
+                return owner.type_node().is_some_and(|t| is_error(checker.get_type_from_type_node_exported(t)));
+            }
+            Kind::ReturnStatement
+            | Kind::Block
+            | Kind::ObjectLiteralExpression
+            | Kind::PropertyAssignment
+            | Kind::ParenthesizedExpression
+            | Kind::ConditionalExpression
+            | Kind::ArrayLiteralExpression => {}
+            _ if tsrs_ast::is_function_like(owner) => {
+                if let Some(t) = owner.type_node() {
+                    return is_error(checker.get_type_from_type_node_exported(t));
+                }
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 /// Join compiler reads to Oxc declarations by byte position. Build this only in
@@ -1267,6 +1346,81 @@ impl Bindings {
         });
         reads.get(&tsrs_lint::rule::trim_node_range(file, value).pos).is_some_and(|&end| name.end().source_offset() == Some(end))
     }
+}
+
+fn conventional_cast(project: &tsrs_compiler::Program, checker: &mut Checker, site: P<Node>) -> bool {
+    if !tsrs_ast::is_assertion_expression(site) {
+        return false;
+    }
+    let expr = tsrs_ast::skip_parentheses(site.expression().unwrap());
+    let target = checker.get_type_at_location(site);
+    if tsrs_ast::is_identifier(expr)
+        && target.symbol().is_some_and(|s| {
+            s.name() == "ErrnoException"
+                && s.declarations()
+                    .iter()
+                    .any(|&d| ancestors(d).any(|n| n.kind() == Kind::ModuleDeclaration && n.name().is_some_and(|n| n.text() == "NodeJS")))
+        })
+    {
+        return checker
+            .get_symbol_at_location_exported(expr)
+            .and_then(|s| s.value_declaration())
+            .and_then(|d| d.parent())
+            .is_some_and(|p| p.kind() == Kind::CatchClause);
+    }
+    let call = tsrs_ast::is_call_expression(expr);
+    let member = if call { expr.expression().unwrap() } else { expr };
+    if member.kind() != Kind::PropertyAccessExpression || !builtin(project, checker, member) {
+        return false;
+    }
+    let name = member.name().unwrap().text();
+    if call
+        && matches!(name, "keys" | "entries")
+        && checker.is_array_type(target)
+        && member.expression().is_some_and(|e| tsrs_ast::is_identifier(e) && e.text() == "Object")
+        && let Some(&arg) = expr.arguments().first()
+    {
+        let input = utils::get_constrained_type_at_location(checker, arg);
+        if !input.flags().intersects(TypeFlags::Object) {
+            return false;
+        }
+        let [item] = checker.get_type_arguments(target) else {
+            return false;
+        };
+        let (key, value) = if name == "entries" {
+            if !item.is_tuple_type() {
+                return false;
+            }
+            let [key, value] = checker.get_type_arguments(*item) else { return false };
+            (*key, Some(*value))
+        } else {
+            (*item, None)
+        };
+        let accepts = |checker: &mut Checker, k, v| {
+            checker.is_type_assignable_to(k, key) && value.is_none_or(|expected| checker.is_type_assignable_to(v, expected))
+        };
+        if let Some(record) = input.alias()
+            && record.symbol().is_some_and(|s| s.name() == "Record" && utils::is_symbol_from_default_library(project, s))
+            && let [k, v] = record.type_arguments()
+        {
+            return accepts(checker, *k, *v);
+        }
+        let properties = checker.get_properties_of_type(input);
+        return !properties.is_empty()
+            && checker.get_index_infos_of_type(input).is_empty()
+            && properties.iter().all(|&property| {
+                let key = checker.get_string_literal_type_exported(property.name());
+                let value = checker.get_type_of_symbol(property);
+                accepts(checker, key, value)
+            });
+    }
+    if !matches!((call, name), (true, "getElementById" | "querySelector" | "closest") | (false, "target" | "currentTarget")) {
+        return false;
+    }
+    checker.get_non_nullable_type(target).symbol().is_some_and(|s| {
+        let name = s.name();
+        (name == "Element" || name.starts_with("HTML") && name.ends_with("Element")) && utils::is_symbol_from_default_library(project, s)
+    })
 }
 
 /// The type at the reference includes only the narrowing edges that reach this read.
@@ -1472,32 +1626,6 @@ fn return_contracts(checker: &mut Checker, function: P<Node>) -> Vec<P<Type>> {
     contextual_return_contracts(checker, function)
 }
 
-fn void_result(checker: &mut Checker, ty: P<Type>, asynchronous: bool) -> bool {
-    union_type_parts(&ty).iter().all(|&part| {
-        part.flags().intersects(TypeFlags::Void | TypeFlags::Undefined | TypeFlags::Never)
-            || asynchronous && checker.get_promised_type_of_promise(part).is_some_and(|t| void_result(checker, t, false))
-    })
-}
-
-fn consistent_returns(checker: &mut Checker, site: P<Node>, message: &str) -> bool {
-    let Some(function) = ancestors(site).find(|&n| tsrs_ast::is_function_like(n)) else { return false };
-    let Some(body) = function.body() else { return false };
-    if return_contracts(checker, function).into_iter().any(|ty| {
-        void_result(checker, ty, true)
-            || union_type_parts(&ty).iter().any(|part| part.flags().intersects(TypeFlags::Void | TypeFlags::Undefined))
-    }) {
-        return true;
-    }
-    let asynchronous = tsrs_ast::get_function_flags(Some(function)).intersects(tsrs_ast::FunctionFlags::Async);
-    let has_value = tsrs_ast::for_each_return_statement(body, |ret| {
-        ret.expression().is_some_and(|expr| {
-            let ty = checker.get_type_at_location(expr);
-            !void_result(checker, ty, asynchronous)
-        })
-    });
-    !has_value || message == "missingReturn" && terminates(checker, body)
-}
-
 fn terminates(checker: &mut Checker, statement: P<Node>) -> bool {
     match statement.kind() {
         Kind::ReturnStatement | Kind::ThrowStatement => true,
@@ -1619,6 +1747,9 @@ fn inside_runtime_assert(checker: &mut Checker, subject: P<Node>) -> bool {
         }
         let Some(call) = node.parent().filter(|&p| tsrs_ast::is_call_expression(p)) else { continue };
         let Some(index) = call.arguments().iter().position(|&a| a == node) else { return false };
+        if index == 0 && call.expression().is_some_and(|e| tsrs_ast::is_identifier(e) && matches!(e.text(), "assert" | "assertUsage")) {
+            return true;
+        }
         let sig = checker.get_resolved_signature_exported(call);
         return checker.get_return_type_of_signature(sig).flags().intersects(TypeFlags::Never)
             || checker.get_type_predicate_of_signature_exported(sig).is_some_and(|predicate| {
@@ -1628,11 +1759,312 @@ fn inside_runtime_assert(checker: &mut Checker, subject: P<Node>) -> bool {
     false
 }
 
+/// A reaction can create a fresh rejection even on an already resolved promise.
+/// Only accept literal returns and assignments to ordinary mutable bindings.
+fn harmless_reaction(checker: &mut Checker, callback: P<Node>) -> bool {
+    let callback = tsrs_ast::skip_parentheses(callback);
+    let callback = if tsrs_ast::is_identifier(callback) {
+        let Some(decl) = checker.get_symbol_at_location_exported(callback).and_then(|s| checker.skip_alias(s).value_declaration()) else {
+            return false;
+        };
+        if decl.kind() == Kind::VariableDeclaration && tsrs_ast::is_var_const(decl) { decl.initializer().unwrap_or(decl) } else { decl }
+    } else {
+        callback
+    };
+    if !tsrs_ast::is_function_like(callback) {
+        return false;
+    }
+    let Some(body) = callback.body() else { return false };
+    if callback.parameters().iter().any(|p| p.initializer().is_some() || !p.name().is_some_and(tsrs_ast::is_identifier)) {
+        return false;
+    }
+    let mut safe = |expr| {
+        let expr = tsrs_ast::skip_parentheses(expr);
+        if tsrs_ast::is_primitive_literal_value(expr, true) || expr.kind() == Kind::NullKeyword {
+            return true;
+        }
+        if !tsrs_ast::is_assignment_expression(expr, true) {
+            return false;
+        }
+        let bin = expr.as_binary_expression();
+        tsrs_ast::is_identifier(bin.left)
+            && tsrs_ast::is_primitive_literal_value(bin.right(), true)
+            && checker
+                .get_symbol_at_location_exported(bin.left)
+                .and_then(|s| s.value_declaration())
+                .is_some_and(|d| d.kind() == Kind::VariableDeclaration && !tsrs_ast::is_var_const(d))
+    };
+    if body.kind() != Kind::Block {
+        return safe(body);
+    }
+
+    body.statements()
+        .iter()
+        .all(|s| matches!(s.kind(), Kind::ExpressionStatement | Kind::ReturnStatement) && s.expression().is_none_or(&mut safe))
+}
+
+/// A one-argument executor can still throw or adopt a rejecting thenable.
+/// Recognize direct completion and deferred storage of a void resolver.
+fn resolve_only(project: &tsrs_compiler::Program, checker: &mut Checker, expr: P<Node>) -> bool {
+    if expr.kind() != Kind::NewExpression
+        || !expr.expression().is_some_and(|n| tsrs_ast::is_identifier(n) && n.text() == "Promise" && builtin(project, checker, n))
+    {
+        return false;
+    }
+    let [executor] = expr.arguments() else {
+        return false;
+    };
+    if !matches!(executor.kind(), Kind::ArrowFunction | Kind::FunctionExpression) {
+        return false;
+    }
+    let [resolve] = executor.parameters() else {
+        return false;
+    };
+    if resolve.initializer().is_some() {
+        return false;
+    }
+    let Some(name) = resolve.name().filter(|&n| tsrs_ast::is_identifier(n)) else {
+        return false;
+    };
+    let Some(mut action) = executor.body() else {
+        return false;
+    };
+    if action.kind() == Kind::Block {
+        let [stmt] = action.statements() else {
+            return false;
+        };
+        if stmt.kind() != Kind::ExpressionStatement {
+            return false;
+        }
+        action = stmt.expression().unwrap();
+    }
+    let action = tsrs_ast::skip_parentheses(action);
+    let resolver = |n: P<Node>| tsrs_ast::is_identifier(n) && n.text() == name.text();
+    if tsrs_ast::is_call_expression(action) {
+        return action.expression().is_some_and(resolver)
+            && action.arguments().iter().all(|&a| tsrs_ast::is_primitive_literal_value(a, true));
+    }
+    if !tsrs_ast::is_assignment_expression(action, true) {
+        return false;
+    }
+    let assign = action.as_binary_expression();
+    resolver(assign.right())
+        && expr.type_arguments().first().is_some_and(|t| t.kind() == Kind::VoidKeyword)
+        && (tsrs_ast::is_identifier(assign.left)
+            || assign.left.kind() == Kind::PropertyAccessExpression
+                && assign.left.expression().is_some_and(|n| n.kind() == Kind::ThisKeyword))
+}
+
+fn all_return_values(body: P<Node>, mut check: impl FnMut(P<Node>) -> bool) -> bool {
+    if body.kind() != Kind::Block {
+        return check(body);
+    }
+    let mut found = false;
+    let failed = tsrs_ast::for_each_return_statement(body, |ret| {
+        found = true;
+        !ret.expression().is_some_and(&mut check)
+    });
+    found && !failed
+}
+
+/// A declared return interface can hide the callback implementation. Look at
+/// each object the factory actually returns, including destructured methods.
+fn returned_callback(project: &tsrs_compiler::Program, checker: &mut Checker, callee: P<Node>, depth: usize) -> bool {
+    let (source, name) = if callee.kind() == Kind::PropertyAccessExpression {
+        (callee.expression(), callee.name())
+    } else if tsrs_ast::is_identifier(callee)
+        && let Some(binding) = checker.get_symbol_at_location_exported(callee).and_then(|s| s.value_declaration())
+        && binding.kind() == Kind::BindingElement
+        && binding.initializer().is_none()
+    {
+        (binding.parent().and_then(|p| p.parent()).and_then(|p| p.initializer()), binding.property_name_or_name())
+    } else {
+        return false;
+    };
+    let (Some(source), Some(name)) = (source, name.filter(|&n| tsrs_ast::is_identifier(n))) else {
+        return false;
+    };
+    let source = utils::get_constant_variable_initializer(checker, source).unwrap_or(source);
+    if !tsrs_ast::is_call_expression(source) {
+        return false;
+    }
+    let Some(body) = checker.get_resolved_signature_exported(source).declaration().and_then(|d| d.body()) else {
+        return false;
+    };
+    all_return_values(body, |object| {
+        let ty = checker.get_type_at_location(object);
+        let Some(method) = checker.get_type_of_property_of_type(ty, name.text()) else {
+            return false;
+        };
+        let [signature] = checker.get_signatures_of_type(method, SignatureKind::Call) else {
+            return false;
+        };
+        signature.declaration().is_some_and(|d| settled_function(project, checker, d, depth + 1))
+    })
+}
+
+/// A cached promise can be handed back many times. Every write to the same
+/// private field has to provide the same guarantee as its initializer.
+fn settled_field(project: &tsrs_compiler::Program, checker: &mut Checker, access: P<Node>, depth: usize) -> bool {
+    if !access.expression().is_some_and(|e| e.kind() == Kind::ThisKeyword) {
+        return false;
+    }
+    let Some(symbol) = checker.get_symbol_at_location_exported(access) else {
+        return false;
+    };
+    let Some(field) = symbol.value_declaration() else {
+        return false;
+    };
+    if field.kind() != Kind::PropertyDeclaration || !tsrs_ast::has_syntactic_modifier(field, tsrs_ast::ModifierFlags::Private) {
+        return false;
+    }
+    fn writes(checker: &mut Checker, node: P<Node>, field: P<Node>, values: &mut Vec<P<Node>>) {
+        if tsrs_ast::is_assignment_expression(node, false) {
+            let bin = node.as_binary_expression();
+            if tsrs_ast::is_access_expression(bin.left)
+                && checker.get_symbol_at_location_exported(bin.left).and_then(|s| s.value_declaration()) == Some(field)
+            {
+                values.push(bin.right());
+            }
+        }
+        node.for_each_child(&mut |n| {
+            writes(checker, n, field, values);
+            false
+        });
+    }
+    let mut values = Vec::from_iter(field.initializer());
+    let Some(class) = field.parent() else {
+        return false;
+    };
+    writes(checker, class, field, &mut values);
+    !values.is_empty() && values.into_iter().all(|v| settled_call(project, checker, v, depth + 1))
+}
+
+fn settled_call(project: &tsrs_compiler::Program, checker: &mut Checker, call: P<Node>, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let call = tsrs_ast::skip_parentheses(call);
+    if tsrs_ast::is_identifier(call)
+        && let Some(init) = utils::get_constant_variable_initializer(checker, call)
+    {
+        return settled_call(project, checker, init, depth + 1);
+    }
+    if call.kind() == Kind::PropertyAccessExpression {
+        return settled_field(project, checker, call, depth);
+    }
+    if tsrs_ast::is_logical_or_coalescing_assignment_expression(call) {
+        return settled_call(project, checker, call.as_binary_expression().left, depth + 1);
+    }
+    if !tsrs_ast::is_call_expression(call) {
+        return resolve_only(project, checker, call);
+    }
+    let callee = call.expression().unwrap();
+    if callee.kind() == Kind::PropertyAccessExpression && builtin(project, checker, callee) {
+        let receiver = callee.expression().unwrap();
+        return match callee.name().unwrap().text() {
+            "resolve" => {
+                tsrs_ast::is_identifier(receiver)
+                    && receiver.text() == "Promise"
+                    && call.arguments().iter().all(|&a| tsrs_ast::is_primitive_literal_value(a, true))
+            }
+            "then" if call.arguments().len() == 1 => {
+                settled_call(project, checker, receiver, depth + 1) && harmless_reaction(checker, call.arguments()[0])
+            }
+            "then" if call.arguments().len() == 2 => call.arguments().iter().all(|&a| harmless_reaction(checker, a)),
+            "catch" if call.arguments().len() == 1 => harmless_reaction(checker, call.arguments()[0]),
+            _ => false,
+        };
+    }
+    let Some(function) = checker.get_resolved_signature_exported(call).declaration() else {
+        return false;
+    };
+    if function.body().is_none() {
+        return returned_callback(project, checker, callee, depth);
+    }
+    settled_function(project, checker, function, depth)
+}
+
+fn settled_function(project: &tsrs_compiler::Program, checker: &mut Checker, function: P<Node>, depth: usize) -> bool {
+    let Some(body) = function.body() else {
+        return false;
+    };
+    if !tsrs_ast::has_syntactic_modifier(function, tsrs_ast::ModifierFlags::Async) || body.kind() != Kind::Block {
+        return all_return_values(body, |e| settled_call(project, checker, e, depth + 1));
+    }
+    if body_throws_to_promise(body) {
+        return false;
+    }
+    let mut guarded = false;
+    let unsafe_exit = unhandled_exit(project, checker, body, false, depth, &mut guarded);
+    guarded && !unsafe_exit
+}
+
+/// An await enters its catch, but a returned promise is adopted after the
+/// try has exited. A new rejection from the catch or finally also escapes.
+fn unhandled_exit(
+    project: &tsrs_compiler::Program,
+    checker: &mut Checker,
+    node: P<Node>,
+    caught: bool,
+    depth: usize,
+    guarded: &mut bool,
+) -> bool {
+    if tsrs_ast::is_function_like(node) {
+        return false;
+    }
+    match node.kind() {
+        Kind::TryStatement => {
+            let block = node.as_try_statement();
+            return unhandled_exit(project, checker, block.try_block, caught || block.catch_clause.is_some(), depth, guarded)
+                || block.catch_clause.is_some_and(|c| unhandled_exit(project, checker, c, caught, depth, guarded))
+                || block.finally_block.is_some_and(|f| unhandled_exit(project, checker, f, caught, depth, guarded));
+        }
+        Kind::AwaitExpression => {
+            let awaited = tsrs_ast::skip_parentheses(node.expression().unwrap());
+            if !caught && !settled_call(project, checker, awaited, depth + 1) {
+                return true;
+            }
+            // An unguarded await alone says nothing about other work in this
+            // function. Leave those callers to the flow proof.
+            *guarded |= caught || tsrs_ast::is_new_expression(awaited);
+        }
+        Kind::CallExpression if !caught => {
+            if let Some(decl) = checker.get_resolved_signature_exported(node).declaration()
+                && decl.body().is_some_and(body_throws_to_promise)
+                && !tsrs_ast::has_syntactic_modifier(decl, tsrs_ast::ModifierFlags::Async)
+            {
+                return true;
+            }
+        }
+        Kind::ReturnStatement
+            if let Some(e) = node.expression().map(tsrs_ast::skip_parentheses)
+                && e.kind() != Kind::AwaitExpression =>
+        {
+            let ty = checker.get_type_at_location(e);
+            if ty.flags().intersects(TypeFlags::Any | TypeFlags::Unknown) {
+                return true;
+            }
+            if utils::is_thenable_type(checker, e, ty) {
+                if !settled_call(project, checker, e, depth + 1) {
+                    return true;
+                }
+                *guarded = true;
+            }
+        }
+        _ => {}
+    }
+    node.for_each_child(&mut |n| unhandled_exit(project, checker, n, caught, depth, guarded))
+}
+
 fn returns_existing_promise(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
     let call = match node.kind() {
         Kind::ExpressionStatement => node.expression().map(tsrs_ast::skip_parentheses).unwrap_or(node),
         _ => node,
     };
+    if settled_call(project, checker, call, 0) {
+        return true;
+    }
     if !tsrs_ast::is_call_expression(call) {
         return false;
     }
@@ -1659,6 +2091,24 @@ fn returns_existing_promise(project: &tsrs_compiler::Program, checker: &mut Chec
 
 fn builtin(project: &tsrs_compiler::Program, checker: &mut Checker, expr: P<Node>) -> bool {
     checker.get_symbol_at_location_exported(expr).is_some_and(|s| utils::is_symbol_from_default_library(project, s))
+}
+
+/// Keep the final explicit arm of a discriminated union. A repeated test of an
+/// already excluded literal is still a contradiction.
+fn exhaustive_test(checker: &mut Checker, node: P<Node>) -> bool {
+    if node.kind() != Kind::BinaryExpression
+        || !non_paren_parent(node).is_some_and(|p| matches!(p.kind(), Kind::IfStatement | Kind::ConditionalExpression))
+    {
+        return false;
+    }
+    let test = node.as_binary_expression();
+    if !matches!(test.operator_token.kind(), Kind::EqualsEqualsEqualsToken | Kind::EqualsEqualsToken) {
+        return false;
+    }
+    let current = checker.get_type_at_location(test.left);
+    current.flags().intersects(TypeFlags::Literal)
+        && current == checker.get_type_at_location(test.right())
+        && checker.get_symbol_at_location_exported(test.left).is_some_and(|s| checker.get_type_of_symbol(s).is_union())
 }
 
 fn checks_json_stringify_undefined(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
@@ -1766,6 +2216,108 @@ fn observable_read(project: &tsrs_compiler::Program, checker: &mut Checker, node
     }
 }
 
+fn non_paren_parent(node: P<Node>) -> Option<P<Node>> {
+    ancestors(node).skip(1).find(|n| n.kind() != Kind::ParenthesizedExpression)
+}
+
+fn meaningful_parameter(checker: &mut Checker, owner: P<Node>, parameter: P<Node>) -> bool {
+    let Some(parameter) = ancestors(parameter).find(|p| p.kind() == Kind::TypeParameter) else { return false };
+    let Some(symbol) = parameter.name().and_then(|n| checker.get_symbol_at_location_exported(n)) else { return false };
+    fn references(checker: &mut Checker, node: P<Node>, symbol: P<tsrs_ast::Symbol>) -> bool {
+        tsrs_ast::is_identifier(node) && checker.get_symbol_at_location_exported(node) == Some(symbol)
+            || node.for_each_child(&mut |n| references(checker, n, symbol))
+    }
+    if owner.type_parameters().iter().any(|&other| {
+        if other == parameter {
+            return false;
+        }
+        other.as_type_parameter_declaration().constraint().is_some_and(|c| references(checker, c, symbol))
+            || parameter.as_type_parameter_declaration().constraint().is_some_and(|c| {
+                other.name().and_then(|n| checker.get_symbol_at_location_exported(n)).is_some_and(|s| references(checker, c, s))
+            })
+    }) {
+        return true;
+    }
+    owner.type_node().is_some_and(|t| references(checker, t, symbol))
+        && ancestors(owner)
+            .take_while(|n| n.kind() != Kind::Block)
+            .any(|n| tsrs_ast::has_syntactic_modifier(n, tsrs_ast::ModifierFlags::Export))
+}
+
+/// Removing an alias removes every arm, even if only one literal is covered.
+fn partially_covered_alias(checker: &mut Checker, owner: P<Node>, member: P<Node>) -> bool {
+    let Some(member) = ancestors(member).find(|n| n.parent() == Some(owner)) else {
+        return false;
+    };
+    if owner.kind() != Kind::UnionType || member.kind() != Kind::TypeReference {
+        return false;
+    }
+    let ty = checker.get_type_from_type_node_exported(member);
+    ty.is_union()
+        && ty.types().iter().any(|&part| {
+            !owner.as_union_type_node().types().nodes().iter().any(|&other| {
+                if other == member {
+                    return false;
+                }
+                let target = checker.get_type_from_type_node_exported(other);
+                checker.is_type_assignable_to(part, target)
+            })
+        })
+}
+
+fn intentional_arguments(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
+    if node.kind() == Kind::NewExpression
+        && node
+            .expression()
+            .is_some_and(|e| tsrs_ast::is_identifier(e) && matches!(e.text(), "WeakMap" | "WeakSet") && builtin(project, checker, e))
+    {
+        return true;
+    }
+    node.type_arguments().last().is_some_and(|&arg| {
+        arg.kind() == Kind::ConditionalType || checker.get_type_from_type_node_exported(arg).flags().intersects(TypeFlags::Conditional)
+    })
+}
+
+fn tty_conversion(node: P<Node>) -> bool {
+    let arg = match node.kind() {
+        Kind::CallExpression => node.arguments().first().copied(),
+        Kind::PrefixUnaryExpression => Some(node.as_prefix_unary_expression().operand),
+        _ => None,
+    };
+    arg.map(tsrs_ast::skip_parentheses).is_some_and(|n| n.kind() == Kind::PropertyAccessExpression && n.name().unwrap().text() == "isTTY")
+}
+
+fn uncertain_boolean(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
+    let comparison = node.as_binary_expression();
+    let value = if matches!(comparison.left.kind(), Kind::TrueKeyword | Kind::FalseKeyword) { comparison.right() } else { comparison.left };
+    let value = tsrs_ast::skip_parentheses(value);
+    tsrs_ast::is_optional_chain(value)
+        || union_type_parts(&checker.get_type_at_location(value)).iter().any(|t| !t.flags().intersects(TypeFlags::BooleanLike))
+        || checker.get_symbol_at_location_exported(value).is_some_and(|s| s.flags().intersects(SymbolFlags::Optional))
+        || (tsrs_ast::is_access_expression(value)
+            && (platform_check(project, checker, value)
+                || value.expression().is_some_and(|e| {
+                    tsrs_ast::is_identifier(e) && e.text() == "globalThis"
+                        || checker.get_type_at_location(e).flags().intersects(TypeFlags::Any | TypeFlags::Unknown)
+                })))
+}
+
+fn explicit_guard(expr: P<Node>) -> bool {
+    let expr = tsrs_ast::skip_parentheses(expr);
+    if expr.kind() == Kind::PrefixUnaryExpression {
+        return expr.as_prefix_unary_expression().operator == Kind::ExclamationToken;
+    }
+    if expr.kind() != Kind::BinaryExpression {
+        return false;
+    }
+    let b = expr.as_binary_expression();
+    match b.operator_token.kind() {
+        Kind::AmpersandAmpersandToken | Kind::BarBarToken => explicit_guard(b.left) || explicit_guard(b.right()),
+        Kind::ExclamationEqualsEqualsToken => [b.left, b.right()].iter().any(|&n| tsrs_ast::is_identifier(n) && n.text() == "undefined"),
+        _ => false,
+    }
+}
+
 fn requires_boolean(checker: &mut Checker, expr: P<Node>) -> bool {
     if checker.get_contextual_type_exported(expr, ContextFlags::None).is_some_and(|ty| ty == checker.get_boolean_type()) {
         return true;
@@ -1779,39 +2331,12 @@ fn requires_boolean(checker: &mut Checker, expr: P<Node>) -> bool {
         || return_contracts(checker, function).contains(&checker.get_boolean_type())
 }
 
-fn string_sort(project: &tsrs_compiler::Program, checker: &mut Checker, call: P<Node>) -> bool {
-    let Some(receiver) = call.expression().filter(|&c| tsrs_ast::is_access_expression(c)).and_then(|callee| callee.expression()) else {
-        return false;
-    };
-    let filtered = tsrs_ast::is_call_expression(receiver)
-        && receiver
-            .expression()
-            .is_some_and(|callee| callee.name().is_some_and(|name| name.text() == "filter") && builtin(project, checker, callee))
-        && receiver.arguments().first().is_some_and(|&arg| {
-            checker
-                .get_symbol_at_location_exported(arg)
-                .is_some_and(|s| s.name() == "Boolean" && utils::is_symbol_from_default_library(project, s))
-        });
-    let ty = utils::get_constrained_type_at_location(checker, receiver);
-    let key = checker.get_number_type();
-    union_type_parts(&ty).iter().all(|&part| {
-        checker.get_index_info_of_type_exported(part, key).is_some_and(|index| {
-            union_type_parts(&index.value_type()).iter().all(|&item| {
-                let item = checker.get_base_constraint_of_type(item).unwrap_or(item);
-                item.flags().intersects(TypeFlags::StringLike | TypeFlags::Never)
-                    || filtered && item.flags().intersects(TypeFlags::Nullable)
-            })
-        })
-    })
-}
-
 #[derive(Default)]
 struct FileContracts {
     package: Option<String>,
     public: BTreeSet<String>,
     receiver_free: BTreeSet<u32>,
-    unchecked_index: bool,
-    exact_optional: bool,
+    receiver_methods: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl FileContracts {
@@ -1825,15 +2350,6 @@ impl FileContracts {
             .filter(|(index, _)| program.referrers.get(&(file, *index)).is_some_and(|refs| refs.iter().any(|r| r.interface)))
             .map(|(_, e)| e.name.clone())
             .collect();
-        let config = program
-            .snapshot
-            .configs
-            .options
-            .iter()
-            .filter(|(path, _)| path.file_name() == "tsconfig.json" && facts.path.is_under(crate::workspace::parent(path.as_str())))
-            .max_by_key(|(path, _)| path.as_str().len())
-            .map(|(_, options)| options);
-        let enabled = |name| config.is_some_and(|opts| opts.get(name).as_bool() == Some(true));
         let receiver_free = facts
             .functions
             .iter()
@@ -1851,13 +2367,7 @@ impl FileContracts {
                 (!flow.opaque && !uses).then_some(f.span.end)
             })
             .collect();
-        Self {
-            package,
-            public,
-            receiver_free,
-            unchecked_index: enabled("noUncheckedIndexedAccess"),
-            exact_optional: enabled("exactOptionalPropertyTypes"),
-        }
+        Self { package, public, receiver_free, receiver_methods: BTreeMap::new() }
     }
 }
 
@@ -1891,10 +2401,19 @@ impl Checks {
     }
 }
 
-fn needed_assertion(checker: &mut Checker, node: P<Node>, checks: &Checks, file: P<SourceFile>) -> bool {
+fn needed_assertion(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
     let Some(expr) = node.expression().map(tsrs_ast::skip_parentheses) else { return false };
     if tsrs_ast::is_assertion_expression(node) {
         if tsrs_ast::is_assertion_expression(expr) || node.parent().is_some_and(tsrs_ast::is_assertion_expression) {
+            return true;
+        }
+        if (expr.kind() == Kind::FalseKeyword
+            && node.type_node().is_some_and(|t| t.kind() == Kind::BooleanKeyword)
+            && inside_runtime_assert(checker, node))
+            || non_paren_parent(node).is_some_and(|p| {
+                p.kind() == Kind::Parameter && p.type_node().is_none() && node.type_node().is_some_and(|t| t.kind() == Kind::UnionType)
+            })
+        {
             return true;
         }
         let call = if expr.kind() == Kind::AwaitExpression { expr.expression().unwrap() } else { expr };
@@ -1906,8 +2425,8 @@ fn needed_assertion(checker: &mut Checker, node: P<Node>, checks: &Checks, file:
             return true;
         }
     }
-    let Some(options) = checks.contracts.get(file.file_name()) else { return false };
-    if options.unchecked_index && expr.kind() == Kind::ElementAccessExpression {
+    let options = project.options();
+    if options.no_unchecked_indexed_access.is_true() && expr.kind() == Kind::ElementAccessExpression {
         let object = checker.get_type_at_location(expr.expression().unwrap());
         let key = checker.get_type_at_location(expr.as_element_access_expression().argument_expression);
         if !object.is_tuple_type()
@@ -1916,12 +2435,12 @@ fn needed_assertion(checker: &mut Checker, node: P<Node>, checks: &Checks, file:
             return true;
         }
     }
-    options.exact_optional
+    options.exact_optional_property_types.is_true()
         && checker.get_symbol_at_location_exported(expr).is_some_and(|s| s.flags().intersects(SymbolFlags::Optional))
         && union_type_parts(&checker.get_type_at_location(expr)).iter().any(|t| t.flags().intersects(TypeFlags::Undefined))
 }
 
-fn receiver_independent(checker: &mut Checker, node: P<Node>, checks: &Checks) -> bool {
+fn receiver_independent(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>, checks: &Checks) -> bool {
     let receiver = match node.kind() {
         Kind::PropertyAccessExpression => node.expression(),
         Kind::Identifier => ancestors(node)
@@ -1953,6 +2472,14 @@ fn receiver_independent(checker: &mut Checker, node: P<Node>, checks: &Checks) -
             return true;
         }
         let Some(decl) = symbol.value_declaration() else { return false };
+        if decl.kind() == Kind::MethodSignature && !utils::is_symbol_from_default_library(project, symbol) {
+            let contract = tsrs_ast::get_source_file_of_node(decl).and_then(|f| checks.contracts.get(f.file_name()));
+            let interface = decl.parent().and_then(|p| p.name());
+            return calls
+                .iter()
+                .all(|sig| sig.this_parameter().is_none_or(|p| checker.get_type_of_symbol(p).flags().intersects(TypeFlags::Void)))
+                && !interface.and_then(|i| contract?.receiver_methods.get(i.text())).is_some_and(|m| m.contains(name.text()));
+        }
         if decl.kind() == Kind::PropertySignature {
             return calls.iter().all(|sig| sig.this_parameter().is_none());
         }
@@ -2441,19 +2968,6 @@ fn program_filter_drop(
                 .any(|finding| finding.rule.name() == "double-cast" && (finding.span.start, finding.span.end) == (range.pos, range.end))
         });
     }
-    if std::ptr::eq(rule, &INCONSISTENT_RETURN) && frame.message.id == "missingReturn" {
-        let span = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
-            AstKind::Function(f) => Some(f.span),
-            AstKind::ArrowFunctionExpression(f) => Some(f.span),
-            AstKind::MethodDefinition(m) => Some(m.value.span),
-            AstKind::PropertyDefinition(p) => p.value.as_ref().map(GetSpan::span),
-            _ => None,
-        });
-        return span
-            .and_then(|span| facts.functions.iter().position(|f| f.span.end == span.end))
-            .and_then(|i| facts.flows.get(i)?.as_ref())
-            .is_some_and(|body| !body.opaque && !body.blocks.is_empty() && !crate::flow::query::can_complete(body, 0).falls_off);
-    }
     if std::ptr::eq(rule, &UNBOUND_METHOD) {
         return bound_uses(semantic, node);
     }
@@ -2471,7 +2985,15 @@ fn program_filter_drop(
     };
     if (matches!(nodes.parent_kind(node), AstKind::Program(_))
         || nodes.ancestor_ids(node).all(|id| !matches!(nodes.kind(id), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))))
-        && program.workspace.is_bin(&facts.path)
+        && (program.workspace.is_bin(&facts.path)
+            || facts.path.as_str().split('/').any(|p| matches!(p, "bin" | "scripts" | "examples" | "workflows"))
+            || matches!(
+                facts.path.file_name().split('.').next(),
+                Some("cli" | "entry" | "bootstrap" | "hydrate" | "entry-client" | "entry-server")
+            )
+            || matches!(facts.path.file_name().split('.').next(), Some("main" | "server"))
+                && matches!(call.callee.get_inner_expression(), Expression::Identifier(id)
+                    if matches!(id.name.as_str(),"main"|"start"|"startServer"|"cli"|"hydrate"|"bootstrap")))
         && !program.imports.edges.iter().flatten().flatten().any(|&(target, _)| target == file)
     {
         return true;
@@ -2482,15 +3004,57 @@ fn program_filter_drop(
 fn bound_uses(semantic: &Semantic, node: NodeId) -> bool {
     let nodes = semantic.nodes();
     let scoping = semantic.scoping();
-    let Some(AstKind::StaticMemberExpression(member)) = std::iter::once(node)
-        .chain(nodes.ancestor_ids(node))
-        .map(|id| nodes.kind(id))
-        .find(|k| matches!(k, AstKind::StaticMemberExpression(_)))
+    let Some(access) =
+        std::iter::once(node).chain(nodes.ancestor_ids(node)).find(|&id| matches!(nodes.kind(id), AstKind::StaticMemberExpression(_)))
     else {
         return false;
     };
+    let AstKind::StaticMemberExpression(member) = nodes.kind(access) else {
+        return false;
+    };
+    let tested = |id| {
+        let span = nodes.kind(id).span();
+        match nodes.parent_kind(id) {
+            AstKind::IfStatement(s) => s.test.span() == span,
+            AstKind::ConditionalExpression(s) => s.test.span() == span,
+            AstKind::WhileStatement(s) => s.test.span() == span,
+            AstKind::UnaryExpression(u) => {
+                matches!(u.operator, oxc_syntax::operator::UnaryOperator::LogicalNot | oxc_syntax::operator::UnaryOperator::Typeof)
+            }
+            AstKind::BinaryExpression(b) => b.operator.is_equality(),
+            AstKind::LogicalExpression(l) => l.operator == oxc_syntax::operator::LogicalOperator::And && l.left.span() == span,
+            _ => false,
+        }
+    };
+    if tested(access) {
+        return true;
+    }
     let Expression::Identifier(receiver) = member.object.get_inner_expression() else { return false };
     let Some(origin) = receiver.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    // A descriptor stores the function. Its receiver is the object supplied to call/apply.
+    let descriptor = if let AstKind::VariableDeclarator(d) = nodes.kind(scoping.symbol_declaration(origin))
+        && let Some(Expression::CallExpression(c)) = d.init.as_ref().map(Expression::get_inner_expression)
+        && let Some(m) = c.callee.as_member_expression()
+    {
+        matches!(member.property.name.as_str(), "get" | "set" | "value")
+            && m.static_property_name().is_some_and(|name| name == "getOwnPropertyDescriptor")
+            && matches!(m.object(),Expression::Identifier(object) if matches!(object.name.as_str(),"Object"|"Reflect"))
+    } else {
+        false
+    };
+    let descriptor_call = |id| {
+        let parent = nodes.parent_id(id);
+        let AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
+            return false;
+        };
+        let AstKind::CallExpression(c) = nodes.parent_kind(parent) else {
+            return false;
+        };
+        matches!(m.property.name.as_str(), "call" | "apply") && c.callee.span() == m.span && !c.arguments.is_empty()
+    };
+    if descriptor && descriptor_call(access) {
+        return true;
+    }
     let Some(AstKind::VariableDeclarator(d)) =
         nodes.ancestors(node).map(|n| n.kind()).find(|k| matches!(k, AstKind::VariableDeclarator(_)))
     else {
@@ -2503,13 +3067,11 @@ fn bound_uses(semantic: &Semantic, node: NodeId) -> bool {
     let mut refs = scoping.get_resolved_references(local).peekable();
     refs.peek().is_some()
         && refs.all(|r| {
+            if tested(r.node_id()) || descriptor && descriptor_call(r.node_id()) {
+                return true;
+            }
             let parent = nodes.parent_id(r.node_id());
             match nodes.kind(parent) {
-                AstKind::IfStatement(s) => s.test.span() == nodes.kind(r.node_id()).span(),
-                AstKind::UnaryExpression(u) => {
-                    matches!(u.operator, oxc_syntax::operator::UnaryOperator::LogicalNot | oxc_syntax::operator::UnaryOperator::Typeof)
-                }
-                AstKind::BinaryExpression(b) => b.operator.is_equality(),
                 AstKind::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "bind" | "call" | "apply") => {
                     let AstKind::CallExpression(c) = nodes.parent_kind(parent) else { return false };
                     c.callee.span() == m.span
@@ -2639,8 +3201,9 @@ fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::A
     }
     if function.is_async {
         let Some(cx) = crate::flow::interp::Cx::new(program, &program.summaries, callee) else { return false };
-        let contained = cx.body.blocks.iter().any(|b| b.unwind.is_some())
-            && (!summary.throws.may() || matches!(promises::rejection(program, callee), Rejection::Contained));
+        // An async return can adopt a rejecting value even with no synchronous throw.
+        let contained =
+            cx.body.blocks.iter().any(|b| b.unwind.is_some()) && matches!(promises::rejection(program, callee), Rejection::Contained);
         let constant_settle =
             summary.ret.promise == PromiseFact::Settles && matches!(summary.ret.tag, TyTag::Bool | TyTag::Number | TyTag::String);
         return contained || constant_settle || (!cx.body.opaque && setter_only(&cx));

@@ -7,3 +7,7 @@ export class Counter {
     return this.count
   }
 }
+export class Timer {
+  private reset = () => Date.now()
+  start() { return this.reset() }
+}

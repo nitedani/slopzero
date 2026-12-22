@@ -1,5 +1,6 @@
-export function parse<T>(raw: string): T {
+function parse<T>(raw: string): T {
   // ^ single-use-type-parameter
   return JSON.parse(raw)
   // ^ unsafe-any-leak
 }
+export const value = parse<number>("1")

@@ -45,9 +45,7 @@ export function getTotal(items: number[]) {
 
 export function getShared(key: string) {
   const all = (globalThis.shared = globalThis.shared || {})
-  // ^ unsafe-any-leak unsafe-any-leak
   return all[key]
-  // ^ unsafe-any-leak unsafe-any-leak
 }
 
 export function getSorted(rows: string[]) {

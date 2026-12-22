@@ -10,7 +10,6 @@ export function parsePort(raw: string | undefined) {
 export function trimmed(input: unknown) {
   if (typeof input !== 'string') return
   return input.trim()
-  // ^ inconsistent-return
 }
 export function pick(flag: boolean, run: () => void) {
   if (flag) return
