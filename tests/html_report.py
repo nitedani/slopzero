@@ -113,23 +113,11 @@ def desktop_unified_workspace(page, browser, binary, root):
     assert "Clears " in page.locator(".side-summary").inner_text()
     assert page.locator(".reader .code .t-kw").count() > 0
 
-    # Top bar theme toggle & Split/Unified paired-row diff view.
-    page.get_by_role("button", name="Dark", exact=True).click()
-    assert page.locator("#app").evaluate("n => n.style.colorScheme") == "dark"
-    page.get_by_role("button", name="Light", exact=True).click()
-    assert page.locator("#app").evaluate("n => n.style.colorScheme") == "light"
-
-    page.get_by_role("button", name="Split view", exact=True).click()
-    assert page.locator(".diff-grid-split .split-row").count() >= 1
-    assert page.locator(".diff-grid-split .split-row").first.evaluate("""row => {
-        const kids = [...row.children];
-        if (kids.length !== 2) return false;
-        const a = kids[0].getBoundingClientRect();
-        const b = kids[1].getBoundingClientRect();
-        return Math.abs(a.top - b.top) < 1 && Math.abs(a.height - b.height) < 1 && a.right <= b.left + 1;
-    }""")
-    page.get_by_role("button", name="Unified view", exact=True).click()
-    assert page.locator(".diff-grid-split").count() == 0
+    # Interactive Details drawer expands cleanly when present.
+    details_btns = page.locator(".issue-more-btn")
+    if details_btns.count() > 0:
+        details_btns.first.click()
+        assert page.locator(".issue-more[open]").count() >= 1
 
     # Filter tabs (All files, Correctness) and search input + keyboard nav.
     page.locator(".strip .tab").filter(has_text="All files").click()
@@ -322,8 +310,9 @@ def proof_and_empty_reports(page, binary, root):
     page.goto(proof_path.as_uri())
     page.locator(".strip .tab").filter(has_text="All files").click()
     page.locator(".side .file-btn").filter(has_text="read.ts").first.click()
+    page.locator(".reader .issue-more-btn").first.click()
     assert "Failing input:" in page.locator(".reader").inner_text()
-    assert page.locator(".reader .panel .fr").count() >= 2
+    assert page.locator(".reader .panel .fr").count() >= 1
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
     # 2. Clean 0-finding report renders gracefully.

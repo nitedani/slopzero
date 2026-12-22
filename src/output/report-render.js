@@ -14,6 +14,7 @@ const SVG_NS = document.getElementById('symbol')?.namespaceURI;
 const ATTR_LABEL = 'aria-label';
 const ATTR_CURRENT = 'aria-current';
 const CLS_EMPTY = 'empty-msg';
+const CLS_NOTE = 'reader-note';
 const TOKEN_RE = /(\/\/.*$)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`)|\b(import|export|from|const|let|var|return|if|else|for|while|switch|case|break|continue|function|class|new|async|await|as|try|catch|finally|throw|void|typeof|instanceof|in|of|true|false|null|undefined|any|unknown|never|type|interface|readonly)\b|([A-Za-z_$][\w$]*)(?=\()/g;
 const RGBA_RE = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/;
 const BREAK_OP_RE = /([.(,\/])/g;
@@ -236,51 +237,75 @@ const diffOps = {
 
 const issueOps = {
   buildIssueFrames(f, model) {
-    const out = [];
-    const frames = modelOps.framesForFinding(f, model);
-    for (let i = 0; i < frames.length; i++) {
-      const fr = frames[i];
-      if (frames.length > 1) {
-        out.push(domOps.el('div', 'fr', domOps.el('span', 'fr-label', fr.label), domOps.el('span', 'mono loc push nowrap', fr.loc)));
-      }
-      out.push(domOps.renderCodeBlock(fr.lines, i === frames.length - 1));
-    }
-    return out;
+    return modelOps.framesForFinding(f, model);
   },
   buildIssuePanel(f, patch, ctx, refresh) {
     const { model, state } = ctx;
     const fixed = modelOps.isFindingFixed(f, patch);
-    const copyBtn = domOps.el('button', 'btn btn-sm', state.copiedKey === 'f:' + f.index ? 'Copied' : 'Copy');
+    const copyBtn = domOps.el('button', 'btn btn-sm push', state.copiedKey === 'f:' + f.index ? 'Copied' : 'Copy');
     copyBtn.type = 'button';
     copyBtn.onclick = () => {
       state.copiedKey = 'f:' + f.index;
       domOps.copyAndNotify(textOps.findingText(f), 'Copied finding', refresh);
     };
 
-    const title = textOps.ruleTitle(f.rule, model.ruleMap);
     const head = domOps.el(
       'div',
-      'fr',
-      domOps.el('span', 'fr-label cut fr-title', title),
-      domOps.el('span', 'mono sub cut fr-rule', f.rule),
+      'fr issue-head',
+      domOps.el('span', 'mono issue-rule', f.rule),
       f.span.line > 0 ? domOps.el('span', 'mono loc nowrap', ':' + f.span.line) : null,
       fixed ? domOps.el('span', 'fx', 'Fixed') : null,
-      domOps.el('span', 'sub nowrap', f.priority),
       copyBtn,
     );
-    const panel = domOps.el('section', 'panel', head);
+    const panel = domOps.el('section', 'panel issue-panel', head);
 
     const msg = textOps.capitalize(f.message || '');
     const help = f.help && f.help !== f.message ? textOps.capitalize(f.help) : '';
-    const sep = msg && !/[.!?…]$/.test(msg) ? '. ' : ' ';
-    const bodyText = msg && help && !msg.toLowerCase().includes(help.toLowerCase()) ? msg + sep + help : (help || msg);
-    if (bodyText && bodyText.toLowerCase() !== title.toLowerCase()) {
-      panel.append(domOps.renderInlineText(domOps.el('div', 'issue-msg'), bodyText));
+    const distinctHelp = help && (!msg || !msg.toLowerCase().includes(help.toLowerCase()));
+    if (msg || distinctHelp) {
+      const msgBox = domOps.el('div', 'issue-msg');
+      if (msg) msgBox.append(domOps.renderInlineText(domOps.el('div', 'issue-lead'), msg));
+      if (distinctHelp) msgBox.append(domOps.renderInlineText(domOps.el('div', 'issue-help'), help));
+      panel.append(msgBox);
     }
-    panel.append(...issueOps.buildIssueFrames(f, model));
-    if (f.traceInput) panel.append(domOps.el('div', 'reader-note', 'Failing input: ', domOps.el('code', '', f.traceInput)));
-    if (f.evidence?.reason) panel.append(domOps.renderInlineText(domOps.el('div', 'reader-note'), f.evidence.reason));
-    if (f.also?.length) panel.append(domOps.el('div', 'reader-note', 'Also matched: ', domOps.el('code', '', f.also.map(a => a.rule).join(', '))));
+
+    const frames = issueOps.buildIssueFrames(f, model);
+    if (frames.length) {
+      const primary = frames[frames.length - 1];
+      panel.append(domOps.renderCodeBlock(primary.lines, true));
+    }
+
+    const extraFrames = frames.length > 1 ? frames.slice(0, -1) : [];
+    const ruleSummary = textOps.ruleTitle(f.rule, model.ruleMap);
+    const hasRuleBg = ruleSummary && ruleSummary !== f.rule && ruleSummary.toLowerCase() !== msg.toLowerCase();
+    const detailItems = [];
+    for (const fr of extraFrames) {
+      detailItems.push(
+        domOps.el(
+          'div',
+          'issue-trace-step',
+          domOps.el('div', 'fr issue-trace-head', domOps.el('span', 'fr-label', fr.label), domOps.el('span', 'mono loc push nowrap', fr.loc)),
+          domOps.renderCodeBlock(fr.lines, true),
+        ),
+      );
+    }
+    if (f.traceInput) detailItems.push(domOps.el('div', CLS_NOTE, 'Failing input: ', domOps.el('code', '', f.traceInput)));
+    if (f.evidence?.reason) detailItems.push(domOps.renderInlineText(domOps.el('div', CLS_NOTE), f.evidence.reason));
+    if (f.also?.length) detailItems.push(domOps.el('div', CLS_NOTE, 'Also matched: ', domOps.el('code', '', f.also.map(a => a.rule).join(', '))));
+    if (hasRuleBg) detailItems.push(domOps.el('div', CLS_NOTE, 'Rule: ', ruleSummary));
+
+    if (detailItems.length) {
+      const summaryLabel = extraFrames.length
+        ? 'Trace & details (' + textOps.count(extraFrames.length, 'step') + ')'
+        : 'Details';
+      const details = domOps.el(
+        'details',
+        'issue-more',
+        domOps.el('summary', 'issue-more-btn', summaryLabel),
+        domOps.el('div', 'issue-more-body', ...detailItems),
+      );
+      panel.append(details);
+    }
     return panel;
   },
 };
@@ -318,12 +343,6 @@ export const inlineOps = {
       iBtn.setAttribute('aria-pressed', String(activeTab === 'issues'));
       iBtn.onclick = () => { state.inlineTab = 'issues'; render(); };
       tabs.append(iBtn);
-    }
-    if (fg.patch && activeTab === 'patch') {
-      const spBtn = domOps.el('button', 'btn btn-sm push hidn', state.splitDiff ? 'Unified' : 'Split');
-      spBtn.type = 'button';
-      spBtn.onclick = () => { state.splitDiff = !state.splitDiff; render(); };
-      tabs.append(spBtn);
     }
     return tabs;
   },
@@ -440,14 +459,10 @@ export const inlineOps = {
 
 export const standaloneOps = {
   buildTopBar(ctx) {
-    const { model, state, applyTheme, render } = ctx;
+    const { model, state, render } = ctx;
     const actions = domOps.el('div', 'bar-actions');
     if (model.patchFiles.length) {
       const activeFiles = modelOps.summarizeActivePatch(model, state).activeFiles;
-      const splitBtn = domOps.el('button', 'btn wide', state.splitDiff ? 'Unified view' : 'Split view');
-      splitBtn.type = 'button';
-      splitBtn.onclick = () => { state.splitDiff = !state.splitDiff; render(); };
-
       const copyBtn = domOps.el('button', 'btn', state.copiedKey === 'patch' ? 'Copied' : 'Copy patch');
       copyBtn.type = 'button';
       copyBtn.disabled = !activeFiles.length;
@@ -460,16 +475,8 @@ export const standaloneOps = {
       dlBtn.type = 'button';
       dlBtn.disabled = !activeFiles.length;
       dlBtn.onclick = () => domOps.downloadPatchFile(activeFiles.map(x => x.f), model.view?.repo || model.data.repo);
-      actions.append(splitBtn, copyBtn, dlBtn);
+      actions.append(copyBtn, dlBtn);
     }
-    const themeBtn = domOps.el('button', 'btn wide', state.theme === 'dark' ? 'Light' : 'Dark');
-    themeBtn.type = 'button';
-    themeBtn.onclick = () => {
-      state.theme = state.theme === 'dark' ? 'light' : 'dark';
-      applyTheme();
-      render();
-    };
-    actions.append(themeBtn);
     return domOps.el(
       'header',
       'bar top',
@@ -516,7 +523,7 @@ export const standaloneOps = {
         'button',
         'file-btn',
         domOps.el('span', 'mono cut file-name', fg.displayPath),
-        domOps.el('span', 'file-meta', stats, issueCount ? domOps.el('span', 'file-count', String(issueCount)) : null, domOps.el('span', 'sub nowrap', fg.priority)),
+        domOps.el('span', 'file-meta', stats, issueCount ? domOps.el('span', 'file-count', String(issueCount)) : null),
       );
       btn.type = 'button';
       btn.setAttribute(ATTR_CURRENT, String(isCur));
@@ -592,7 +599,6 @@ export const standaloneOps = {
     const summaryBits = [
       issues.length ? textOps.count(issues.length, 'issue') : null,
       cur.patch ? '+' + cur.patch.plus + ' −' + cur.patch.minus : null,
-      cur.priority,
     ].filter(Boolean).join(', ');
     pad.append(
       domOps.el(

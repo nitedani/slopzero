@@ -979,30 +979,18 @@ fn build_case(proof: &PipelineProof, has_base: bool, base_match: Option<&Pipelin
     let raw_headline = match proof.status {
         StudyStatus::Witness if proof.obligations_unattempted > 0 => {
             if proof.by_class.get(&ExitClass::RedirectDiscarded).is_some_and(|s| s.unattempted > 0) {
-                format!(
-                    "The download can succeed while {}/{} unread response bodies are abandoned across {}/{} traces",
-                    proof.obligations_unattempted, proof.obligations_required, proof.traces_affected, proof.traces_total
-                )
+                "An unread redirect response body is abandoned without draining or cancelling, keeping the underlying connection open"
+                    .to_string()
             } else {
-                format!(
-                    "{}/{} unread response bodies are abandoned without draining or cancelling across {}/{} traces",
-                    proof.obligations_unattempted, proof.obligations_required, proof.traces_affected, proof.traces_total
-                )
+                "An HTTP response body is left unread and uncancelled, keeping the underlying connection open".to_string()
             }
         }
-        StudyStatus::Witness => {
-            format!(
-                "Uncaught body cancellation rejection masks the primary error or aborts redirects on {}/{} traces",
-                proof.primary_errors_masked, proof.traces_total
-            )
-        }
+        StudyStatus::Witness => "An uncaught response.body.cancel() rejection can mask the primary error".to_string(),
         StudyStatus::ExhaustiveWithinScope => {
             format!(
-                "All {}/{} response-body cancellation obligations are attempted across {}/{} traces (0 leaked, 0 masked primary errors)",
+                "All {} response-body cancellation obligations are attempted across {} traces (0 leaked, 0 masked primary errors)",
                 proof.obligations_required - proof.obligations_unattempted,
-                proof.obligations_required,
                 proof.traces_total - proof.traces_affected,
-                proof.traces_total
             )
         }
         StudyStatus::Unknown => {
@@ -1085,10 +1073,8 @@ fn build_case(proof: &PipelineProof, has_base: bool, base_match: Option<&Pipelin
     }
 
     let shortest_witness = find_shortest_witness(&proof.traces);
-    let input = shortest_witness.map_or_else(
-        || format!("0 redirects, 200 OK drained, {} traces checked", proof.traces_total),
-        |tr| format!("{} redirect(s), {}, {}", tr.config.redirects, tr.config.ending.label(), tr.config.cancel_outcome.label()),
-    );
+    let input =
+        shortest_witness.map_or_else(|| format!("200 OK response ({} traces checked)", proof.traces_total), format_witness_scenario);
 
     let alternatives = build_alternatives(proof, shortest_witness);
     let interactive = build_interactive_payload(proof);
@@ -1133,6 +1119,28 @@ fn find_shortest_witness(traces: &[TraceResult]) -> Option<&TraceResult> {
         .iter()
         .filter(|tr| tr.abandoned_count > 0 || tr.primary_error_masked)
         .min_by_key(|tr| (tr.config.redirects, tr.responses.len(), tr.config.ending, tr.config.cancel_outcome))
+}
+
+fn format_witness_scenario(tr: &TraceResult) -> String {
+    let ending = match tr.config.ending {
+        Ending::DrainedOk => "200 OK response",
+        Ending::EarlyExit => "early return before reading body",
+        Ending::OversizeHeader => "oversize Content-Length header",
+        Ending::OversizeChunk => "oversize response chunk",
+        Ending::NonOkStatus => "non-2xx HTTP status",
+        Ending::NoBody => "response without a body",
+    };
+    let mut parts = Vec::new();
+    if tr.config.redirects == 1 {
+        parts.push("1 redirect".to_string());
+    } else if tr.config.redirects > 1 {
+        parts.push(format!("{} redirects", tr.config.redirects));
+    }
+    parts.push(ending.to_string());
+    if tr.primary_error_masked || tr.config.cancel_outcome == CancelOutcome::Rejects {
+        parts.push("body.cancel() rejects".to_string());
+    }
+    parts.join(", ")
 }
 
 fn build_alternatives(proof: &PipelineProof, witness: Option<&TraceResult>) -> Vec<StudyAlternative> {

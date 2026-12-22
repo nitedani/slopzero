@@ -111,7 +111,7 @@ fn json_schema_carries_targets_history_health_budget_and_the_plan() {
 fn noisy_fixture() -> TempDir {
     let td = TempDir::new().unwrap();
     for file in 0..50 {
-        let noisy: String = (0..10).map(|i| format!("export const isNotReady{}_{} = true\n", file, i)).collect();
+        let noisy: String = (0..10).map(|i| format!("export const isNotDisabled_{}_{} = true\n", file, i)).collect();
         write(td.path(), &format!("src/noisy_{file}.ts"), &noisy);
     }
     write(td.path(), "src/pick.ts", PICK);

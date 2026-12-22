@@ -570,14 +570,73 @@ html.embedded .z {
   line-height: 20px;
 }
 .z .issue-msg {
-  padding: 10px 16px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--l);
+  color: var(--i);
+  font-size: 13.5px;
+  line-height: 21px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.z .issue-lead {
+  color: var(--i);
+  font-weight: 500;
+}
+.z .issue-help {
   color: var(--q);
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 12.5px;
+  line-height: 19px;
 }
 .z .issue-msg + .code {
   border-top: 0;
+}
+.z .issue-head {
+  gap: 8px;
+}
+.z .issue-rule {
+  color: var(--i);
+  font-weight: 500;
+}
+.z .issue-more {
+  border-top: 1px solid var(--l);
+  background: var(--s);
+}
+.z .issue-more-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  color: var(--q);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.z .issue-more-btn::-webkit-details-marker {
+  display: none;
+}
+.z .issue-more-btn::before {
+  content: "▸";
+  font-size: 11px;
+  transition: transform 0.12s ease;
+}
+.z .issue-more[open] > .issue-more-btn::before {
+  transform: rotate(90deg);
+}
+.z .issue-more-btn:hover {
+  color: var(--i);
+}
+.z .issue-more-body {
+  background: var(--bg);
+}
+.z .issue-trace-step {
+  border-top: 1px solid var(--l);
+}
+.z .issue-trace-head {
+  min-height: 32px;
+  font-size: 12px;
 }
 .z .narrow {
   display: none;

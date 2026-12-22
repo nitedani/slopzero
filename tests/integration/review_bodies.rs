@@ -593,10 +593,16 @@ export async function ternaryOkOnlyConsumesOkBranch(url: string) {
     // Ternary `resp.ok ? (await resp.text()) === 'OK' : null` leaks ONLY on the `!resp.ok` branch!
     let ternary = by_name("ternaryOkOnlyConsumesOkBranch");
     assert_eq!(ternary["status"], "witness", "ternary: {report}");
+    let affected = ternary["summary_metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m[0].as_str() == Some("Affected traces"))
+        .and_then(|m| m[1].as_str())
+        .unwrap_or("");
     assert!(
-        ternary["headline"].as_str().unwrap().contains("1/2") || ternary["headline"].as_str().unwrap().contains("2/4"),
-        "expected only the !resp.ok half of traces to leak, got: {}",
-        ternary["headline"]
+        affected == "1/2" || affected == "2/4",
+        "expected only the !resp.ok half of traces to leak, got Affected traces={affected:?} in {ternary}"
     );
     let (_, findings) = default_cli_proof_findings(td.path(), "unread-response-body-leak", None);
     assert_eq!(findings.len(), 1);
