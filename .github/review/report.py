@@ -14,7 +14,7 @@ from itertools import chain, zip_longest
 from pathlib import Path
 
 MARKER = "<!-- slopzero-review -->"
-ASSET = "https://raw.githubusercontent.com/nitedani/slopzero/fe40e7ac92bbd2ee549f60c7cfc79b89d40a2795/assets"
+ASSET = "https://raw.githubusercontent.com/nitedani/slopzero/ff7d95c66531039cb227844f52fe7ade4bf17f20/assets"
 HEADER = f"""<p><a href="https://github.com/nitedani/slopzero">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="{ASSET}/wordmark-dark.png">
