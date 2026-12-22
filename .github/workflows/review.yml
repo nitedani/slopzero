@@ -7,8 +7,8 @@ permissions: {}
 
 # Resolve, scan and comment use the same trusted helper. No job checks out the pull request.
 env:
-  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/b2c76b27d84d1f24111a71d53e64f4bf07cc5e59/.github/review/report.py
-  FORMATTER_SHA256: 21d897dbd133da3ee0ba50306f3c788a8b990dbbe1ea29aa050b441fb8a1ed4b
+  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/6e099939328cb422fba3799ea4190705fc186e16/.github/review/report.py
+  FORMATTER_SHA256: 1403f582e7d14540d665f0a5236dfdd635156c6e32db22a27be3b8364ca9a79f
 
 jobs:
   handoff:
