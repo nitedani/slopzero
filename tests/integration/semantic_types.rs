@@ -217,7 +217,7 @@ export const out = box<string>('ok')
 }
 
 #[test]
-fn unsafe_type_assertion_and_unvalidated_parse_synthesize_runtime_guards() {
+fn unvalidated_parse_keeps_its_validator_without_guarding_arbitrary_casts() {
     let code = "\
 interface User { name: string; age: number }
 export function readUser(raw: string, fail: boolean): User {
@@ -236,7 +236,7 @@ export function readPort(value: number | string, fail: boolean): number {
     assert!(after.contains("function isUser(value: unknown): value is User"), "got:\n{after}");
     assert!(after.contains("const user: unknown = JSON.parse(raw)"), "got:\n{after}");
     assert!(!after.contains("as User"), "got:\n{after}");
-    assert!(after.contains("typeof value === 'number'") && !after.contains("as number"), "got:\n{after}");
+    assert!(after.contains("return value as number") && !after.contains("typeof value === 'number'"), "got:\n{after}");
 }
 
 #[test]
@@ -444,4 +444,119 @@ export function readKey(cfg: { port: number }, key: string): number {
     assert!(after.contains("return x.name"), "got:\n{after}");
     assert!(after.contains("function hasOwnProperty<T extends object>(obj: T, key: PropertyKey): key is keyof T"), "got:\n{after}");
     assert!(after.contains("return cfg[key]"), "got:\n{after}");
+}
+
+#[test]
+fn indexed_assertions_survive_without_no_unchecked_indexed_access() {
+    let code = "export function ends(arr: string[]) { return arr[0]! + arr[arr.length - 1]! }";
+    let config = r#"{"compilerOptions":{"strict":true}}"#;
+    let (reported, plan) = run_s3(&[("tsconfig.json", config), ("src/a.ts", code)], &["non-null-assertion", "unnecessary-type-assertion"]);
+    assert!(!rule_names(&reported).contains(&"unnecessary-type-assertion"));
+    assert!(plan.moves.is_empty());
+}
+
+#[test]
+fn widening_initializers_and_defaults_keep_their_assertions() {
+    let code = "
+type Config = { stream: { name?: string }, extensions: string[] }
+declare function store<T>(init: T): T
+const config = store({ user: { stream: {}, extensions: [] } as Config, error: false as false | Error })
+const timeoutDefault = 25 * 1000
+export function run({ timeout = timeoutDefault as number | null } = {}) {
+  let last = null as string | null
+  config.user.stream.name = 'a'
+  config.error = new Error()
+  last = 'ok'
+  return [timeout, last]
+}
+export const cache = {} as Record<string, string>
+export const values = [] as string[]
+";
+    let (reported, plan) = run_s3(&[("src/a.ts", code)], &["unnecessary-type-assertion", "type-assertion", "unsafe-type-assertion"]);
+    assert!(!rule_names(&reported).contains(&"unnecessary-type-assertion"));
+    assert!(plan.moves.is_empty());
+}
+
+#[test]
+fn nested_and_contextual_type_arguments_survive_inference() {
+    let code = "
+declare class Stream<T = Uint8Array<ArrayBuffer>> { read(): T }
+declare function make<T = string>(input: T): T
+export const stream = new Stream<Uint8Array<ArrayBuffer>>()
+export const label: string = make<string>('ok')
+";
+    let (reported, _) = run_s3(&[("src/a.ts", code)], &["unnecessary-type-arguments"]);
+    assert!(reported.is_empty(), "{:?}", rule_names(&reported));
+}
+
+#[test]
+fn single_any_cast_is_never_stripped_as_a_double_cast() {
+    let single = "export function read(data: string): any { return data as any }";
+    let (reported, plan) = run_s3(&[("src/a.ts", single)], &["double-cast"]);
+    assert_eq!(rule_names(&reported), ["double-cast"]);
+    assert!(plan.moves.is_empty());
+
+    let code = "
+export function useData<Data>(data: unknown): Data { return data as any }
+export function cast(data: string): string { return data as unknown as string }
+";
+    let fillers: Vec<_> = (0..21).map(|i| format!("src/f{i}.ts")).collect();
+    let mut files: Vec<_> = fillers.iter().map(|name| (name.as_str(), "export {}")).collect();
+    files.push(("src/a.ts", code));
+    let (reported, plan) = run_s3(&files, &["double-cast"]);
+    assert_eq!(rule_names(&reported), ["double-cast", "double-cast"]);
+    assert!(plan.moves.iter().all(|m| !matches!(m.mv.proof, plan::Proof::Semantic { strategy: "strip-double-cast", .. })));
+}
+
+#[test]
+fn platform_coercion_and_object_exits_are_runtime_checks() {
+    let code = "
+declare const process: { stdin: {isTTY: boolean}, stdout: {isTTY: boolean} }
+export function interactive() { return !!(process.stdin.isTTY && process.stdout.isTTY) }
+export function serialize(value: unknown) {
+  if (typeof value === 'object') { return JSON.stringify(value) }
+  return String(value)
+}
+export function unsafe(value: object) { return String(value) }
+";
+    let (reported, _) = run_s3(&[("src/a.ts", code)], &["unnecessary-type-conversion", "object-to-string"]);
+    assert_eq!(rule_names(&reported), ["object-to-string"]);
+    assert_eq!(reported[0].finding.span.line, 8);
+}
+
+#[test]
+fn captured_methods_require_their_original_receiver() {
+    let code = "
+export function patch(streams: Record<string, Map<string, number>>, key: string) {
+  const read = streams[key].get
+  const get = streams.stdout.get
+  const wrong = streams.stdout.get
+  read.call(streams[key], 'x')
+  get.apply(streams.stdout, ['y'])
+  wrong.call(streams.stderr, 'z')
+}
+export function set(input: HTMLInputElement, text: string) {
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set ??
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+  if (setter) setter.call(input, text)
+}
+";
+    let (reported, _) = run_s3(&[("src/a.ts", code)], &["unbound-method"]);
+    assert_eq!(rule_names(&reported), ["unbound-method"]);
+    assert_eq!(reported[0].finding.span.line, 5);
+}
+
+#[test]
+fn type_arguments_and_exported_inferred_results_keep_generic_contracts() {
+    let code = "
+function check<T>(value: T): void {}
+export function verify(x: never) { check<never>(x) }
+export { getRPC }
+function getRPC<RpcFunctions>() { return globalThis as RpcFunctions }
+function parse<T>(raw: string): T { return JSON.parse(raw) }
+export const value = parse<number>('1')
+";
+    let (reported, _) = run_s3(&[("src/a.ts", code)], &["single-use-type-parameter"]);
+    assert_eq!(rule_names(&reported), ["single-use-type-parameter"]);
+    assert_eq!(reported[0].finding.span.line, 6);
 }

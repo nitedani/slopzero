@@ -334,11 +334,11 @@ export function perEnv<S>(init: (e: object) => S) {
     }
 
     #[test]
-    fn prototype_pollution_and_command_injection_are_hardened() {
+    fn prototype_pollution_loops_stay_intact_and_command_injection_is_hardened() {
         let proto = "export function merge(target: Record<string, unknown>, src: Record<string, unknown>) {\n  for (const k in src) {\n    target[k] = src[k]\n  }\n}\n";
         let (rules, applied) = run_seeds(&[("src/p.ts", proto)]);
         assert!(rules.contains(&"prototype-pollution-key".to_string()), "{rules:?}");
-        assert!(applied.iter().any(|(_, text, _)| text.contains("k === '__proto__'")), "{applied:?}");
+        assert!(applied.is_empty(), "{applied:?}");
 
         let cmd = "import { exec } from 'node:child_process'\nexport function logRef(ref: string) {\n  exec(`git log ${ref}`)\n}\n";
         let (rules2, applied2) = run_seeds(&[("src/c.ts", cmd)]);

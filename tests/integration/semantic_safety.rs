@@ -165,7 +165,9 @@ export function merge(target: Record<string, unknown>, src: Record<string, unkno
   }
 }
 ";
-    assert_verified_fix(&[("src/proto.ts", proto)], "prototype-pollution-key", "repair-safety");
+    let report = run_plan(&[("src/proto.ts", proto)]);
+    assert!(report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "prototype-pollution-key"));
+    assert!(verified_move_clearing(&report, "prototype-pollution-key", "repair-safety").is_none());
 
     let arr_cb = "\
 export function positives(xs: number[]): number[] {
@@ -604,4 +606,19 @@ export function parseSfc(
         let p_str = p.to_string();
         assert!(!p_str.contains("Number("), "exported patch must never wrap cache-key `+` in Number(...): {p}");
     }
+}
+
+#[test]
+fn shared_map_races_are_reported_without_selecting_a_winner() {
+    let source = "
+const recorded = new Map<string, number>()
+export async function collect(url: string, page: Promise<number>) {
+  if (recorded.get(url)) return
+  const result = await page
+  recorded.set(url, result)
+}
+";
+    let report = run_plan(&[("src/crawl.ts", source)]);
+    assert!(report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "toctou-across-await"));
+    assert!(verified_move_clearing(&report, "toctou-across-await", "repair-safety").is_none());
 }

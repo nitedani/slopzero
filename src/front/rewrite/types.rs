@@ -340,7 +340,7 @@ pub fn synthesize_file_type_fixes(ctx: &FileTypeContext<'_>) -> Vec<TypeCandidat
                     fix_weak_boundary_type(ctx, semantic, finding, &mut out);
                 }
                 "ts-ignore" => {
-                    fix_ts_ignore(ctx, semantic, finding, &mut out);
+                    fix_ts_ignore(ctx, finding, &mut out);
                 }
                 "single-use-type-parameter" => {
                     fix_single_use_type_parameter(ctx, semantic, finding, &mut out);
@@ -410,6 +410,10 @@ pub fn synthesize_suppression_cluster(program: &Program, finding: &TypeFinding, 
     let mut out = Vec::new();
     let mut by_file: BTreeMap<FileId, Vec<(u32, u32)>> = BTreeMap::new();
     for &(wf, ws, we) in &finding.witnesses {
+        let source = program.snapshot.text(&program.files[wf].path);
+        if source.and_then(|text| text.get(ws as usize..we as usize)).is_some_and(|raw| raw.contains("@ts-ignore")) {
+            continue;
+        }
         by_file.entry(wf).or_default().push((ws, we));
     }
     // Variant 1: Speculatively strip all witness escapes across files (if the root type already suffices).
@@ -424,7 +428,7 @@ pub fn synthesize_suppression_cluster(program: &Program, finding: &TypeFinding, 
         parse_with_nodes(&facts.path, text, |_, semantic| {
             for &(ws, we) in spans {
                 let raw = text.get(ws as usize..we as usize).unwrap_or("");
-                if raw.contains("@ts-ignore") || raw.contains("@ts-expect-error") {
+                if raw.contains("@ts-expect-error") {
                     let (ds, de) = comment_deletion_bounds(Some(semantic), text, ws as usize, we as usize);
                     file_edits.push((ds as u32, de as u32, String::new()));
                 } else if let Some(node_id) =
@@ -519,7 +523,7 @@ pub fn synthesize_suppression_cluster(program: &Program, finding: &TypeFinding, 
                     parse_with_nodes(&facts.path, text, |_, semantic| {
                         for &(ws, we) in spans {
                             let raw = text.get(ws as usize..we as usize).unwrap_or("");
-                            if raw.contains("@ts-ignore") || raw.contains("@ts-expect-error") {
+                            if raw.contains("@ts-expect-error") {
                                 let (ds, de) = comment_deletion_bounds(Some(semantic), text, ws as usize, we as usize);
                                 file_edits.push((ds as u32, de as u32, String::new()));
                             } else if let Some(node_id) =
@@ -1019,7 +1023,9 @@ fn find_guarded_casts_to_strip(
                 matches!(k, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_) | AstKind::TSNonNullExpression(_))
             }) {
                 let res = match semantic.nodes().kind(node_id) {
-                    AstKind::TSNonNullExpression(nn) => unwrap_expr_for_parent(semantic, text, node_id, &nn.expression),
+                    AstKind::TSNonNullExpression(nn) if !indexed_access(&nn.expression) => {
+                        unwrap_expr_for_parent(semantic, text, node_id, &nn.expression)
+                    }
                     AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_) => unwrap_double_or_single_cast(semantic, text, node_id),
                     _ => None,
                 };
@@ -1036,6 +1042,26 @@ fn find_guarded_casts_to_strip(
 // Core S3 rule synthesizers (Rules 1-9)
 // ---------------------------------------------------------------------------
 
+// A type-assertion finding can reach synthesis even when the checker rejected a redundancy finding.
+fn sets_inferred_type(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let Some((expr, _)) = crate::front::local::double_cast::cast(&nodes.kind(node)) else { return false };
+    let Some(parent) = nodes.ancestors(node).find(|n| !matches!(n.kind(), AstKind::ParenthesizedExpression(_))) else { return false };
+    let expr = expr.get_inner_expression();
+    let collection = matches!(expr, Expression::ArrayExpression(_) | Expression::ObjectExpression(_));
+    match parent.kind() {
+        AstKind::AssignmentPattern(_) | AstKind::FormalParameter(_) => true,
+        AstKind::VariableDeclarator(d) if d.type_annotation.is_none() => {
+            collection
+                || matches!(nodes.parent_kind(parent.id()), AstKind::VariableDeclaration(v) if v.kind == oxc_ast::ast::VariableDeclarationKind::Let)
+        }
+        AstKind::ObjectProperty(_) | AstKind::CallExpression(_) | AstKind::NewExpression(_) => {
+            collection || expr.is_literal() || expr.is_specific_id("undefined")
+        }
+        _ => false,
+    }
+}
+
 /// Rules 1 & 2: `type-assertion` and `unnecessary-type-assertion`.
 fn fix_type_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
     let Some(node_id) = find_node_at(semantic, finding.start, finding.end, |k| {
@@ -1043,8 +1069,14 @@ fn fix_type_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, findin
     }) else {
         return;
     };
+    if sets_inferred_type(semantic, node_id) {
+        return;
+    }
     match semantic.nodes().kind(node_id) {
         AstKind::TSNonNullExpression(nn) => {
+            if indexed_access(&nn.expression) {
+                return;
+            }
             if let Some((s, e, rep)) = unwrap_expr_for_parent(semantic, ctx.text, node_id, &nn.expression)
                 && valid_after_edits(ctx.path, ctx.text, &[(s, e, rep.as_str())])
             {
@@ -1144,6 +1176,9 @@ fn fix_non_null_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, fi
         return;
     };
     let AstKind::TSNonNullExpression(nn) = semantic.nodes().kind(node_id) else { return };
+    if indexed_access(&nn.expression) {
+        return;
+    }
 
     // Variant 1 (rank 0): Speculative oracle-proved strip `expr!` -> `expr` (only with full tsconfig + types).
     if !ctx.has_missing_types
@@ -1243,7 +1278,7 @@ fn fix_non_null_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, fi
     }
 }
 
-/// Rule 4: `double-cast` (`x as unknown as T` -> `x` or `x satisfies T` or `x as T`; `x as any` -> `x` or `x as unknown`).
+/// Rule 4: `double-cast` (`x as unknown as T` -> `x` or `x satisfies T` or `x as T`).
 fn fix_double_cast(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
     let Some(node_id) =
         find_node_at(semantic, finding.start, finding.end, |k| matches!(k, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_)))
@@ -1255,9 +1290,12 @@ fn fix_double_cast(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: 
         AstKind::TSTypeAssertion(e) => (e.span, &e.expression, &e.type_annotation),
         _ => return,
     };
+    if crate::front::local::double_cast::inner_cast(outer_expr).is_none() {
+        return;
+    }
     let inner_most = peel_casts(outer_expr);
 
-    // Variant 1 (rank 0): Strip ALL casts (`x as unknown as T` -> `x`, `x as any` -> `x`).
+    // Variant 1 (rank 0): Strip both casts.
     if let Some((s, e, rep)) = unwrap_expr_for_parent(semantic, ctx.text, node_id, inner_most)
         && valid_after_edits(ctx.path, ctx.text, &[(s, e, rep.as_str())])
     {
@@ -1594,31 +1632,9 @@ fn weak_ref_part(r: &oxc_ast::ast::TSTypeReference<'_>) -> Option<(OxcSpan, &'st
     }
 }
 
-/// Rule 9: `ts-ignore` (Variant 1: delete stale directive; Variant 2: upgrade `@ts-ignore` -> `@ts-expect-error -- <reason>`).
-fn fix_ts_ignore(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
-    let (start, end) = (finding.start as usize, finding.end as usize);
-    let Some(comment_text) = ctx.text.get(start..end) else { return };
-
-    // Variant 1 (rank 0): Speculatively delete the directive comment (only when file has full types & tsconfig coverage).
-    if !ctx.has_missing_types && !ctx.excluded_from_tsconfig {
-        let (ds, de) = comment_deletion_bounds(Some(semantic), ctx.text, start, end);
-        if valid_after_edits(ctx.path, ctx.text, &[(ds as u32, de as u32, "")]) {
-            out.push(single_file_cand(
-                finding.index,
-                vec![finding.index],
-                0,
-                true,
-                "delete-stale-ts-ignore",
-                "Delete stale TypeScript suppression comment".to_string(),
-                ctx.file,
-                vec![(ds as u32, de as u32, String::new())],
-                false,
-            ));
-        }
-    }
-
-    // Variant 2 (rank 1): Upgrade `@ts-ignore <reason>` -> `@ts-expect-error <reason>`
-    // only when a real reason is already present (never synthesize boilerplate comments).
+/// Upgrade only directives that already give a reason. Other compiler versions may need the suppression.
+fn fix_ts_ignore(ctx: &FileTypeContext<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
+    let Some(comment_text) = ctx.text.get(finding.start as usize..finding.end as usize) else { return };
     if let Some(pos) = comment_text.find("@ts-ignore") {
         let before = &comment_text[..pos];
         let after = &comment_text[pos + "@ts-ignore".len()..];
@@ -1873,13 +1889,16 @@ fn fix_mutable_private_field(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>,
 // Remaining 20 S3 rule synthesizers (Rules 14-30)
 // ---------------------------------------------------------------------------
 
-/// Rule 14: `unsafe-type-assertion` (strip, `satisfies`, or runtime `typeof`/`instanceof`/`Array.isArray` guard).
+/// Rule 14: `unsafe-type-assertion` (strip or `satisfies`).
 fn fix_unsafe_type_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
     let Some(node_id) =
         find_node_at(semantic, finding.start, finding.end, |k| matches!(k, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_)))
     else {
         return;
     };
+    if sets_inferred_type(semantic, node_id) {
+        return;
+    }
     let (full_span, expr, ty) = match semantic.nodes().kind(node_id) {
         AstKind::TSAsExpression(e) => (e.span, &e.expression, &e.type_annotation),
         AstKind::TSTypeAssertion(e) => (e.span, &e.expression, &e.type_annotation),
@@ -1903,45 +1922,6 @@ fn fix_unsafe_type_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>,
     }
     // Variant 2 (rank 1): `satisfies T` on literals.
     emit_satisfies_variant(ctx, finding, full_span, expr, ty, out);
-
-    // Variant 3 (rank 2): Insert runtime `typeof`/`instanceof`/`Array.isArray` guard before enclosing statement.
-    let fn_hint = enclosing_function_hint(ctx.functions, finding.start, finding.end);
-    if fn_hint.is_none_or(|f| f.can_throw || f.asserts)
-        && let Expression::Identifier(id) = expr.get_inner_expression()
-        && !inside_short_circuit_rhs(semantic, node_id)
-        && !is_error_like_type(ty)
-        && !is_catch_binding(semantic, id)
-        && let Some((_, stmt_span, _)) = find_enclosing_block_statement(semantic, node_id)
-        && let Some(check_cond) = runtime_check_for_type(id.name.as_str(), ty, ctx.text)
-        && let Some((us, ue, urep)) = unwrap_expr_for_parent(semantic, ctx.text, node_id, expr)
-    {
-        let semi = if has_semicolons(ctx.text) { ";" } else { "" };
-        let nl = newline(ctx.text);
-        let indent = line_indent(ctx.text, stmt_span.start as usize);
-        let ty_text = ctx.text[ty.span().start as usize..ty.span().end as usize].trim();
-        let guard = match ctx.assert_hint {
-            Some(ah) if contains_ident(ctx.text, &ah.name) => format!("{indent}{}({check_cond}){semi}{nl}", ah.name),
-            _ => format!("{indent}if (!({check_cond})) throw new TypeError('Expected {ty_text}'){semi}{nl}"),
-        };
-        let insert_at = line_start(ctx.text, stmt_span.start as usize) as u32;
-        if insert_at <= us {
-            let prefix = &ctx.text[insert_at as usize..us as usize];
-            let combined = format!("{guard}{prefix}{urep}");
-            if valid_after_edits(ctx.path, ctx.text, &[(insert_at, ue, combined.as_str())]) {
-                out.push(single_file_cand(
-                    finding.index,
-                    vec![finding.index],
-                    2,
-                    true,
-                    "guard-unsafe-assertion",
-                    format!("Validate `{}` as `{ty_text}` at runtime instead of casting", id.name),
-                    ctx.file,
-                    vec![(insert_at, ue, combined)],
-                    false,
-                ));
-            }
-        }
-    }
 }
 
 /// Rule 15: `unvalidated-parse` (`JSON.parse(s) as T` -> `unknown` or runtime validator guard).
@@ -2240,6 +2220,9 @@ fn fix_non_null_chain_or_coalesce(ctx: &FileTypeContext<'_>, semantic: &Semantic
         return;
     };
     let AstKind::TSNonNullExpression(nn) = semantic.nodes().kind(node_id) else { return };
+    if indexed_access(&nn.expression) {
+        return;
+    }
 
     // Case 1: `x! ?? y` (parent is `LogicalExpression(Coalesce)` with `nn` as left) -> drop `!`.
     if let AstKind::LogicalExpression(log) = semantic.nodes().parent_kind(node_id)
@@ -3503,6 +3486,10 @@ fn needs_parens_for_parent(inner: &Expression<'_>, parent: AstKind<'_>) -> bool 
     )
 }
 
+fn indexed_access(expr: &Expression<'_>) -> bool {
+    expr.get_member_expr().is_some_and(|member| member.is_computed())
+}
+
 fn is_pure_guardable_expr(expr: &Expression<'_>) -> bool {
     match expr.get_inner_expression() {
         Expression::Identifier(_) | Expression::ThisExpression(_) => true,
@@ -3776,42 +3763,6 @@ fn type_param_referenced_in_siblings(
         }
     }
     false
-}
-
-fn is_error_like_type(ty: &TSType<'_>) -> bool {
-    match ty {
-        TSType::TSTypeReference(r) => match &r.type_name {
-            TSTypeName::IdentifierReference(id) => {
-                let name = id.name.as_str();
-                name == "Error" || name.ends_with("Error")
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn is_catch_binding(semantic: &Semantic<'_>, ident: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
-    let Some(sym) = ident.reference_id.get().and_then(|r| semantic.scoping().get_reference(r).symbol_id()) else {
-        return false;
-    };
-    let decl = semantic.scoping().symbol_declaration(sym);
-    let mut cur = decl;
-    loop {
-        if matches!(semantic.nodes().kind(cur), AstKind::CatchParameter(_)) {
-            return true;
-        }
-        let parent = semantic.nodes().parent_id(cur);
-        if parent == cur
-            || matches!(
-                semantic.nodes().kind(parent),
-                AstKind::CatchClause(_) | AstKind::BlockStatement(_) | AstKind::FunctionBody(_) | AstKind::Program(_)
-            )
-        {
-            return false;
-        }
-        cur = parent;
-    }
 }
 
 fn references_augmentable_or_indexed_type(

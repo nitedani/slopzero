@@ -12,8 +12,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CallExpression, Expression, FormalParameters,
-    ImportDeclarationSpecifier, ImportOrExportKind, MethodDefinitionKind, ObjectMethodKind, Program as AstProgram, SimpleAssignmentTarget,
-    Statement, TSType, TSTypeName, UnaryOperator, VariableDeclarationKind,
+    ImportDeclarationSpecifier, ImportOrExportKind, MethodDefinitionKind, ObjectMethodKind, Program as AstProgram, Statement, TSType,
+    TSTypeName, UnaryOperator, VariableDeclarationKind,
 };
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -442,16 +442,23 @@ fn in_fire_and_forget_callback(semantic: &Semantic, fn_node: NodeId) -> bool {
 
 /// True when `fn_node` is in a syntactic context where `async-without-await` is suppressed (object method, callback, etc.).
 fn is_async_in_context(semantic: &Semantic, fn_node: NodeId) -> bool {
-    let parent = match semantic.nodes().parent_kind(fn_node) {
-        AstKind::ParenthesizedExpression(_) => semantic
-            .nodes()
-            .ancestor_ids(fn_node)
-            .map(|id| semantic.nodes().kind(id))
-            .find(|k| !matches!(k, AstKind::ParenthesizedExpression(_))),
-        k => Some(k),
-    };
+    let parent = semantic.nodes().ancestors(fn_node).map(|node| node.kind()).find(|kind| {
+        !matches!(
+            kind,
+            AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSSatisfiesExpression(_)
+        )
+    });
     match parent {
         Some(AstKind::ObjectMethodProperty(_) | AstKind::ObjectProperty(_)) => true,
+        Some(AstKind::AssignmentExpression(a)) => matches!(
+            a.left,
+            AssignmentTarget::StaticMemberExpression(_)
+                | AssignmentTarget::ComputedMemberExpression(_)
+                | AssignmentTarget::PrivateFieldExpression(_)
+        ),
         Some(AstKind::MethodDefinition(_)) => semantic
             .nodes()
             .ancestor_ids(fn_node)
@@ -1333,286 +1340,9 @@ pub fn fix_dropped_callback_promise(cx: &FileRewriteCx, span: (u32, u32)) -> Vec
 // 5. await-in-loop (P3)
 // ============================================================================
 
-pub fn fix_await_in_loop(cx: &FileRewriteCx, span: (u32, u32), info: &LoopSafetyInfo) -> Vec<RewriteCandidate> {
-    if info.has_outer_write_call {
-        return Vec::new();
-    }
-    with_nodes_semantic(cx.path, cx.text, |_, semantic| {
-        let mut out = Vec::new();
-        let Some(node) = innermost_node(semantic, span) else {
-            return out;
-        };
-        let loop_id = semantic.nodes().ancestor_ids(node).find(|&id| matches!(semantic.nodes().kind(id), AstKind::ForOfStatement(_)));
-        let Some(loop_id) = loop_id else {
-            return out;
-        };
-        let AstKind::ForOfStatement(loop_) = semantic.nodes().kind(loop_id) else {
-            return out;
-        };
-        if loop_.r#await {
-            return out;
-        }
-        let body_span = loop_.body.span();
-
-        // Check for break/continue/return directly targeting this loop, writes to outer locals/objects,
-        // or side-effectful calls whose ordering must be preserved.
-        let scoping = semantic.scoping();
-        let writes_outer = |id: &oxc_ast::ast::IdentifierReference| {
-            id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|s| {
-                !loop_.span.contains_inclusive(scoping.symbol_span(s))
-            })
-        };
-        let mut has_side_effect_call = false;
-        let mut has_outer_container_mutation = false;
-        let has_control_or_outer_write = semantic.nodes().iter().any(|n| {
-            if !body_span.contains_inclusive(n.kind().span()) {
-                return false;
-            }
-            match n.kind() {
-                AstKind::BreakStatement(_) | AstKind::ContinueStatement(_) | AstKind::ReturnStatement(_) => {
-                    !semantic.nodes().ancestor_ids(n.id()).take_while(|&id| id != loop_id).any(|id| is_fn_kind(&semantic.nodes().kind(id)))
-                }
-                AstKind::AssignmentExpression(a) => match &a.left {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => writes_outer(id),
-                    AssignmentTarget::StaticMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
-                    AssignmentTarget::ComputedMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
-                    _ => false,
-                },
-                AstKind::UpdateExpression(u) => match &u.argument {
-                    SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => writes_outer(id),
-                    SimpleAssignmentTarget::StaticMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
-                    SimpleAssignmentTarget::ComputedMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
-                    _ => false,
-                },
-                AstKind::UnaryExpression(u) if u.operator == oxc_syntax::operator::UnaryOperator::Delete => {
-                    match u.argument.get_inner_expression() {
-                        Expression::StaticMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
-                        Expression::ComputedMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
-                        _ => false,
-                    }
-                }
-                AstKind::CallExpression(call) => {
-                    if is_side_effectful_loop_call(call) {
-                        has_side_effect_call = true;
-                    }
-                    if let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
-                        && matches!(
-                            m.property.name.as_str(),
-                            "push" | "pop" | "shift" | "unshift" | "splice" | "set" | "add" | "delete" | "clear" | "sort" | "reverse"
-                        )
-                        && root_ident_of_expr(&m.object).is_some_and(&writes_outer)
-                    {
-                        has_outer_container_mutation = true;
-                    }
-                    false
-                }
-                _ => false,
-            }
-        });
-        if has_control_or_outer_write || has_side_effect_call {
-            return out;
-        }
-
-        // Extract loop variable pattern `const x` -> `x`
-        let binding_text = match &loop_.left {
-            oxc_ast::ast::ForStatementLeft::VariableDeclaration(v) if v.declarations.len() == 1 => {
-                v.declarations[0].id.span().source_text(cx.text)
-            }
-            _ => return out,
-        };
-        let iter_text = loop_.right.span().source_text(cx.text);
-        let iter_is_ident = matches!(loop_.right.get_inner_expression(), Expression::Identifier(_));
-        let iter_expr = if needs_parens_for_member(&loop_.right) { format!("({iter_text})") } else { iter_text.to_string() };
-        let indent = line_indent(cx.text, loop_.span.start as usize);
-        let nl = newline(cx.text);
-
-        // Emit AT MOST ONE clean rewrite per loop:
-        // Pattern A: preceding `const res = []` + loop body pushes into `res` (preserves exact input order!).
-        if let Some((prev_stmt, res_name, push_val_expr, prefix_stmts_src)) =
-            detect_result_push_loop(semantic, cx.text, loop_id, loop_, &loop_.body)
-        {
-            // Ensure no OTHER outer container mutation besides the recognized `res.push(...)` occurred.
-            let other_outer_mutation = semantic.nodes().iter().any(|n| {
-                if !body_span.contains_inclusive(n.kind().span()) {
-                    return false;
-                }
-                if let AstKind::CallExpression(call) = n.kind()
-                    && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
-                    && matches!(
-                        m.property.name.as_str(),
-                        "push" | "pop" | "shift" | "unshift" | "splice" | "set" | "add" | "delete" | "clear"
-                    )
-                    && let Some(root) = root_ident_of_expr(&m.object)
-                    && writes_outer(root)
-                {
-                    return root.name.as_str() != res_name;
-                }
-                false
-            });
-            if !other_outer_mutation {
-                let map_cb = if prefix_stmts_src.is_empty() {
-                    match push_val_expr.get_inner_expression() {
-                        Expression::AwaitExpression(aw) => {
-                            format!("async ({binding_text}) => {}", aw.argument.span().source_text(cx.text))
-                        }
-                        _ => format!("async ({binding_text}) => {}", push_val_expr.span().source_text(cx.text)),
-                    }
-                } else {
-                    format!(
-                        "async ({binding_text}) => {{{nl}{prefix_stmts_src}{indent}  return {};{nl}{indent}}}",
-                        push_val_expr.span().source_text(cx.text)
-                    )
-                };
-                let decl_prefix = match prev_stmt {
-                    Statement::VariableDeclaration(v) => {
-                        let decl = &v.declarations[0];
-                        let ty = decl.type_annotation.as_ref().map_or(String::new(), |t| t.span.source_text(cx.text).to_string());
-                        format!("{} {res_name}{ty}", v.kind.as_str())
-                    }
-                    _ => format!("const {res_name}"),
-                };
-                let rewritten = format!("{decl_prefix} = await Promise.all({iter_expr}.map({map_cb}));");
-                if let Some(c) = make_candidate(
-                    cx,
-                    "await-in-loop-promise-all-map",
-                    format!("collect loop awaits into `Promise.all` at {}:{}", cx.path, line_num(cx.text, loop_.span.start)),
-                    vec![TextReplacement { file: cx.file, start: prev_stmt.span().start, end: loop_.span.end, text: rewritten }],
-                    None,
-                    false,
-                ) {
-                    out.push(c);
-                    return out;
-                }
-            }
-        }
-
-        // Never parallelize general loops that mutate shared outer containers (`.push()`, `.set()`, `.add()`, etc.).
-        if has_outer_container_mutation {
-            return out;
-        }
-
-        let body_src = match &loop_.body {
-            Statement::BlockStatement(b) => b.span.source_text(cx.text).to_string(),
-            stmt => format!("{{ {} }}", stmt.span().source_text(cx.text)),
-        };
-
-        // Pattern B: For I/O loops, emit bounded concurrency batch ONLY when the iterable is a simple identifier
-        // (never double-evaluating arbitrary expressions in both loop condition and `.slice()`).
-        if info.has_io_call {
-            if !iter_is_ident {
-                return out;
-            }
-            let used = BTreeSet::new();
-            let conc_name = fresh_ident(&used, cx.text, "CONCURRENCY");
-            let idx_name = fresh_ident(&used, cx.text, "i");
-            let bounded = format!(
-                "const {conc_name} = 8;{nl}{indent}for (let {idx_name} = 0; {idx_name} < {iter_expr}.length; {idx_name} += {conc_name}) {{{nl}{indent}  await Promise.all({iter_expr}.slice({idx_name}, {idx_name} + {conc_name}).map(async ({binding_text}) => {body_src}));{nl}{indent}}}"
-            );
-            if let Some(c) = make_candidate(
-                cx,
-                "await-in-loop-bounded-batch",
-                format!("parallelize I/O loop awaits in bounded concurrency batches at {}:{}", cx.path, line_num(cx.text, loop_.span.start)),
-                vec![TextReplacement { file: cx.file, start: loop_.span.start, end: loop_.span.end, text: bounded }],
-                None,
-                false,
-            ) {
-                out.push(c);
-            }
-            return out;
-        }
-
-        // Pattern C: General independent loop without I/O or shared mutations.
-        let promise_all = format!("await Promise.all({iter_expr}.map(async ({binding_text}) => {body_src}));");
-        if let Some(c) = make_candidate(
-            cx,
-            "await-in-loop-promise-all",
-            format!("parallelize independent loop awaits with `Promise.all` at {}:{}", cx.path, line_num(cx.text, loop_.span.start)),
-            vec![TextReplacement { file: cx.file, start: loop_.span.start, end: loop_.span.end, text: promise_all }],
-            None,
-            false,
-        ) {
-            out.push(c);
-        }
-        out
-    })
-    .unwrap_or_default()
-}
-
-fn detect_result_push_loop<'a>(
-    semantic: &'a Semantic<'a>,
-    text: &'a str,
-    loop_id: NodeId,
-    loop_: &oxc_ast::ast::ForOfStatement<'a>,
-    body: &'a Statement<'a>,
-) -> Option<(&'a Statement<'a>, &'a str, &'a Expression<'a>, String)> {
-    let parent = semantic.nodes().parent_kind(loop_id);
-    let stmts: &[Statement] = match parent {
-        AstKind::BlockStatement(b) => &b.body,
-        AstKind::FunctionBody(b) => &b.statements,
-        _ => return None,
-    };
-    let pos = stmts.iter().position(|s| s.span() == loop_.span)?;
-    if pos == 0 {
-        return None;
-    }
-    let prev = &stmts[pos - 1];
-    let Statement::VariableDeclaration(v) = prev else {
-        return None;
-    };
-    let [decl] = v.declarations.as_slice() else {
-        return None;
-    };
-    let BindingPattern::BindingIdentifier(res_id) = &decl.id else {
-        return None;
-    };
-    let Some(Expression::ArrayExpression(arr)) = decl.init.as_ref().map(Expression::get_inner_expression) else {
-        return None;
-    };
-    if !arr.elements.is_empty() {
-        return None;
-    }
-    let res_sym = res_id.symbol_id.get()?;
-    let body_stmts: &[Statement] = match body {
-        Statement::BlockStatement(b) => &b.body,
-        s => std::slice::from_ref(s),
-    };
-    let last = body_stmts.last()?;
-    let Statement::ExpressionStatement(es) = last else {
-        return None;
-    };
-    let Expression::CallExpression(push_call) = es.expression.get_inner_expression() else {
-        return None;
-    };
-    let Expression::StaticMemberExpression(m) = push_call.callee.get_inner_expression() else {
-        return None;
-    };
-    if m.property.name != "push" || push_call.arguments.len() != 1 {
-        return None;
-    }
-    let Expression::Identifier(obj_id) = m.object.get_inner_expression() else {
-        return None;
-    };
-    if obj_id.reference_id.get().and_then(|r| semantic.scoping().get_reference(r).symbol_id()) != Some(res_sym) {
-        return None;
-    }
-    // Ensure `res` is referenced inside the loop ONLY at this single `.push(...)`
-    let refs_in_loop = semantic
-        .scoping()
-        .get_resolved_references(res_sym)
-        .filter(|r| loop_.body.span().contains_inclusive(semantic.nodes().kind(r.node_id()).span()))
-        .count();
-    if refs_in_loop != 1 {
-        return None;
-    }
-    let push_arg = push_call.arguments[0].as_expression()?;
-    let prefix = if body_stmts.len() > 1 {
-        let first_s = body_stmts[0].span().start as usize;
-        let last_prev_e = body_stmts[body_stmts.len() - 2].span().end as usize;
-        format!("{}{}", line_indent(text, first_s), &text[first_s..last_prev_e]) + newline(text)
-    } else {
-        String::new()
-    };
-    Some((prev, res_id.name.as_str(), push_arg, prefix))
+// Independent values do not prove that effects and failures can be reordered.
+pub fn fix_await_in_loop(_cx: &FileRewriteCx, _span: (u32, u32), _info: &LoopSafetyInfo) -> Vec<RewriteCandidate> {
+    Vec::new()
 }
 
 // ============================================================================
@@ -1727,6 +1457,7 @@ struct AwaitedDeclInfo {
     awaited_span: Span,
     call_span: Span,
     symbols: BTreeSet<SymbolId>,
+    arguments: BTreeSet<String>,
     stmt_span: Span,
 }
 
@@ -1745,7 +1476,21 @@ fn awaited_var_decl(stmt: &Statement) -> Option<AwaitedDeclInfo> {
         return None;
     };
     let symbols: BTreeSet<SymbolId> = decl.id.get_binding_identifiers().iter().filter_map(|b| b.symbol_id.get()).collect();
+    // Follow chained calls such as readFile(target).catch(handle).
+    let mut arguments = BTreeSet::new();
+    let mut current = call.as_ref();
+    loop {
+        for arg in &current.arguments {
+            if let Some(id) = arg.as_expression().and_then(root_ident_of_expr) {
+                arguments.insert(id.name.to_string());
+            }
+        }
+        let Some(member) = current.callee.as_member_expression() else { break };
+        let Expression::CallExpression(inner) = member.object().get_inner_expression() else { break };
+        current = inner;
+    }
     Some(AwaitedDeclInfo {
+        arguments,
         kind: v.kind,
         binding_span: decl.id.span(),
         type_ann: decl.type_annotation.as_ref().map(|t| t.type_annotation.span()),
@@ -1763,7 +1508,7 @@ fn pair_independent(semantic: &Semantic, earlier: &AwaitedDeclInfo, later: &Awai
             .get_resolved_references(*s)
             .any(|r| later.stmt_span.contains_inclusive(semantic.nodes().kind(r.node_id()).span()))
     });
-    if reads_earlier {
+    if reads_earlier || !earlier.arguments.is_disjoint(&later.arguments) {
         return false;
     }
     // Check Program.summaries: refuse if either call writes outer state or mutates a shared argument.
@@ -3215,25 +2960,6 @@ fn split_ident_words(name: &str) -> Vec<String> {
         words.push(cur);
     }
     words
-}
-
-fn is_side_effectful_loop_call(call: &CallExpression<'_>) -> bool {
-    const SIDE_EFFECT_WORDS: &[&str] = &[
-        "build", "publish", "sync", "git", "exec", "spawn", "write", "delete", "rm", "mkdir", "cp", "rename", "install", "kill", "close",
-        "send", "post", "put", "patch",
-    ];
-    let names: Vec<&str> = match call.callee.get_inner_expression() {
-        Expression::Identifier(id) => vec![id.name.as_str()],
-        Expression::StaticMemberExpression(m) => {
-            let mut v = vec![m.property.name.as_str()];
-            if let Expression::Identifier(obj) = m.object.get_inner_expression() {
-                v.push(obj.name.as_str());
-            }
-            v
-        }
-        _ => return false,
-    };
-    names.into_iter().any(|n| split_ident_words(n).iter().any(|w| SIDE_EFFECT_WORDS.contains(&w.as_str())))
 }
 
 fn root_ident_of_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a oxc_ast::ast::IdentifierReference<'a>> {

@@ -356,3 +356,28 @@ export function handle(value: string): number {
     let diff3 = patch_diff(p3);
     assert!(diff3.contains("-  if (value !== null) {") || diff3.contains("+  return 1;"), "diff:\n{diff3}");
 }
+
+#[test]
+fn validation_keeps_strict_boolean_checks_and_external_fallbacks() {
+    let code = "
+export function validate(input: { work: boolean, reason: Record<string, string> }) {
+  if ('work' in input && input.work === true) return []
+  const { reason } = input
+  return Object.keys(reason ?? {})
+}
+";
+    let report = scan_with_plan(&[("src/a.ts", code)], &["redundant-boolean-comparison", "unnecessary-condition"]);
+    for rule in ["redundant-boolean-comparison", "unnecessary-condition"] {
+        assert!(report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == rule), "{report}");
+        assert!(verified_move_for_rule(&report, rule).is_none(), "{rule}");
+    }
+}
+
+#[test]
+fn unused_type_exercises_and_test_helpers_are_preserved() {
+    for (path, body) in [("test/playground/channel.ts", "return 1"), ("src/api.ts", "const value: number = 1; void value")] {
+        let code = format!("function exercise() {{ {body} }}\nexport {{}}");
+        let report = scan_with_plan(&[(path, &code)], &["unused-binding"]);
+        assert!(verified_move_for_rule(&report, "unused-binding").is_none());
+    }
+}

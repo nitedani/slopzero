@@ -178,16 +178,13 @@ fn dropped_callback_promise_never_emits_void_catch_slop() {
 }
 
 #[test]
-fn await_in_loop_parallelizes_plain_and_result_push_loops() {
+fn await_in_loop_keeps_iteration_order_and_failure_boundaries() {
     let plain = "declare function notify(id: string): Promise<void>\n\
         export async function notifyAll(ids: string[]) {\n\
           for (const id of ids) {\n\
             await notify(id);\n\
           }\n\
         }\n";
-    let (_, after) = assert_rule_cured(&[("src/l1.ts", plain)], "src/l1.ts", "await-in-loop");
-    assert!(after.contains("await Promise.all(ids.map(async (id) =>"), "{after}");
-
     let pushed = "declare function loadItem(id: string): Promise<number>\n\
         export async function loadAll(ids: string[]) {\n\
           const results: number[] = [];\n\
@@ -196,8 +193,16 @@ fn await_in_loop_parallelizes_plain_and_result_push_loops() {
           }\n\
           return results;\n\
         }\n";
-    let (_, after_push) = assert_rule_cured(&[("src/l2.ts", pushed)], "src/l2.ts", "await-in-loop");
-    assert!(after_push.contains("await Promise.all(ids.map("), "{after_push}");
+    let io = "declare function readFile(id: string): Promise<string>
+export async function inspect(ids: string[]) {
+  for (const id of ids) await readFile(id)
+}
+";
+    for code in [plain, pushed, io] {
+        let (_, reported, plan) = run_plan(&[("src/loop.ts", code)], &["await-in-loop"]);
+        assert_eq!(reported.len(), 1);
+        assert!(plan.moves.is_empty());
+    }
 }
 
 #[test]
@@ -464,4 +469,19 @@ fn n15_async_read_before_await_ordering_reorders_and_passes_judge() {
         before_analysis.findings.len(),
         after_analysis.findings.len()
     );
+}
+
+#[test]
+fn shared_resource_awaits_and_assigned_async_methods_keep_their_contract() {
+    let code = "
+export async function read(target) {
+  const body = await readFile(target).catch(() => undefined)
+  const facts = await stat(target).catch(() => undefined)
+  return [body, facts]
+}
+dom.window.fetch = async url => ({ ok: true, url })
+";
+    let (_, reported, plan) = run_plan(&[("src/check.mjs", code)], &["async-without-await", "sequential-await"]);
+    assert_eq!(reported.len(), 2);
+    assert!(plan.moves.is_empty());
 }

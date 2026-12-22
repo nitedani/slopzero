@@ -195,7 +195,7 @@ impl Generator for TightenTypes {
                     {
                         return false;
                     }
-                    if matches!(c.cand.strategy, "strip-non-null" | "delete-stale-ts-ignore")
+                    if c.cand.strategy == "strip-non-null"
                         && c.cand.edits.iter().any(|e| file_is_excluded_or_missing_tsconfig(program, &program.files[e.file].path))
                     {
                         return false;
@@ -203,8 +203,8 @@ impl Generator for TightenTypes {
                     // Without the pre-pass typecheck on large repos, skip speculative blind cast strips
                     // (where `tsrs` did not prove redundancy) so batches aren't poisoned by TS2322/TS2345;
                     // keep `unnecessary-type-assertion`, `satisfies`, and runtime-guard variants.
-                    !((c.cand.strategy == "strip-type-assertion"
-                        && c.aims.iter().all(|&i| cx.reported[i].finding.rule.name() == "type-assertion"))
+                    !((matches!(c.cand.strategy, "strip-type-assertion" | "strip-double-cast")
+                        && c.aims.iter().all(|&i| cx.reported[i].finding.rule.name() != "unnecessary-type-assertion"))
                         || c.cand.strategy == "strip-unsafe-assertion")
                 })
                 .map(|c| (c.aims, c.cand))
@@ -412,7 +412,7 @@ export function loadBearing(x: unknown): number {
     }
 
     #[test]
-    fn upgrades_stale_and_reasoned_ts_ignore_without_fabricating_reason() {
+    fn only_upgrades_reasoned_ts_ignore_without_deleting_bare_directives() {
         let code = "\
 export function clean(): number {
   // @ts-ignore
@@ -429,8 +429,9 @@ export function bareRealError(): number {
 ";
         let (_, reported, result) = run_plan(&[("src/a.ts", code)], &["ts-ignore"]);
         assert_eq!(reported.len(), 3);
-        assert_eq!(result.moves.len(), 2, "stale + reasoned should fix; bare active must not invent a fake reason");
+        assert_eq!(result.moves.len(), 1);
         let combined = result.endstate.patch.files[0].after.as_deref().unwrap();
+        assert_eq!(combined.matches("@ts-ignore").count(), 2);
         assert!(combined.contains("@ts-expect-error legacy shim returns string"), "got:\n{combined}");
         assert!(!combined.contains("enforced by TypeScript"), "must not fabricate boilerplate reason:\n{combined}");
     }
@@ -569,47 +570,11 @@ export function emptyInit() {
     }
 
     #[test]
-    fn delete_stale_ts_ignore_removes_jsx_braces_cleanly() {
-        let code = "\
-export function Card() {
-  return (
-    <div>
-      {/* @ts-ignore */}
-      <span>ok</span>
-    </div>
-  )
-}
-";
-        let snapshot = Snapshot::from_texts(&[
-            ("package.json", r#"{ "name": "app", "private": true }"#),
-            ("tsconfig.json", r#"{"compilerOptions":{"strict":true,"jsx":"preserve"}}"#),
-            ("src/Card.tsx", code),
-        ]);
-        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let analysis = program::analyze(&snapshot, &policy).unwrap();
-        let file = analysis.program.file(&crate::model::RepoPath::new("src/Card.tsx")).unwrap();
-        let start = code.find("/* @ts-ignore */").unwrap() as u32;
-        let end = start + "/* @ts-ignore */".len() as u32;
-        let ctx = crate::front::rewrite::types::FileTypeContext {
-            file,
-            path: &analysis.program.files[file].path,
-            text: code,
-            is_root: true,
-            has_missing_types: false,
-            excluded_from_tsconfig: false,
-            supports_object_has_own: true,
-            assert_hint: None,
-            functions: &[],
-            findings: &[crate::front::rewrite::types::TypeFinding { index: 0, rule: "ts-ignore", file, start, end, witnesses: Vec::new() }],
-            enums: &[],
-        };
-        let cands = crate::front::rewrite::types::synthesize_file_type_fixes(&ctx);
-        let del = cands.iter().find(|c| c.cand.strategy == "delete-stale-ts-ignore").expect("expected delete-stale-ts-ignore candidate");
-        let edits: Vec<(u32, u32, &str)> = del.cand.edits.iter().map(|e| (e.start, e.end, e.text.as_str())).collect();
-        let after = crate::front::rewrite::apply_edits(code, &edits).unwrap();
-        assert!(!after.contains("@ts-ignore"), "comment must be removed:\n{after}");
-        assert!(!after.contains("{}"), "enclosing JSX braces must be removed cleanly:\n{after}");
-        assert!(after.contains("<span>ok</span>"), "sibling JSX element must remain:\n{after}");
+    fn jsx_ts_ignore_is_not_deleted() {
+        let code = "export function Card() { return <div>{/* @ts-ignore */}<span>ok</span></div> }";
+        let (_, reported, result) = run_plan(&[("src/Card.tsx", code)], &["ts-ignore"]);
+        assert_eq!(reported.len(), 1);
+        assert!(result.moves.is_empty());
     }
 
     #[test]

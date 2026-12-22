@@ -2067,8 +2067,24 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             (Expression::BooleanLiteral(bl), e) => (e, bl.value),
             _ => return None,
         };
-        // Never rewrite `x === false` / `x === true` unless `x` is proven to be a non-nullish boolean.
-        if !self.is_proven_non_null_boolean(other) {
+        // An `in` guard can validate a wire payload whose declared type is already boolean.
+        fn has_in_check(expr: &Expression<'_>) -> bool {
+            match expr.get_inner_expression() {
+                Expression::BinaryExpression(b) => b.operator == BinaryOperator::In,
+                Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => has_in_check(&l.left) || has_in_check(&l.right),
+                _ => false,
+            }
+        }
+        let guarded = self
+            .semantic
+            .nodes()
+            .ancestors(node)
+            .take_while(|n| !matches!(n.kind(), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)))
+            .any(|n| {
+                matches!(n.kind(), AstKind::LogicalExpression(l)
+                if l.operator == LogicalOperator::And && l.right.span().contains_inclusive(b.span) && has_in_check(&l.left))
+            });
+        if guarded || !self.is_proven_non_null_boolean(other) {
             return None;
         }
         if let Some(c) = self.fix_egraph_expr(f, "egraph-redundant-bool", "simplify redundant boolean comparison") {
@@ -4211,6 +4227,27 @@ impl<'f, 'a> SynthCx<'f, 'a> {
     // Part B: S2:PruneLocal (15 Rules)
     // ========================================================================
 
+    // A declared type cannot guarantee the contents of parsed input.
+    fn known_non_nullish(&self, expr: &Expression<'_>) -> bool {
+        let literal = |e: &Expression<'_>| {
+            matches!(
+                e.get_inner_expression(),
+                Expression::NumericLiteral(_)
+                    | Expression::BooleanLiteral(_)
+                    | Expression::StringLiteral(_)
+                    | Expression::BigIntLiteral(_)
+                    | Expression::TemplateLiteral(_)
+                    | Expression::ArrayExpression(_)
+                    | Expression::ObjectExpression(_)
+            )
+        };
+        let Expression::Identifier(id) = expr.get_inner_expression() else { return literal(expr) };
+        let scope = self.semantic.scoping();
+        let Some(symbol) = id.reference_id.get().and_then(|r| scope.get_reference(r).symbol_id()) else { return false };
+        matches!(self.semantic.nodes().kind(scope.symbol_declaration(symbol)), AstKind::VariableDeclarator(d)
+            if scope.symbol_flags(symbol).is_const_variable() && d.id.get_binding_identifier().is_some() && d.init.as_ref().is_some_and(literal))
+    }
+
     /// `unnecessary-condition`: `nonNull?.prop` -> `nonNull.prop`, `nonNull ?? d` -> `nonNull`, constant `if`/`?:`/`&&`/`||`.
     fn fix_unnecessary_condition(&self, f: &ExprFinding<'_>) -> Vec<RewriteCandidate> {
         let mut out = Vec::new();
@@ -4323,12 +4360,11 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                         }
                     }
                 }
-                AstKind::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce && !skip_chain_or_coalesce => {
-                    let keep = if f.message.contains("always nullish") {
-                        self.slice(l.right.span()).trim()
-                    } else {
-                        self.slice(l.left.span()).trim()
-                    };
+                AstKind::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
+                    if skip_chain_or_coalesce || !self.known_non_nullish(&l.left) {
+                        return out;
+                    }
+                    let keep = self.slice(l.left.span()).trim();
                     if let Some(c) = self.single_edit(
                         "prune-unnecessary-coalesce",
                         format!("replace unnecessary `??` with `{keep}`"),
@@ -4425,8 +4461,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                             AstKind::LogicalExpression(l) if l.left.span().contains_inclusive(OxcSpan::new(f.start, f.end)) => {
                                 if self.semantic.nodes().kind(cur).span() == l.left.span() {
                                     let kept = match (l.operator, truthy, falsy) {
-                                        (LogicalOperator::Coalesce, true, _) => Some(self.slice(l.left.span()).trim()),
-                                        (LogicalOperator::Coalesce, _, true) => Some(self.slice(l.right.span()).trim()),
+                                        (LogicalOperator::Coalesce, _, _) if !skip_chain_or_coalesce && self.known_non_nullish(&l.left) => {
+                                            Some(self.slice(l.left.span()).trim())
+                                        }
                                         (LogicalOperator::And, true, _) => Some(self.slice(l.right.span()).trim()),
                                         (LogicalOperator::And, _, true) => Some(self.slice(l.left.span()).trim()),
                                         (LogicalOperator::Or, true, _) => Some(self.slice(l.left.span()).trim()),
@@ -4637,6 +4674,14 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         }
     }
 
+    fn keep_function(&self, span: OxcSpan) -> bool {
+        self.ctx.is_test
+            || self.semantic.nodes().iter().any(|node| {
+                matches!(node.kind(), AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void
+                && span.contains_inclusive(u.span) && matches!(u.argument.get_inner_expression(), Expression::Identifier(_)))
+            })
+    }
+
     /// `unused-binding`: delete unused pure variable, destructured prop, import specifier/declaration, or local decl.
     fn fix_unused_binding(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         let node = self.node_at(f.start, f.end)?;
@@ -4732,7 +4777,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 AstKind::VariableDeclarator(d) => {
                     let (_, AstKind::VariableDeclaration(vd)) = self.parent(anc.id())? else { return None };
                     if let Some(init) = &d.init
-                        && !self.is_pure_span(init.span())
+                        && (!self.is_pure_span(init.span()) || init.get_inner_expression().is_function() && self.keep_function(init.span()))
                     {
                         return None;
                     }
@@ -4754,6 +4799,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                     );
                 }
                 AstKind::Function(fn_) if fn_.is_declaration() => {
+                    if self.keep_function(fn_.span) {
+                        return None;
+                    }
                     return self.delete_stmt("prune-unused-fn", "delete unused local function".to_string(), fn_.span.start, fn_.span.end);
                 }
                 AstKind::Class(cls) if cls.is_declaration() => {

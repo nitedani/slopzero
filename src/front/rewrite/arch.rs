@@ -1,4 +1,4 @@
-//! Semantic AST rewrite synthesis for S5:CleanArchitecture (+ anti-unification + N01/N03/N08/N09).
+//! Semantic AST rewrite synthesis for S5:CleanArchitecture (+ anti-unification + N01/N08/N09).
 
 use super::{
     FileRewriteCx, RewriteCandidate, TextReplacement, contains_ident, fresh_ident, header_insert_offset, line_indent, newline,
@@ -1256,96 +1256,14 @@ pub fn rewrite_edge_node_import(cx: &FileRewriteCx<'_>, import_span: Span) -> Op
     })
 }
 
-// ============================================================================
-// 9. N03: `module-state` -> `getGlobalObject` migration
-// ============================================================================
-
+/// Module state has a lifetime per module instance, even in projects with a global object helper.
 pub fn migrate_module_state_to_global_object(
-    cx: &FileRewriteCx<'_>,
-    decl_span: Span,
-    helper_name: &str,
-    helper_import_spec: &str,
+    _cx: &FileRewriteCx<'_>,
+    _decl_span: Span,
+    _helper_name: &str,
+    _helper_import_spec: &str,
 ) -> Option<RewriteCandidate> {
-    let nl = newline(cx.text);
-    let key = cx.path.as_str();
-    let edits = with_nodes(cx.path, cx.text, |prog, sem| {
-        let already_imported = prog.body.iter().any(|s| match s {
-            Statement::ImportDeclaration(d) => d.specifiers.as_ref().is_some_and(|specs| {
-                specs.iter().any(|sp| matches!(sp, ImportDeclarationSpecifier::ImportSpecifier(n) if n.local.name == helper_name))
-            }),
-            _ => false,
-        });
-        for stmt in &prog.body {
-            let (var_decl, is_exported, stmt_span) = match stmt {
-                Statement::VariableDeclaration(v) => (v, false, v.span),
-                Statement::ExportDeclaration(e) => match &e.declaration {
-                    Declaration::VariableDeclaration(v) => (v, true, e.span),
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            if var_decl.declarations.len() != 1 {
-                continue;
-            }
-            let d = &var_decl.declarations[0];
-            if d.span.start != decl_span.start {
-                continue;
-            }
-            let id = d.id.get_binding_identifier()?;
-            let init = d.init.as_ref()?;
-            let init_text = init.span().source_text(cx.text);
-            let semi = if stmt_span.source_text(cx.text).trim_end().ends_with(';') { ";" } else { "" };
-            let mut edits = Vec::new();
-            if !already_imported {
-                let ins = header_insert_offset(cx.text) as u32;
-                edits.push(rep(cx.file, ins, ins, format!("import {{ {helper_name} }} from '{helper_import_spec}'{semi}{nl}")));
-            }
-            match var_decl.kind {
-                VariableDeclarationKind::Const => {
-                    let type_ann = d.type_annotation.as_ref().map(|t| t.span.source_text(cx.text)).unwrap_or("");
-                    let exp = if is_exported { "export " } else { "" };
-                    let replacement = format!("{exp}const {}{type_ann} = {helper_name}('{key}', {init_text}){semi}", id.name);
-                    edits.push(rep(cx.file, stmt_span.start, stmt_span.end, replacement));
-                }
-                VariableDeclarationKind::Let if !is_exported => {
-                    let sym = id.symbol_id.get()?;
-                    let used = BTreeSet::new();
-                    let container = fresh_ident(&used, cx.text, "globalObject");
-                    let field = id.name.as_str();
-                    let init_prop = if let Some(ann) = &d.type_annotation {
-                        let ty = ann.type_annotation.span().source_text(cx.text);
-                        format!("const {container}: {{ {field}: {ty} }} = {helper_name}('{key}', {{ {field}: {init_text} }}){semi}")
-                    } else {
-                        format!("const {container} = {helper_name}('{key}', {{ {field}: {init_text} }}){semi}")
-                    };
-                    edits.push(rep(cx.file, stmt_span.start, stmt_span.end, init_prop));
-                    for r in sem.scoping().get_resolved_references(sym) {
-                        let sp = sem.nodes().kind(r.node_id()).span();
-                        let parent = sem.nodes().parent_kind(r.node_id());
-                        let replacement = if matches!(parent, AstKind::ObjectProperty(p) if p.shorthand) {
-                            format!("{field}: {container}.{field}")
-                        } else {
-                            format!("{container}.{field}")
-                        };
-                        edits.push(rep(cx.file, sp.start, sp.end, replacement));
-                    }
-                }
-                _ => return None,
-            }
-            return Some(edits);
-        }
-        None
-    })??;
-    if !valid_file_edits(cx, &edits) {
-        return None;
-    }
-    Some(RewriteCandidate {
-        strategy: "module-state-to-global-object",
-        step: format!("migrate module state in {} to `{helper_name}('{key}', ...)`", cx.path),
-        edits,
-        text: None,
-        cascading: false,
-    })
+    None
 }
 
 // ============================================================================

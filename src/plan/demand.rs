@@ -130,6 +130,20 @@ impl<'p> At<'_, 'p> {
         Move { kind: MoveKind::Delete, edits, aims: vec![self.aim], proof: Proof::Demand { sites }, steps, text: None }
     }
 
+    fn reexporters<'a>(&'a self, name: &'a str) -> impl Iterator<Item = FileId> + 'a {
+        let program = self.program();
+        program.files.iter().enumerate().filter_map(move |(file, facts)| {
+            facts
+                .exports
+                .iter()
+                .any(|e| {
+                    matches!(&e.source, ExportSource::Reexport { import, name: imported }
+                    if imported == name && program.imports.target(file, *import) == Some(self.file))
+                })
+                .then_some(file)
+        })
+    }
+
     /// `delete` for a local export nothing reads, `export` dropped for one only its module reads,
     /// and the re-export statement cut for a re-export nothing imports.
     fn unused_export(&self) -> Option<Move> {
@@ -140,6 +154,10 @@ impl<'p> At<'_, 'p> {
             return None;
         }
         let name = &export.name;
+        // A dead barrel still needs this binding until its own re-export is removed.
+        if self.reexporters(name).any(|file| file != self.file) {
+            return None;
+        }
         match &export.source {
             ExportSource::Local { used_locally } => {
                 let decl = decls_in(program, self.file).find(|d| top(program, *d).exports.contains(&index))?;
@@ -271,14 +289,7 @@ impl<'p> At<'_, 'p> {
         // Referrers include consumers further along the re-export chain.
         // Retarget its immediate edges too, even when no declaration owns them.
         let mut importers: BTreeSet<FileId> = referrers.iter().map(|r| r.file).collect();
-        for (file, facts) in program.files.iter().enumerate() {
-            if facts.exports.iter().any(|e| {
-                matches!(&e.source, ExportSource::Reexport { import, name }
-                if program.imports.target(file, *import) == Some(self.file) && *name == export.name)
-            }) {
-                importers.insert(file);
-            }
-        }
+        importers.extend(self.reexporters(&export.name));
         let mut edits: Vec<Edit> =
             importers.iter().map(|&importer| Edit::Retarget { importer, via: self.file, decls: vec![decl] }).collect();
         let home_path = &program.files[home].path;
@@ -882,6 +893,20 @@ mod tests {
         assert!(deletes.iter().all(|m| matches!(m.proof, Proof::Demand { sites: 0 })));
         let after = loads(&program, &deletes[1].edits);
         assert!(after.iter().all(|(path, heads)| !path.starts_with("src/old") || heads.is_empty()), "{after:?}");
+    }
+
+    #[test]
+    fn named_reexports_keep_the_source_export_even_when_the_alias_is_unused() {
+        let main = ("src/main.ts", "import { store } from './barrel'; console.log(store)");
+        let barrel = ("src/barrel.ts", "export { store, nodeStoreFs as fs } from './store'");
+        let source = ("src/store.ts", "export function nodeStoreFs() { return {} }\nexport const store = nodeStoreFs()");
+        let (program, rules, moves) = moves(&[APP, main, barrel, source]);
+        assert_eq!(rules.iter().filter(|r| *r == "unused-export").count(), 2);
+        let deletes = of(&moves, MoveKind::Delete);
+        let [one] = deletes[..] else { panic!("{moves:?}") };
+        let patch = crate::plan::patch::materialize(&program, &one.edits).unwrap();
+        assert_eq!(patch.files.len(), 1);
+        assert_eq!(patch.files[0].path.as_str(), barrel.0);
     }
 
     #[test]

@@ -1095,6 +1095,7 @@ fn filter_tsrs_with_checker(context: &mut RuleContext, visited: P<Node>, start: 
                 "no-redundant-type-constituents" => partially_covered_alias(checker, visited, node()),
                 "no-unnecessary-type-arguments" => intentional_arguments(project, checker, visited),
                 "no-unnecessary-type-conversion" => tty_conversion(visited),
+                "no-base-to-string" => object_branch_exited(checker, node(), bindings),
                 "no-unnecessary-boolean-literal-compare" => uncertain_boolean(project, checker, visited),
                 "prefer-nullish-coalescing" => inside_runtime_assert(checker, node()) || requires_boolean(checker, node()),
                 "prefer-optional-chain" => {
@@ -1727,6 +1728,10 @@ fn async_contract(checker: &mut Checker, function: P<Node>) -> bool {
     if !server_file {
         return false;
     }
+    exported_function(checker, file, function)
+}
+
+fn exported_function(checker: &mut Checker, file: P<SourceFile>, function: P<Node>) -> bool {
     if ancestors(function)
         .take_while(|&n| n == function || !tsrs_ast::is_function_like(n))
         .any(|n| n.modifier_nodes().iter().any(|m| m.kind() == Kind::ExportKeyword))
@@ -2238,10 +2243,36 @@ fn meaningful_parameter(checker: &mut Checker, owner: P<Node>, parameter: P<Node
     }) {
         return true;
     }
-    owner.type_node().is_some_and(|t| references(checker, t, symbol))
-        && ancestors(owner)
-            .take_while(|n| n.kind() != Kind::Block)
-            .any(|n| tsrs_ast::has_syntactic_modifier(n, tsrs_ast::ModifierFlags::Export))
+    if !tsrs_ast::is_function_like(owner) {
+        return false;
+    }
+    let Some(file) = tsrs_ast::get_source_file_of_node(owner) else { return false };
+    let exported = exported_function(checker, file, owner);
+    if owner.type_node().is_some_and(|t| references(checker, t, symbol)) {
+        // A caller choosing the result of parse<T>(raw: string): T is still making a cast.
+        return exported && owner.body().is_none();
+    }
+    if exported && owner.type_node().is_none() {
+        return true;
+    }
+    if !owner.parameters().iter().any(|&p| references(checker, p, symbol)) {
+        return false;
+    }
+    if exported && owner.type_node().is_some_and(|t| t.kind() == Kind::VoidKeyword) {
+        return true;
+    }
+    let Some(name) = owner.name().or_else(|| owner.parent().filter(|&p| tsrs_ast::is_variable_declaration(p)).and_then(|p| p.name()))
+    else {
+        return false;
+    };
+    let Some(callee) = checker.get_symbol_at_location_exported(name) else { return false };
+    checker.get_references_to_symbol_in_file(file, callee).into_iter().any(|reference| {
+        non_paren_parent(reference).is_some_and(|call| {
+            tsrs_ast::is_call_expression(call)
+                && !call.type_arguments().is_empty()
+                && call.expression().map(tsrs_ast::skip_parentheses) == Some(reference)
+        })
+    })
 }
 
 /// Removing an alias removes every arm, even if only one literal is covered.
@@ -2273,6 +2304,15 @@ fn intentional_arguments(project: &tsrs_compiler::Program, checker: &mut Checker
     {
         return true;
     }
+    fn nested(node: P<Node>) -> bool {
+        tsrs_ast::has_type_arguments(node) && !node.type_arguments().is_empty() || node.for_each_child(&mut nested)
+    }
+    if matches!(node.kind(), Kind::CallExpression | Kind::NewExpression)
+        && (node.type_arguments().iter().any(|&arg| nested(arg))
+            || checker.get_contextual_type_exported(node, ContextFlags::None).is_some())
+    {
+        return true;
+    }
     node.type_arguments().last().is_some_and(|&arg| {
         arg.kind() == Kind::ConditionalType || checker.get_type_from_type_node_exported(arg).flags().intersects(TypeFlags::Conditional)
     })
@@ -2284,7 +2324,55 @@ fn tty_conversion(node: P<Node>) -> bool {
         Kind::PrefixUnaryExpression => Some(node.as_prefix_unary_expression().operand),
         _ => None,
     };
-    arg.map(tsrs_ast::skip_parentheses).is_some_and(|n| n.kind() == Kind::PropertyAccessExpression && n.name().unwrap().text() == "isTTY")
+    fn tty(expr: P<Node>) -> bool {
+        let expr = tsrs_ast::skip_parentheses(expr);
+        match expr.kind() {
+            Kind::PropertyAccessExpression => expr.name().unwrap().text() == "isTTY",
+            Kind::PrefixUnaryExpression => {
+                let unary = expr.as_prefix_unary_expression();
+                unary.operator == Kind::ExclamationToken && tty(unary.operand)
+            }
+            Kind::BinaryExpression => {
+                let b = expr.as_binary_expression();
+                matches!(b.operator_token.kind(), Kind::AmpersandAmpersandToken | Kind::BarBarToken) && (tty(b.left) || tty(b.right()))
+            }
+            _ => false,
+        }
+    }
+    arg.is_some_and(tty)
+}
+
+fn object_branch_exited(checker: &mut Checker, value: P<Node>, bindings: &Bindings) -> bool {
+    if !tsrs_ast::is_identifier(value) {
+        return false;
+    }
+    let Some(decl) = checker.get_symbol_at_location_exported(value).and_then(|s| s.value_declaration()) else { return false };
+    for block in ancestors(value).take_while(|&n| !tsrs_ast::is_function_like(n)).filter(|n| n.kind() == Kind::Block) {
+        for &stmt in block.statements().iter().take_while(|s| s.end() <= value.pos()) {
+            if stmt.kind() != Kind::IfStatement {
+                continue;
+            }
+            let branch = stmt.as_if_statement();
+            let test = tsrs_ast::skip_parentheses(branch.expression);
+            if test.kind() != Kind::BinaryExpression {
+                continue;
+            }
+            let binary = test.as_binary_expression();
+            if binary.operator_token.kind() == Kind::EqualsEqualsEqualsToken
+                && binary.left.kind() == Kind::TypeOfExpression
+                && binary.right().kind() == Kind::StringLiteral
+                && binary.right().text() == "object"
+                && let Some(subject) = binary.left.expression().map(tsrs_ast::skip_parentheses)
+                && tsrs_ast::is_identifier(subject)
+                && bindings.unchanged(subject, decl)
+                && bindings.unchanged(value, decl)
+                && terminates(checker, branch.then_statement)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn uncertain_boolean(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
@@ -2403,16 +2491,31 @@ impl Checks {
 
 fn needed_assertion(project: &tsrs_compiler::Program, checker: &mut Checker, node: P<Node>) -> bool {
     let Some(expr) = node.expression().map(tsrs_ast::skip_parentheses) else { return false };
+    // A second tsconfig can enable noUncheckedIndexedAccess for the same source.
+    if node.kind() == Kind::NonNullExpression && expr.kind() == Kind::ElementAccessExpression {
+        return true;
+    }
     if tsrs_ast::is_assertion_expression(node) {
         if tsrs_ast::is_assertion_expression(expr) || node.parent().is_some_and(tsrs_ast::is_assertion_expression) {
             return true;
         }
-        if (expr.kind() == Kind::FalseKeyword
-            && node.type_node().is_some_and(|t| t.kind() == Kind::BooleanKeyword)
-            && inside_runtime_assert(checker, node))
-            || non_paren_parent(node).is_some_and(|p| {
-                p.kind() == Kind::Parameter && p.type_node().is_none() && node.type_node().is_some_and(|t| t.kind() == Kind::UnionType)
+        // Literal assertions can set the type of mutable fields inferred by a generic call.
+        if matches!(expr.kind(), Kind::ArrayLiteralExpression | Kind::ObjectLiteralExpression)
+            || non_paren_parent(node).is_some_and(|p| match p.kind() {
+                Kind::BindingElement => true,
+                Kind::Parameter => p.type_node().is_none(),
+                Kind::VariableDeclaration => p.type_node().is_none() && tsrs_ast::is_let(p),
+                Kind::PropertyAssignment => {
+                    matches!(
+                        expr.kind(),
+                        Kind::TrueKeyword | Kind::FalseKeyword | Kind::NullKeyword | Kind::StringLiteral | Kind::NumericLiteral
+                    ) || tsrs_ast::is_identifier(expr) && expr.text() == "undefined"
+                }
+                _ => false,
             })
+            || expr.kind() == Kind::FalseKeyword
+                && node.type_node().is_some_and(|t| t.kind() == Kind::BooleanKeyword)
+                && inside_runtime_assert(checker, node)
         {
             return true;
         }
@@ -3029,19 +3132,23 @@ fn bound_uses(semantic: &Semantic, node: NodeId) -> bool {
     if tested(access) {
         return true;
     }
-    let Expression::Identifier(receiver) = member.object.get_inner_expression() else { return false };
-    let Some(origin) = receiver.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
-    // A descriptor stores the function. Its receiver is the object supplied to call/apply.
-    let descriptor = if let AstKind::VariableDeclarator(d) = nodes.kind(scoping.symbol_declaration(origin))
-        && let Some(Expression::CallExpression(c)) = d.init.as_ref().map(Expression::get_inner_expression)
-        && let Some(m) = c.callee.as_member_expression()
-    {
-        matches!(member.property.name.as_str(), "get" | "set" | "value")
-            && m.static_property_name().is_some_and(|name| name == "getOwnPropertyDescriptor")
-            && matches!(m.object(),Expression::Identifier(object) if matches!(object.name.as_str(),"Object"|"Reflect"))
-    } else {
-        false
+    let object = member.object.get_inner_expression();
+    let source = match object {
+        Expression::Identifier(receiver) => {
+            receiver.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).and_then(|origin| {
+                match nodes.kind(scoping.symbol_declaration(origin)) {
+                    AstKind::VariableDeclarator(d) => d.init.as_ref().map(Expression::get_inner_expression),
+                    _ => None,
+                }
+            })
+        }
+        _ => Some(object),
     };
+    // A descriptor stores the function. Its receiver is the object supplied to call/apply.
+    let descriptor = matches!(member.property.name.as_str(), "get" | "set" | "value")
+        && matches!(source, Some(Expression::CallExpression(c))
+            if c.callee.is_specific_member_access("Object", "getOwnPropertyDescriptor")
+            || c.callee.is_specific_member_access("Reflect", "getOwnPropertyDescriptor"));
     let descriptor_call = |id| {
         let parent = nodes.parent_id(id);
         let AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
@@ -3060,7 +3167,17 @@ fn bound_uses(semantic: &Semantic, node: NodeId) -> bool {
     else {
         return false;
     };
-    if d.init.as_ref().is_none_or(|e| e.get_inner_expression().span() != member.span) {
+    let Some(init) = &d.init else { return false };
+    let mut capture = access;
+    loop {
+        match nodes.parent_kind(capture) {
+            AstKind::ParenthesizedExpression(_) | AstKind::ChainExpression(_) => {}
+            AstKind::LogicalExpression(l) if descriptor && l.operator == oxc_syntax::operator::LogicalOperator::Coalesce => {}
+            _ => break,
+        }
+        capture = nodes.parent_id(capture);
+    }
+    if init.span() != nodes.kind(capture).span() {
         return false;
     }
     let Some(local) = d.id.get_binding_identifier().and_then(|id| id.symbol_id.get()) else { return false };
@@ -3075,13 +3192,29 @@ fn bound_uses(semantic: &Semantic, node: NodeId) -> bool {
                 AstKind::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "bind" | "call" | "apply") => {
                     let AstKind::CallExpression(c) = nodes.parent_kind(parent) else { return false };
                     c.callee.span() == m.span
-                        && matches!(c.arguments.first(),Some(Argument::Identifier(id))
-                    if id.reference_id.get().and_then(|r|scoping.get_reference(r).symbol_id())==Some(origin))
-                        && !scoping.get_resolved_references(origin).any(|r| r.is_write())
+                        && c.arguments.first().and_then(Argument::as_expression).is_some_and(|arg| same_receiver(semantic, object, arg))
                 }
                 _ => false,
             }
         })
+}
+
+fn same_receiver(semantic: &Semantic, original: &Expression, supplied: &Expression) -> bool {
+    let scope = semantic.scoping();
+    match (original.get_inner_expression(), supplied.get_inner_expression()) {
+        (Expression::Identifier(a), Expression::Identifier(b)) => {
+            let symbol = |id: &oxc_ast::ast::IdentifierReference| id.reference_id.get().and_then(|r| scope.get_reference(r).symbol_id());
+            a.name == b.name && symbol(a) == symbol(b) && symbol(a).is_none_or(|s| !scope.get_resolved_references(s).any(|r| r.is_write()))
+        }
+        (Expression::StaticMemberExpression(a), Expression::StaticMemberExpression(b)) => {
+            a.property.name == b.property.name && same_receiver(semantic, &a.object, &b.object)
+        }
+        (Expression::ComputedMemberExpression(a), Expression::ComputedMemberExpression(b)) => {
+            same_receiver(semantic, &a.object, &b.object) && same_receiver(semantic, &a.expression, &b.expression)
+        }
+        (Expression::StringLiteral(a), Expression::StringLiteral(b)) => a.value == b.value,
+        _ => false,
+    }
 }
 
 /// A setter closes over a specific state cell. Its name alone cannot identify it.

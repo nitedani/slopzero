@@ -203,7 +203,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "unsafe-template-value" => self.fix_unsafe_template_value(target, &mut out),
             "unvalidated-postmessage-origin" => self.fix_unvalidated_postmessage(target, &mut out),
             "log-and-rethrow" => self.fix_log_and_rethrow(target, &mut out),
-            "toctou-across-await" => self.fix_toctou_across_await(target, &mut out),
             "stale-check-after-await" => self.fix_stale_check_after_await(target, &mut out),
             "raw-sql" => self.fix_raw_sql(target, &mut out),
             "url-credential-leak-in-log" | "url-credential-redaction-in-logs" => self.fix_url_credential_redaction(target, &mut out),
@@ -1033,40 +1032,17 @@ impl<'a, 's> SafetyCx<'a, 's> {
         let AstKind::AssignmentExpression(assign) = assign_node.kind() else { return };
         let AssignmentTarget::ComputedMemberExpression(member) = &assign.left else { return };
         let key_txt = self.slice(member.expression.span()).trim();
-        let guard = format!("if ({key_txt} === '__proto__' || {key_txt} === 'constructor' || {key_txt} === 'prototype') continue;");
-
-        // Insert guard at top of enclosing `for..in` / `for..of` loop body if present.
-        let enclosing_loop = self.ancestors(assign_node.id()).take_while(|(_, k)| !is_fn_kind(k)).find_map(|(_, k)| match k {
-            AstKind::ForInStatement(f) => Some(&f.body),
-            AstKind::ForOfStatement(f) => Some(&f.body),
-            _ => None,
-        });
-        if let Some(loop_body) = enclosing_loop {
-            let edit = match loop_body {
-                Statement::BlockStatement(b) => {
-                    if let Some(first) = b.body.first() {
-                        self.insert_before_stmt(first.span(), &guard)
-                    } else {
-                        self.insert_before_block_close(b.span, &guard)
-                    }
-                }
-                single => {
-                    let indent = self.stmt_indent(single.span());
-                    let body_txt = self.slice(single.span());
-                    (
-                        single.span().start,
-                        single.span().end,
-                        format!("{{{}{indent}  {guard}{}{indent}  {body_txt}{}{indent}}}", self.nl, self.nl, self.nl),
-                    )
-                }
-            };
-            self.push_candidate(
-                out,
-                "guard-proto-pollution-loop",
-                format!("skip `__proto__`/`constructor`/`prototype` key `{key_txt}` at {}:{}", self.cx.path, target.line),
-                vec![edit],
-                false,
-            );
+        // A loop may be copying legitimate own properties with these names.
+        if self.ancestors(assign_node.id()).take_while(|(_, k)| !is_fn_kind(k)).any(|(_, k)| {
+            matches!(
+                k,
+                AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_)
+                    | AstKind::ForStatement(_)
+                    | AstKind::WhileStatement(_)
+                    | AstKind::DoWhileStatement(_)
+            )
+        }) {
             return;
         }
 
@@ -2125,44 +2101,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
             }
         }
         out
-    }
-
-    /// 39. `toctou-across-await` (P2)
-    fn fix_toctou_across_await(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        // Witnesses: [0] check (`map.has(k)` / `existsSync(p)`), [1] await, [2] write (`map.set(k, v)`).
-        if target.hints.len() < 3 {
-            return;
-        }
-        let (check_s, check_e, _) = target.hints[0];
-        let (write_s, write_e, _) = target.hints[2];
-        let Some(write_node) = self.find_overlapping(write_s, write_e, |k| matches!(k, AstKind::CallExpression(_))) else {
-            return;
-        };
-        let Some((_, write_stmt_span)) = self.enclosing_statement(write_node.id()) else { return };
-        let check_if = self.find_innermost(check_s, check_e, |k| matches!(k, AstKind::IfStatement(_)));
-        let check_expr = self.text().get(check_s as usize..check_e as usize).map(str::trim).unwrap_or("");
-        if check_expr.is_empty() {
-            return;
-        }
-        let guard = if let Some(if_node) = check_if
-            && let AstKind::IfStatement(if_stmt) = if_node.kind()
-        {
-            let test_txt = self.slice(if_stmt.test.span()).trim();
-            if if_stmt.span.contains_inclusive(write_stmt_span) {
-                format!("if (!({test_txt})) return;")
-            } else {
-                format!("if ({test_txt}) return;")
-            }
-        } else {
-            format!("if ({check_expr}) return;")
-        };
-        self.push_candidate(
-            out,
-            "recheck-after-await-toctou",
-            format!("re-validate shared state after `await` before write at {}:{}", self.cx.path, target.line),
-            vec![self.insert_before_stmt(write_stmt_span, &guard)],
-            false,
-        );
     }
 
     /// 40. `stale-check-after-await` (P1)

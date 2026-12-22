@@ -403,7 +403,7 @@ fn s5_call_site_ritual_synthesizes_composed_helper() {
 }
 
 #[test]
-fn s5_n03_module_state_migrates_to_repo_global_object_helper() {
+fn module_state_stays_local_even_with_a_global_object_helper() {
     let report = scan(
         &[
             APP_PKG,
@@ -424,8 +424,8 @@ fn s5_n03_module_state_migrates_to_repo_global_object_helper() {
         ],
         &["--only", "module-state"],
     );
-    let diffs = verified_diffs(&report);
-    assert!(diffs.iter().any(|d| d.contains("getGlobalObject('src/cache.ts', {})")), "diffs={diffs:#?}");
+    assert!(report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "module-state"));
+    assert!(verified_diffs(&report).is_empty());
 }
 
 #[test]
