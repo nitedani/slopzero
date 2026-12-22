@@ -229,14 +229,18 @@ fn sequential_await_combines_independent_and_respects_outer_writes() {
 }
 
 #[test]
-fn await_non_promise_strips_and_cascades_when_last_await() {
+fn await_non_promise_cascades_when_last_await_and_skips_plain_strip() {
     let with_other = "function calc(): number { return 7; }\n\
         export async function run() {\n\
           await Promise.resolve();\n\
           return (await calc()).toFixed(1);\n\
         }\n";
-    let (_, after) = assert_rule_cured(&[("src/n1.ts", with_other)], "src/n1.ts", "await-non-promise");
-    assert!(after.contains("return calc().toFixed(1);"), "{after}");
+    let (_, reported_plain, plan_plain) = run_plan(&[("src/n1.ts", with_other)], &[]);
+    assert!(reported_plain.iter().any(|r| r.finding.rule.name() == "await-non-promise"));
+    assert!(
+        !plan_plain.moves.iter().any(|m| matches!(m.mv.proof, Proof::Semantic { strategy: "await-non-promise-strip", .. })),
+        "await-non-promise-strip is removed"
+    );
 
     // Last await inside a closed async fn -> cascades sync-ification so `async-without-await` doesn't regress
     let last_await = "function calc(): number { return 7; }\n\
@@ -295,12 +299,13 @@ fn unawaited_return_in_try_adds_await() {
 }
 
 #[test]
-fn await_inside_promise_combinator_strips_all_inner_awaits() {
+fn await_inside_promise_combinator_is_not_blindly_stripped() {
     let code = "export async function run(a, b) {\n\
           return await Promise.all([await a(), await b()]);\n\
         }\n";
-    let (_, after) = assert_rule_cured(&[("src/c.js", code)], "src/c.js", "await-inside-promise-combinator");
-    assert!(after.contains("Promise.all([a(), b()])"), "{after}");
+    let (_, reported, plan) = run_plan(&[("src/c.js", code)], &[]);
+    assert!(reported.iter().any(|r| r.finding.rule.name() == "await-inside-promise-combinator"));
+    assert!(!plan.moves.iter().any(|m| matches!(m.mv.proof, Proof::Semantic { strategy: "await-inside-promise-combinator-strip", .. })));
 }
 
 #[test]
@@ -348,7 +353,7 @@ fn sync_io_in_async_handler_rewrites_to_fs_promises() {
 
 #[test]
 fn seven_promise_correctness_rules_all_verified_by_judge() {
-    // 1. async-promise-executor
+    // 1. async-promise-executor (unsafe IIFE auto-rewrite removed; finding still reported)
     let ape = "declare function load(): Promise<number>\n\
         export function run(): Promise<number> {\n\
           return new Promise<number>(async (resolve, reject) => {\n\
@@ -356,8 +361,9 @@ fn seven_promise_correctness_rules_all_verified_by_judge() {
             resolve(v);\n\
           });\n\
         }\n";
-    let (_, after_ape) = assert_rule_cured(&[("src/ape.ts", ape)], "src/ape.ts", "async-promise-executor");
-    assert!(!after_ape.contains("new Promise<number>(async"), "{after_ape}");
+    let (_, reported_ape, plan_ape) = run_plan(&[("src/ape.ts", ape)], &[]);
+    assert!(reported_ape.iter().any(|r| r.finding.rule.name() == "async-promise-executor"));
+    assert!(!plan_ape.moves.iter().any(|m| matches!(m.mv.proof, Proof::Semantic { strategy: "async-promise-executor-iife", .. })));
 
     // 2. promise-constructor-antipattern
     let pca = "declare function load(): Promise<number>\n\
@@ -369,7 +375,7 @@ fn seven_promise_correctness_rules_all_verified_by_judge() {
     let (_, after_pca) = assert_rule_cured(&[("src/pca.ts", pca)], "src/pca.ts", "promise-constructor-antipattern");
     assert!(after_pca.contains("return load();"), "{after_pca}");
 
-    // 3. promise-executor-return
+    // 3. promise-executor-return (auto-rewrite removed; finding still reported)
     let per = "const cache = new Map<string, string>();\n\
         export function read(key: string, load: (k: string) => string) {\n\
           return new Promise<string>((resolve) => {\n\
@@ -378,18 +384,20 @@ fn seven_promise_correctness_rules_all_verified_by_judge() {
             resolve(load(key));\n\
           });\n\
         }\n";
-    let (_, after_per) = assert_rule_cured(&[("src/per.ts", per)], "src/per.ts", "promise-executor-return");
-    assert!(after_per.contains("{ resolve(hit); return; }"), "{after_per}");
+    let (_, reported_per, plan_per) = run_plan(&[("src/per.ts", per)], &[]);
+    assert!(reported_per.iter().any(|r| r.finding.rule.name() == "promise-executor-return"));
+    assert!(plan_per.moves.iter().all(|m| m.mv.kind != MoveKind::RepairAsync));
 
-    // 4. promise-finally-return-value
+    // 4. promise-finally-return-value (auto-rewrite removed; finding still reported)
     let pfrv = "declare function load(): Promise<number>\n\
         export function withFinally() {\n\
           return load().finally(() => {\n\
             return 42;\n\
           });\n\
         }\n";
-    let (_, after_pfrv) = assert_rule_cured(&[("src/pfrv.ts", pfrv)], "src/pfrv.ts", "promise-finally-return-value");
-    assert!(!after_pfrv.contains("return 42"), "{after_pfrv}");
+    let (_, reported_pfrv, plan_pfrv) = run_plan(&[("src/pfrv.ts", pfrv)], &[]);
+    assert!(reported_pfrv.iter().any(|r| r.finding.rule.name() == "promise-finally-return-value"));
+    assert!(plan_pfrv.moves.iter().all(|m| m.mv.kind != MoveKind::RepairAsync));
 
     // 5. invalid-promise-combinator-args (in JS where combinator rule runs)
     let ipca = "export function both(a, b) {\n\

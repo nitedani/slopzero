@@ -18,7 +18,6 @@ pub const SAFETY_RULES: &[&str] = &[
     "unreasoned-disable",
     "mixed-plus-operands",
     "unescaped-template-context",
-    "inconsistent-return",
     "prototype-pollution-key",
     "url-authority-injection",
     "array-callback-return",
@@ -274,7 +273,7 @@ mod tests {
 
     #[test]
     fn covers_all_62_stream_s2_rules() {
-        assert_eq!(SAFETY_RULES.len(), 46);
+        assert_eq!(SAFETY_RULES.len(), 45);
         assert_eq!(RESOURCE_RULES.len(), 20);
     }
 
@@ -314,7 +313,7 @@ export function perEnv<S>(init: (e: object) => S) {
         let src = "export function first(user: { name?: { first: string } }) {\n  const name = user.name\n  if (name == null) {\n    console.warn('no name')\n  }\n  return name.first\n}\n";
         let (rules, applied) = run_seeds(&[("src/a.ts", src)]);
         assert!(rules.contains(&"null-deref-on-feasible-path".to_string()), "{rules:?}");
-        assert!(applied.iter().any(|(k, text, _)| *k == MoveKind::RepairSafety && text.contains("return undefined;")));
+        assert!(applied.iter().any(|(k, text, _)| *k == MoveKind::RepairSafety && text.contains("return undefined\n")));
         assert!(applied.iter().any(|(k, text, _)| *k == MoveKind::RepairSafety && text.contains("name?.first")));
     }
 
@@ -327,11 +326,11 @@ export function perEnv<S>(init: (e: object) => S) {
     }
 
     #[test]
-    fn unreasoned_disable_is_removed() {
+    fn unreasoned_disable_is_not_auto_deleted() {
         let src = "// eslint-disable-next-line no-console\nexport function run(x: number): number {\n  return x + 1\n}\n";
         let (rules, applied) = run_seeds(&[("src/a.ts", src)]);
         assert!(rules.contains(&"unreasoned-disable".to_string()), "{rules:?}");
-        assert!(applied.iter().any(|(_, text, _)| !text.contains("eslint-disable")), "{applied:?}");
+        assert!(applied.is_empty(), "must not auto-delete disable comments: {applied:?}");
     }
 
     #[test]
@@ -348,11 +347,11 @@ export function perEnv<S>(init: (e: object) => S) {
     }
 
     #[test]
-    fn finally_overrides_error_and_race_timer_leak_repair_cleanly() {
+    fn finally_overrides_error_is_not_rewritten_and_race_timer_leak_repairs_cleanly() {
         let fin = "export function load(read: () => string) {\n  try {\n    return read()\n  } finally {\n    return null\n  }\n}\n";
         let (rules, applied) = run_seeds(&[("src/f.ts", fin)]);
         assert!(rules.contains(&"finally-overrides-error".to_string()), "{rules:?}");
-        assert!(applied.iter().any(|(k, text, _)| *k == MoveKind::RepairResource && !text.contains("finally")), "{applied:?}");
+        assert!(applied.is_empty(), "must not auto-remove/relocate finally exits: {applied:?}");
 
         let race = "export async function withTimeout(work: Promise<string>, ms: number) {\n  return await Promise.race([work, new Promise<string>((_, reject) => setTimeout(reject, ms))])\n}\n";
         let (rules2, applied2) = run_seeds(&[("src/r.ts", race)]);
@@ -367,6 +366,49 @@ export function perEnv<S>(init: (e: object) => S) {
         let (rules, applied) = run_seeds(&[("src/s.ts", with_sig)]);
         assert!(rules.contains(&"leaked-listener".to_string()), "{rules:?}");
         assert!(applied.iter().any(|(_, text, _)| text.contains("{ signal }")), "{applied:?}");
+    }
+
+    #[test]
+    fn uncleaned_listener_effect_cleanup_hoists_throttle_handler() {
+        let src = "\
+import { useEffect } from 'react'
+declare function throttle<T extends (...args: unknown[]) => void>(fn: T, ms: number): T
+export function Scroller(fn: () => void) {
+  useEffect(() => {
+    window.addEventListener('scroll', throttle(fn, 300))
+  }, [fn])
+}
+";
+        let snapshot = Snapshot::from_texts(&[("package.json", r#"{ "name": "app", "private": true }"#), ("src/Scroller.tsx", src)]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
+        let file = analysis.program.file(&crate::model::RepoPath::new("src/Scroller.tsx")).unwrap();
+        let facts = &analysis.program.files[file];
+        let fcx = FileRewriteCx { file, path: &facts.path, text: src, facts };
+        let effect_start = src.find("useEffect(").unwrap() as u32;
+        let effect_end = src.find("}, [fn])").unwrap() as u32 + "}, [fn])".len() as u32;
+        let call_start = src.find("window.addEventListener('scroll', throttle(fn, 300))").unwrap() as u32;
+        let call_end = call_start + "window.addEventListener('scroll', throttle(fn, 300))".len() as u32;
+        let target = crate::front::rewrite::safety::SafetyTarget {
+            rule: "uncleaned-resource",
+            start: effect_start,
+            end: effect_end,
+            line: 4,
+            message: "effect adds a listener without removing it",
+            hints: vec![(call_start, call_end, "addEventListener")],
+            function: crate::front::rewrite::safety::SafetyFunctionIntent::default(),
+        };
+        let groups = crate::front::rewrite::safety::synthesize_file(&fcx, &SafetyModuleIntent::default(), &[target]);
+        let mv = groups
+            .into_iter()
+            .flatten()
+            .find(|c| c.strategy == "uncleaned-listener-effect-cleanup")
+            .expect("expected uncleaned-listener-effect-cleanup candidate");
+        let edits: Vec<(u32, u32, &str)> = mv.edits.iter().map(|e| (e.start, e.end, e.text.as_str())).collect();
+        let after = crate::front::rewrite::apply_edits(src, &edits).unwrap();
+        assert!(after.contains("const onEvent = throttle(fn, 300)"), "must hoist throttle handler:\n{after}");
+        assert!(after.contains("window.addEventListener('scroll', onEvent)"), "addEventListener must use hoisted ref:\n{after}");
+        assert!(after.contains("window.removeEventListener('scroll', onEvent)"), "removeEventListener must use hoisted ref:\n{after}");
     }
 
     #[test]

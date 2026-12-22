@@ -98,7 +98,10 @@ export function optionalOut(obj: { name: string } | undefined): string | undefin
     let after = endstate_text(&plan, "src/a.ts");
     assert!(after.contains("assert(x != null)"), "throwing fn should use repo assert helper:\n{after}");
     assert!(after.contains("const a = x.trim()") && after.contains("const b = x.toUpperCase()"), "dominated ! should all strip:\n{after}");
-    assert!(after.contains("return obj?.name"), "optional-returning fn should use optional chain:\n{after}");
+    assert!(
+        after.contains("if (obj == null) return undefined") && !after.contains("obj?.name"),
+        "nullable-returning fn should guard+strip instead of emitting removed non-null-to-optional-chain:\n{after}"
+    );
 }
 
 #[test]
@@ -160,14 +163,18 @@ export function acceptRec(r: Record<string, any>): unknown { return r }
 #[test]
 fn single_use_type_parameter_inlines_constraint_and_removes_generics() {
     let code = "\
-export function greet<T extends string>(name: T): string {
+function greet<T extends string>(name: T): string {
   return 'hello ' + name
+}
+export function publicGreet<T extends string>(name: T): string {
+  return greet(name)
 }
 ";
     let (reported, plan) = run_s3(&[("src/a.ts", code)], &["single-use-type-parameter"]);
-    assert_eq!(reported.len(), 1, "reported={:?}", rule_names(&reported));
+    assert_eq!(reported.len(), 2, "reported={:?}", rule_names(&reported));
     let after = endstate_text(&plan, "src/a.ts");
-    assert!(after.contains("export function greet(name: string): string"), "got:\n{after}");
+    assert!(after.contains("function greet(name: string): string"), "closed helper should inline:\n{after}");
+    assert!(after.contains("export function publicGreet<T extends string>(name: T): string"), "exported fn must keep type param:\n{after}");
 }
 
 #[test]
@@ -386,8 +393,10 @@ export function readMixed(): Mixed { return Mixed.One }
     assert!(after_a.contains("chain(): this"), "got:\n{after_a}");
     assert!(after_a.contains(".catch((err: unknown)"), "got:\n{after_a}");
 
-    let after_m = endstate_text(&plan, "src/mixed.ts");
-    assert!(after_m.contains("Zero = '0'"), "got:\n{after_m}");
+    assert!(
+        plan.endstate.patch.files.iter().all(|f| f.path.as_str() != "src/mixed.ts"),
+        "normalize-mixed-enum is removed; src/mixed.ts must remain untouched"
+    );
 }
 
 #[test]

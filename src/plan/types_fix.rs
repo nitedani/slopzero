@@ -4,15 +4,15 @@ use super::intent::{ErrorStyle, IntentMap};
 use super::{Generator, Move, MoveKind, PlanCx, semantic_move};
 use crate::front::rewrite::types::{
     AssertHint, FileTypeContext, FunctionHint, ParamInferenceRequest, TypeCandidate, TypeFinding, collect_enum_inventory,
-    infer_closed_param_types_with_oracle, synthesize_file_type_fixes, synthesize_suppression_cluster, synthesize_type_predicate_helpers,
-    verify_candidates_with_typechecker,
+    find_missing_type_files_with_tsrs, infer_closed_param_types_with_oracle, is_missing_type_diag_code, synthesize_file_type_fixes,
+    synthesize_suppression_cluster, synthesize_type_predicate_helpers, verify_candidates_with_typechecker,
 };
-use crate::model::{FileId, Program};
+use crate::model::{FileId, Program, RepoPath};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-/// All 30 S3 type-tightening rules handled by `TightenTypes`.
+/// All 29 S3 type-tightening rules handled by `TightenTypes`.
 pub const S3_RULES: &[&str] = &[
     "type-assertion",
     "unnecessary-type-assertion",
@@ -35,15 +35,14 @@ pub const S3_RULES: &[&str] = &[
     "reduce-initializer-cast",
     "non-null-asserted-chain-or-coalesce",
     "cast-and-probe",
-    "suppression-cluster",
     "unchecked-cast-helper",
     "unsafe-enum-comparison",
     "unsafe-enum-assignment",
     "useless-default-assignment",
     "incompatible-accessors",
-    "mixed-enum",
     "unchecked-rejection-parameter",
     "return-this-type",
+    "suppression-cluster",
 ];
 
 pub struct TightenTypes;
@@ -136,6 +135,8 @@ impl Generator for TightenTypes {
                     path: &facts.path,
                     text,
                     is_root: mod_intent.is_root,
+                    has_missing_types: file_has_missing_type_errors(program, &facts.path),
+                    excluded_from_tsconfig: file_is_excluded_or_missing_tsconfig(program, &facts.path),
                     supports_object_has_own: mod_intent.runtime.supports_object_has_own,
                     assert_hint: assert_hint.as_ref(),
                     functions,
@@ -154,17 +155,51 @@ impl Generator for TightenTypes {
         candidates.extend(synthesize_type_predicate_helpers(program, &all_findings));
 
         // On multi-file repos `Judge::judge` enforces zero new TS compiler diagnostics in
-        // parallel batches; skip the redundant serial `tsrs` pre-pass in `seeds()` so we don't
-        // burn the planning budget before `verify::finish` even starts. Keep the local pre-pass
-        // for tiny/isolated `--only <local-rule>` fixtures where `Checks::schedule` has no
-        // type-aware rules enabled.
+        // parallel batches; never bypass missing-dep / unresolved-type checks on large repos.
         let verified: Vec<(Vec<usize>, crate::front::rewrite::RewriteCandidate)> = if program.files.len() <= 20 {
             let deadline = cx.budget.left().and_then(|left| Instant::now().checked_add((left * 2) / 5));
             verify_candidates_with_typechecker(program, candidates, deadline)
         } else {
+            let mut missing_files: BTreeSet<FileId> = BTreeSet::new();
+            let mut unchecked_files: BTreeSet<FileId> = BTreeSet::new();
+            for c in &candidates {
+                if !c.needs_typecheck {
+                    continue;
+                }
+                for f in c.cand.edits.iter().map(|e| e.file).chain(c.extra_check_files.iter().copied()) {
+                    let path = &program.files[f].path;
+                    if file_has_missing_type_errors(program, path) {
+                        missing_files.insert(f);
+                    } else if !program.checker.has_checked_type_errors(path) {
+                        unchecked_files.insert(f);
+                    }
+                }
+            }
+            if !unchecked_files.is_empty() {
+                let to_check: Vec<FileId> = unchecked_files.iter().copied().collect();
+                match find_missing_type_files_with_tsrs(program, &to_check) {
+                    Some(found) => missing_files.extend(found),
+                    None => missing_files.extend(unchecked_files),
+                }
+            }
             candidates
                 .into_iter()
                 .filter(|c| {
+                    if c.needs_typecheck
+                        && c.cand
+                            .edits
+                            .iter()
+                            .map(|e| e.file)
+                            .chain(c.extra_check_files.iter().copied())
+                            .any(|f| missing_files.contains(&f))
+                    {
+                        return false;
+                    }
+                    if matches!(c.cand.strategy, "strip-non-null" | "delete-stale-ts-ignore")
+                        && c.cand.edits.iter().any(|e| file_is_excluded_or_missing_tsconfig(program, &program.files[e.file].path))
+                    {
+                        return false;
+                    }
                     // Without the pre-pass typecheck on large repos, skip speculative blind cast strips
                     // (where `tsrs` did not prove redundancy) so batches aren't poisoned by TS2322/TS2345;
                     // keep `unnecessary-type-assertion`, `satisfies`, and runtime-guard variants.
@@ -184,6 +219,95 @@ impl Generator for TightenTypes {
         }
         moves
     }
+}
+
+fn file_has_missing_type_errors(program: &Program, path: &RepoPath) -> bool {
+    program.checker.type_errors_for(path).keys().any(|&code| is_missing_type_diag_code(code as i32))
+}
+
+fn file_is_excluded_or_missing_tsconfig(program: &Program, path: &RepoPath) -> bool {
+    let mut best_tsconfig: Option<(&RepoPath, &str)> = None;
+    let file_str = path.as_str();
+    for cfg_path in program.snapshot.configs.options.keys() {
+        if cfg_path.file_name() != "tsconfig.json" {
+            continue;
+        }
+        let dir = cfg_path.as_str().rsplit_once('/').map_or("", |(d, _)| d);
+        let rel = if dir.is_empty() { Some(file_str) } else { file_str.strip_prefix(dir).and_then(|rest| rest.strip_prefix('/')) };
+        if let Some(rel) = rel
+            && best_tsconfig.is_none_or(|(prev, _)| cfg_path.as_str().len() > prev.as_str().len())
+        {
+            best_tsconfig = Some((cfg_path, rel));
+        }
+    }
+    let Some((cfg_path, rel)) = best_tsconfig else {
+        // Real on-disk repos without any ancestor `tsconfig.json` lack strictness/DOM libs.
+        return program.snapshot.root.is_some();
+    };
+    let Some(cfg_text) = program.snapshot.text(cfg_path) else {
+        return false;
+    };
+    let Ok(json) = crate::workspace::parse_jsonc(cfg_text) else {
+        return false;
+    };
+    let Some(excludes) = json["exclude"].as_array() else {
+        return false;
+    };
+    excludes.iter().filter_map(|v| v.as_str()).any(|pat| tsconfig_glob_matches(pat, rel))
+}
+
+fn tsconfig_glob_matches(pattern: &str, rel: &str) -> bool {
+    let pat = pattern.trim().trim_start_matches("./");
+    if pat.is_empty() {
+        return false;
+    }
+    if !pat.contains('*') && !pat.contains('?') {
+        return rel == pat || rel.starts_with(&format!("{pat}/"));
+    }
+    let pat_segs: Vec<&str> = pat.split('/').collect();
+    let rel_segs: Vec<&str> = rel.split('/').collect();
+    match_segments(&pat_segs, &rel_segs)
+}
+
+fn match_segments(pat: &[&str], rel: &[&str]) -> bool {
+    match (pat.first(), rel.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            if match_segments(&pat[1..], rel) {
+                return true;
+            }
+            !rel.is_empty() && match_segments(pat, &rel[1..])
+        }
+        (Some(p), Some(r)) => match_segment(p, r) && match_segments(&pat[1..], &rel[1..]),
+        _ => false,
+    }
+}
+
+fn match_segment(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn collect_s3_findings(cx: &PlanCx) -> Vec<TypeFinding> {
@@ -262,10 +386,10 @@ mod tests {
     }
 
     #[test]
-    fn s3_rule_registry_covers_all_thirty_rules() {
-        assert_eq!(S3_RULES.len(), 30);
+    fn s3_rule_registry_covers_all_twenty_nine_rules() {
+        assert_eq!(S3_RULES.len(), 29);
         let unique: std::collections::BTreeSet<&str> = S3_RULES.iter().copied().collect();
-        assert_eq!(unique.len(), 30);
+        assert_eq!(unique.len(), 29);
     }
 
     #[test]
@@ -346,5 +470,181 @@ export class Counter {
         assert_eq!(result.moves.len(), 1);
         let after = result.patches[0].files[0].after.as_deref().unwrap();
         assert!(after.contains("private readonly label: string"), "got:\n{after}");
+    }
+
+    #[test]
+    fn unsafe_any_use_does_not_emit_unknown_on_process_env_spread() {
+        let code = "\
+declare const process: { env: any }
+export function buildEnv() {
+  const env = { ...process.env, NODE_ENV: 'production' }
+  return env
+}
+";
+        let snapshot = Snapshot::from_texts(&[("package.json", r#"{ "name": "app", "private": true }"#), ("src/a.ts", code)]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = program::analyze(&snapshot, &policy).unwrap();
+        let file = analysis.program.file(&crate::model::RepoPath::new("src/a.ts")).unwrap();
+        let start = code.find("const env").unwrap() as u32;
+        let end = code.find("return env").unwrap() as u32;
+        let ctx = crate::front::rewrite::types::FileTypeContext {
+            file,
+            path: &analysis.program.files[file].path,
+            text: code,
+            is_root: true,
+            has_missing_types: false,
+            excluded_from_tsconfig: false,
+            supports_object_has_own: true,
+            assert_hint: None,
+            functions: &[],
+            findings: &[crate::front::rewrite::types::TypeFinding {
+                index: 0,
+                rule: "unsafe-any-use",
+                file,
+                start,
+                end,
+                witnesses: Vec::new(),
+            }],
+            enums: &[],
+        };
+        let cands = crate::front::rewrite::types::synthesize_file_type_fixes(&ctx);
+        assert!(
+            cands.iter().all(|c| !c.cand.edits.iter().any(|e| e.text.contains(": unknown"))),
+            "fix_unsafe_any_use must never emit `: unknown` on object spread: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn assertion_to_satisfies_skips_empty_array_and_object_literals() {
+        let code = "\
+export function emptyInit() {
+  const items = [] as string[]
+  const map = {} as Record<string, number>
+  return { items, map }
+}
+";
+        let snapshot = Snapshot::from_texts(&[("package.json", r#"{ "name": "app", "private": true }"#), ("src/a.ts", code)]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = program::analyze(&snapshot, &policy).unwrap();
+        let file = analysis.program.file(&crate::model::RepoPath::new("src/a.ts")).unwrap();
+        let arr_start = code.find("[] as string[]").unwrap() as u32;
+        let arr_end = arr_start + "[] as string[]".len() as u32;
+        let obj_start = code.find("{} as Record<string, number>").unwrap() as u32;
+        let obj_end = obj_start + "{} as Record<string, number>".len() as u32;
+        let ctx = crate::front::rewrite::types::FileTypeContext {
+            file,
+            path: &analysis.program.files[file].path,
+            text: code,
+            is_root: true,
+            has_missing_types: false,
+            excluded_from_tsconfig: false,
+            supports_object_has_own: true,
+            assert_hint: None,
+            functions: &[],
+            findings: &[
+                crate::front::rewrite::types::TypeFinding {
+                    index: 0,
+                    rule: "type-assertion",
+                    file,
+                    start: arr_start,
+                    end: arr_end,
+                    witnesses: Vec::new(),
+                },
+                crate::front::rewrite::types::TypeFinding {
+                    index: 1,
+                    rule: "type-assertion",
+                    file,
+                    start: obj_start,
+                    end: obj_end,
+                    witnesses: Vec::new(),
+                },
+            ],
+            enums: &[],
+        };
+        let cands = crate::front::rewrite::types::synthesize_file_type_fixes(&ctx);
+        assert!(
+            cands.iter().all(|c| c.cand.strategy != "assertion-to-satisfies"),
+            "assertion-to-satisfies must skip empty [] / {{}} literals: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn delete_stale_ts_ignore_removes_jsx_braces_cleanly() {
+        let code = "\
+export function Card() {
+  return (
+    <div>
+      {/* @ts-ignore */}
+      <span>ok</span>
+    </div>
+  )
+}
+";
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{ "name": "app", "private": true }"#),
+            ("tsconfig.json", r#"{"compilerOptions":{"strict":true,"jsx":"preserve"}}"#),
+            ("src/Card.tsx", code),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = program::analyze(&snapshot, &policy).unwrap();
+        let file = analysis.program.file(&crate::model::RepoPath::new("src/Card.tsx")).unwrap();
+        let start = code.find("/* @ts-ignore */").unwrap() as u32;
+        let end = start + "/* @ts-ignore */".len() as u32;
+        let ctx = crate::front::rewrite::types::FileTypeContext {
+            file,
+            path: &analysis.program.files[file].path,
+            text: code,
+            is_root: true,
+            has_missing_types: false,
+            excluded_from_tsconfig: false,
+            supports_object_has_own: true,
+            assert_hint: None,
+            functions: &[],
+            findings: &[crate::front::rewrite::types::TypeFinding { index: 0, rule: "ts-ignore", file, start, end, witnesses: Vec::new() }],
+            enums: &[],
+        };
+        let cands = crate::front::rewrite::types::synthesize_file_type_fixes(&ctx);
+        let del = cands.iter().find(|c| c.cand.strategy == "delete-stale-ts-ignore").expect("expected delete-stale-ts-ignore candidate");
+        let edits: Vec<(u32, u32, &str)> = del.cand.edits.iter().map(|e| (e.start, e.end, e.text.as_str())).collect();
+        let after = crate::front::rewrite::apply_edits(code, &edits).unwrap();
+        assert!(!after.contains("@ts-ignore"), "comment must be removed:\n{after}");
+        assert!(!after.contains("{}"), "enclosing JSX braces must be removed cleanly:\n{after}");
+        assert!(after.contains("<span>ok</span>"), "sibling JSX element must remain:\n{after}");
+    }
+
+    #[test]
+    fn verify_candidates_with_typechecker_refuses_needs_typecheck_on_ts2307() {
+        let code = "\
+import { missing } from './does-not-exist'
+export function run(x: string): string {
+  return (x as string).trim() + String(missing)
+}
+";
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{ "name": "app", "private": true }"#),
+            ("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#),
+            ("src/a.ts", code),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = program::analyze(&snapshot, &policy).unwrap();
+        let file = analysis.program.file(&crate::model::RepoPath::new("src/a.ts")).unwrap();
+        let cast_start = code.find("(x as string)").unwrap() as u32;
+        let cast_end = cast_start + "(x as string)".len() as u32;
+        let cand = crate::front::rewrite::types::TypeCandidate {
+            group: 0,
+            aims: vec![0],
+            rank: 0,
+            needs_typecheck: true,
+            cand: crate::front::rewrite::RewriteCandidate {
+                strategy: "strip-redundant-assertion",
+                step: "strip redundant cast".to_string(),
+                edits: vec![crate::front::rewrite::TextReplacement { file, start: cast_start, end: cast_end, text: "x".to_string() }],
+                text: None,
+                cascading: false,
+            },
+            extra_check_files: Vec::new(),
+        };
+        let proved = crate::front::rewrite::types::verify_candidates_with_typechecker(&analysis.program, vec![cand], None);
+        assert!(proved.is_empty(), "needs_typecheck candidate must be refused on files with TS2307: {proved:?}");
     }
 }

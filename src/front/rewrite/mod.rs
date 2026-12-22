@@ -129,7 +129,7 @@ pub(super) fn valid_after_edits_in_spans(path: &RepoPath, text: &str, top_spans:
 }
 
 /// Apply non-overlapping byte edits to `text`, returning `None` if any range is out of bounds or overlaps.
-pub(super) fn apply_edits(text: &str, edits: &[(u32, u32, &str)]) -> Option<String> {
+pub(crate) fn apply_edits(text: &str, edits: &[(u32, u32, &str)]) -> Option<String> {
     let mut sorted: Vec<(usize, usize, &str)> = edits.iter().map(|&(s, e, t)| (s as usize, e as usize, t)).collect();
     sorted.sort_by_key(|&(s, e, _)| (s, e));
     let mut out = String::with_capacity(text.len());
@@ -201,6 +201,111 @@ pub(super) fn header_insert_offset(text: &str) -> usize {
         }
     }
     offset
+}
+
+/// AST-aware module insertion offset for hoisted declarations (`hoist-regex`, `hoist-inner-function`):
+/// inserts after all static `import` statements and leading declaration-less `export { ... }` lists,
+/// and never between a JSDoc comment and the declaration it documents.
+pub(super) fn module_hoist_insert_offset(program: &AstProgram<'_>, text: &str) -> usize {
+    use oxc_ast::ast::Statement;
+    let mut last_header_end: Option<usize> = None;
+    let mut seen_code = false;
+    for stmt in &program.body {
+        match stmt {
+            Statement::ImportDeclaration(d) => {
+                last_header_end = Some(d.span.end as usize);
+            }
+            Statement::ExportNamedDeclaration(e) if !seen_code => {
+                last_header_end = Some(e.span.end as usize);
+            }
+            _ => {
+                seen_code = true;
+            }
+        }
+    }
+    if let Some(end) = last_header_end {
+        return advance_past_line_end(text, end);
+    }
+    if let Some(last_dir) = program.directives.last() {
+        return advance_past_line_end(text, last_dir.span.end as usize);
+    }
+    if text.starts_with("#!") {
+        return advance_past_line_end(text, 2);
+    }
+    0
+}
+
+fn advance_past_line_end(text: &str, mut pos: usize) -> usize {
+    pos = pos.min(text.len());
+    if let Some(rel) = text[pos..].find('\n') { pos + rel + 1 } else { text.len() }
+}
+
+/// Detect whether `text` uses semicolons by inspecting Oxc AST statement terminators
+/// (immune to CSS/code semicolons inside multiline template literals).
+pub(super) fn uses_semicolons(program: &AstProgram<'_>, text: &str) -> bool {
+    use oxc_ast::ast::Statement;
+    use oxc_span::GetSpan;
+
+    fn sample_stmts(stmts: &[Statement<'_>], text: &str, with: &mut usize, without: &mut usize) {
+        for stmt in stmts {
+            if *with + *without >= 40 {
+                return;
+            }
+            match stmt {
+                Statement::ImportDeclaration(_)
+                | Statement::VariableDeclaration(_)
+                | Statement::ExpressionStatement(_)
+                | Statement::ReturnStatement(_)
+                | Statement::ThrowStatement(_)
+                | Statement::TSTypeAliasDeclaration(_) => {
+                    let sp = stmt.span();
+                    if let Some(slice) = text.get(sp.start as usize..sp.end as usize) {
+                        if slice.trim_end().ends_with(';') {
+                            *with += 1;
+                        } else {
+                            *without += 1;
+                        }
+                    }
+                }
+                Statement::ExportDeclaration(e) => {
+                    if let oxc_ast::ast::Declaration::FunctionDeclaration(f) = &e.declaration
+                        && let Some(body) = &f.body
+                    {
+                        sample_stmts(&body.statements, text, with, without);
+                    } else if let Some(slice) = text.get(e.span.start as usize..e.span.end as usize) {
+                        if slice.trim_end().ends_with(';') {
+                            *with += 1;
+                        } else {
+                            *without += 1;
+                        }
+                    }
+                }
+                Statement::ExportNamedDeclaration(e) => {
+                    if let Some(slice) = text.get(e.span.start as usize..e.span.end as usize) {
+                        if slice.trim_end().ends_with(';') {
+                            *with += 1;
+                        } else {
+                            *without += 1;
+                        }
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    if let Some(body) = &f.body {
+                        sample_stmts(&body.statements, text, with, without);
+                    }
+                }
+                Statement::BlockStatement(b) => sample_stmts(&b.body, text, with, without),
+                _ => {}
+            }
+        }
+    }
+
+    let (mut with, mut without) = (0usize, 0usize);
+    sample_stmts(&program.body, text, &mut with, &mut without);
+    if with + without == 0 {
+        return false;
+    }
+    with > without
 }
 
 /// Synthesize a collision-free identifier not present in `used` or `text`.

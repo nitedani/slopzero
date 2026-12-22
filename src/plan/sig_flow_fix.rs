@@ -816,4 +816,41 @@ mod tests {
         assert!(rules.contains(&"control-flow-as-table".to_string()), "{rules:?}");
         assert!(moves.iter().filter(|m| m.kind == MoveKind::FlattenControlFlow).count() >= 2, "{moves:?}");
     }
+
+    #[test]
+    fn splice_is_never_rewritten_to_to_spliced() {
+        let code = "\
+export function takeFirst(items: number[]) {
+  return items.splice(0, 1)
+}
+";
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{ "name": "app", "private": true, "engines": { "node": ">=22.0.0" } }"#),
+            ("tsconfig.json", r#"{"compilerOptions":{"target":"ES2023","lib":["ES2023"]}}"#),
+            ("src/a.ts", code),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
+        let file = analysis.program.file(&crate::model::RepoPath::new("src/a.ts")).unwrap();
+        let fcx = super::make_file_cx(&analysis.program, file).unwrap();
+        let fn_start = code.find("export function").unwrap() as u32;
+        let fn_end = code.len() as u32;
+        let call_start = code.find("items.splice(0, 1)").unwrap() as u32;
+        let call_end = call_start + "items.splice(0, 1)".len() as u32;
+        let caps = crate::front::rewrite::sig_flow::RuntimeCaps { es2023_array: true, structured_clone: true, object_has_own: true };
+        for is_aliased in [false, true] {
+            let cands = crate::front::rewrite::sig_flow::fix_param_mutation(
+                &fcx,
+                (fn_start, fn_end),
+                (call_start, call_end),
+                Some(0),
+                caps,
+                is_aliased,
+            );
+            assert!(
+                cands.iter().all(|c| !c.edits.iter().any(|e| e.text.contains("toSpliced"))),
+                "splice must never be rewritten to toSpliced (is_aliased={is_aliased}): {cands:?}"
+            );
+        }
+    }
 }

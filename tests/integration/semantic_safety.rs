@@ -111,7 +111,7 @@ export async function loadUser(id: string): Promise<unknown> {
 }
 
 #[test]
-fn verifies_exhaustive_union_repair() {
+fn verifies_exhaustive_union_does_not_auto_insert_stub_cases() {
     let src = "\
 export type Shape = { kind: 'circle'; radius: number } | { kind: 'square'; side: number } | { kind: 'line' }
 export function area(shape: Shape): number {
@@ -124,7 +124,9 @@ export function area(shape: Shape): number {
   return 0
 }
 ";
-    assert_verified_fix(&[("src/shape.ts", src)], "exhaustive-union", "repair-safety");
+    let report = run_plan(&[("src/shape.ts", src)]);
+    assert!(report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "exhaustive-union"));
+    assert!(verified_move_clearing(&report, "exhaustive-union", "repair-safety").is_none());
 }
 
 #[test]
@@ -142,14 +144,16 @@ export function decode(parse: () => string): string {
 }
 
 #[test]
-fn verifies_unreasoned_disable_removal() {
+fn verifies_unreasoned_disable_is_not_auto_deleted() {
     let src = "\
 // eslint-disable-next-line no-console
 export function add(a: number, b: number): number {
   return a + b
 }
 ";
-    assert_verified_fix(&[("src/disable.ts", src)], "unreasoned-disable", "repair-safety");
+    let report = run_plan(&[("src/disable.ts", src)]);
+    assert!(report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "unreasoned-disable"));
+    assert!(verified_move_clearing(&report, "unreasoned-disable", "repair-safety").is_none());
 }
 
 #[test]
@@ -170,7 +174,9 @@ export function positives(xs: number[]): number[] {
   })
 }
 ";
-    assert_verified_fix(&[("src/cb.ts", arr_cb)], "array-callback-return", "repair-safety");
+    let arr_cb_report = run_plan(&[("src/cb.ts", arr_cb)]);
+    assert!(arr_cb_report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "array-callback-return"));
+    assert!(verified_move_clearing(&arr_cb_report, "array-callback-return", "repair-safety").is_none());
 
     let chain = "\
 export function between(a: number, b: number, c: number): boolean {
@@ -200,7 +206,9 @@ export function label(code: number): string {
   return out
 }
 ";
-    assert_verified_fix(&[("src/sw.ts", fallthrough)], "switch-fallthrough", "repair-safety");
+    let sw_report = run_plan(&[("src/sw.ts", fallthrough)]);
+    assert!(sw_report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "switch-fallthrough"));
+    assert!(verified_move_clearing(&sw_report, "switch-fallthrough", "repair-safety").is_none());
 
     let loop_mut = "\
 export function dropNegatives(xs: number[]): number[] {
@@ -294,7 +302,9 @@ export function load(read: () => string): string | null {
   }
 }
 ";
-    assert_verified_fix(&[("src/finally.ts", fin)], "finally-overrides-error", "repair-resource");
+    let fin_report = run_plan(&[("src/finally.ts", fin)]);
+    assert!(fin_report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "finally-overrides-error"));
+    assert!(verified_move_clearing(&fin_report, "finally-overrides-error", "repair-resource").is_none());
 
     let race = "\
 export async function withTimeout(work: Promise<string>, ms: number): Promise<string> {
@@ -506,14 +516,18 @@ export function due(order, discount) {
   return order?.total - discount
 }
 ";
-    assert_verified_fix(&[("src/opt.js", opt_chain)], "unsafe-optional-chaining", "repair-safety");
+    let opt_report = run_plan(&[("src/opt.js", opt_chain)]);
+    assert!(opt_report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "unsafe-optional-chaining"));
+    assert!(verified_move_clearing(&opt_report, "unsafe-optional-chaining", "repair-safety").is_none());
 
     let sandbox = "\
 export function Preview({ html }: { html: string }) {
   return <iframe title=\"preview\" srcDoc={html} sandbox=\"allow-scripts allow-same-origin\" />
 }
 ";
-    assert_verified_fix(&[("src/Frame.tsx", sandbox)], "unsafe-iframe-sandbox", "repair-safety");
+    let sb_report = run_plan(&[("src/Frame.tsx", sandbox)]);
+    assert!(sb_report["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "unsafe-iframe-sandbox"));
+    assert!(verified_move_clearing(&sb_report, "unsafe-iframe-sandbox", "repair-safety").is_none());
 
     let controlled = "\
 export function Field({ value }: { value: string }) {

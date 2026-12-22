@@ -38,6 +38,7 @@ pub struct FloatingContext {
 pub struct SyncifyTarget {
     pub closed: bool,
     pub is_public_api: bool,
+    pub can_throw: bool,
 }
 
 /// One call site targeting a function being sync-ified.
@@ -503,17 +504,36 @@ pub fn fix_floating_promise(
 
         if let Some(fn_node) = fn_node {
             if in_async {
-                // Variant 1: `await <expr>` (or `await Promise.all(<array>)`)
-                let edit = TextReplacement { file: cx.file, start: expr_span.start, end: expr_span.end, text: await_text.clone() };
-                if let Some(c) = make_candidate(
-                    cx,
-                    "floating-promise-await",
-                    format!("await the floating promise at {}:{}", cx.path, line_num(cx.text, expr_span.start)),
-                    vec![edit],
-                    None,
-                    false,
-                ) {
-                    out.push(c);
+                // Variant 1: `await <expr>` (or `await Promise.all(<array>)`) — never blindly serialize
+                // non-tail fire-and-forget calls (analytics, telemetry, logging, init, prefetch) in non-test code.
+                let allow_await = is_tail || is_array || fctx.is_test || !is_likely_fire_and_forget_call(expr);
+                if allow_await {
+                    let edit = TextReplacement { file: cx.file, start: expr_span.start, end: expr_span.end, text: await_text.clone() };
+                    if let Some(c) = make_candidate(
+                        cx,
+                        "floating-promise-await",
+                        format!("await the floating promise at {}:{}", cx.path, line_num(cx.text, expr_span.start)),
+                        vec![edit],
+                        None,
+                        false,
+                    ) {
+                        out.push(c);
+                    }
+                } else if !is_array {
+                    // For non-tail fire-and-forget calls, attach `.catch(() => {})` instead of blocking subsequent statements.
+                    let raw = expr_span.source_text(cx.text);
+                    let catch_text = format!("{raw}.catch(() => {{}})");
+                    let edit = TextReplacement { file: cx.file, start: expr_span.start, end: expr_span.end, text: catch_text };
+                    if let Some(c) = make_candidate(
+                        cx,
+                        "floating-promise-catch",
+                        format!("handle fire-and-forget rejection with `.catch` at {}:{}", cx.path, line_num(cx.text, expr_span.start)),
+                        vec![edit],
+                        None,
+                        false,
+                    ) {
+                        out.push(c);
+                    }
                 }
 
                 // Variant 2: `return <expr>` when tail statement and function is not void/event/constructor
@@ -740,20 +760,30 @@ pub fn fix_async_without_await_cascade(
     let Some(root_target) = targets.get(&root_key) else {
         return Vec::new();
     };
-    if root_target.is_public_api {
+    if root_target.is_public_api || root_target.can_throw {
         return Vec::new();
     }
     let Some(root_cx) = files.get(&root_key.0) else {
         return Vec::new();
     };
 
-    // First check if root returns a Promise directly (then stripping `async` keeps return type `Promise<T>` and needs no caller cascade).
-    let root_returns_promise = with_nodes_semantic(root_cx.path, root_cx.text, |_, sem| {
+    // Never strip `async` if the function is contextual (object property / Vite hook / interface method),
+    // can throw synchronously, or returns a mixed sync-value/Promise expression (`M364`).
+    let root_check = with_nodes_semantic(root_cx.path, root_cx.text, |_, sem| {
         let fnode = find_fn_by_span(sem, (root_key.1, root_key.2))?;
-        Some(function_returns_promise_directly(root_cx, sem, fnode))
+        let blocked = is_async_in_context(sem, fnode)
+            || function_has_sync_throw(sem, fnode)
+            || function_returns_mixed_sync_and_promise(root_cx, sem, fnode);
+        let returns_promise = function_returns_promise_directly(root_cx, sem, fnode);
+        Some((blocked, returns_promise))
     })
-    .flatten()
-    .unwrap_or(false);
+    .flatten();
+    let Some((root_blocked, root_returns_promise)) = root_check else {
+        return Vec::new();
+    };
+    if root_blocked {
+        return Vec::new();
+    }
 
     if root_returns_promise {
         let edits = with_nodes_semantic(root_cx.path, root_cx.text, |_, sem| {
@@ -813,8 +843,17 @@ pub fn fix_async_without_await_cascade(
         }
 
         // Strip `async ` and unwrap `: Promise<T>` -> `: T` on `cur`.
+        if targets.get(&cur).is_some_and(|t| t.can_throw) {
+            return Vec::new();
+        }
         let fn_edits = with_nodes_semantic(cur_cx.path, cur_cx.text, |_, sem| {
             let fnode = find_fn_by_span(sem, (cur.1, cur.2))?;
+            if is_async_in_context(sem, fnode)
+                || function_has_sync_throw(sem, fnode)
+                || function_returns_mixed_sync_and_promise(cur_cx, sem, fnode)
+            {
+                return None;
+            }
             let (as_s, as_e) = async_keyword_range(sem, cur_cx.text, fnode)?;
             let mut local = vec![TextReplacement { file: cur.0, start: as_s, end: as_e, text: String::new() }];
             if let Some((ret_sp, inner_ty)) = promise_return_unwrap(sem, cur_cx.text, fnode) {
@@ -1315,13 +1354,16 @@ pub fn fix_await_in_loop(cx: &FileRewriteCx, span: (u32, u32), info: &LoopSafety
         }
         let body_span = loop_.body.span();
 
-        // Check for break/continue/return directly targeting this loop or writes to outer locals
+        // Check for break/continue/return directly targeting this loop, writes to outer locals/objects,
+        // or side-effectful calls whose ordering must be preserved.
         let scoping = semantic.scoping();
         let writes_outer = |id: &oxc_ast::ast::IdentifierReference| {
             id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|s| {
                 !loop_.span.contains_inclusive(scoping.symbol_span(s))
             })
         };
+        let mut has_side_effect_call = false;
+        let mut has_outer_container_mutation = false;
         let has_control_or_outer_write = semantic.nodes().iter().any(|n| {
             if !body_span.contains_inclusive(n.kind().span()) {
                 return false;
@@ -1330,12 +1372,44 @@ pub fn fix_await_in_loop(cx: &FileRewriteCx, span: (u32, u32), info: &LoopSafety
                 AstKind::BreakStatement(_) | AstKind::ContinueStatement(_) | AstKind::ReturnStatement(_) => {
                     !semantic.nodes().ancestor_ids(n.id()).take_while(|&id| id != loop_id).any(|id| is_fn_kind(&semantic.nodes().kind(id)))
                 }
-                AstKind::AssignmentExpression(a) => matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(id) if writes_outer(id)),
-                AstKind::UpdateExpression(u) => matches!(&u.argument, SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if writes_outer(id)),
+                AstKind::AssignmentExpression(a) => match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => writes_outer(id),
+                    AssignmentTarget::StaticMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
+                    AssignmentTarget::ComputedMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
+                    _ => false,
+                },
+                AstKind::UpdateExpression(u) => match &u.argument {
+                    SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => writes_outer(id),
+                    SimpleAssignmentTarget::StaticMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
+                    SimpleAssignmentTarget::ComputedMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
+                    _ => false,
+                },
+                AstKind::UnaryExpression(u) if u.operator == oxc_syntax::operator::UnaryOperator::Delete => {
+                    match u.argument.get_inner_expression() {
+                        Expression::StaticMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
+                        Expression::ComputedMemberExpression(m) => root_ident_of_expr(&m.object).is_some_and(&writes_outer),
+                        _ => false,
+                    }
+                }
+                AstKind::CallExpression(call) => {
+                    if is_side_effectful_loop_call(call) {
+                        has_side_effect_call = true;
+                    }
+                    if let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+                        && matches!(
+                            m.property.name.as_str(),
+                            "push" | "pop" | "shift" | "unshift" | "splice" | "set" | "add" | "delete" | "clear" | "sort" | "reverse"
+                        )
+                        && root_ident_of_expr(&m.object).is_some_and(&writes_outer)
+                    {
+                        has_outer_container_mutation = true;
+                    }
+                    false
+                }
                 _ => false,
             }
         });
-        if has_control_or_outer_write {
+        if has_control_or_outer_write || has_side_effect_call {
             return out;
         }
 
@@ -1347,67 +1421,87 @@ pub fn fix_await_in_loop(cx: &FileRewriteCx, span: (u32, u32), info: &LoopSafety
             _ => return out,
         };
         let iter_text = loop_.right.span().source_text(cx.text);
+        let iter_is_ident = matches!(loop_.right.get_inner_expression(), Expression::Identifier(_));
         let iter_expr = if needs_parens_for_member(&loop_.right) { format!("({iter_text})") } else { iter_text.to_string() };
         let indent = line_indent(cx.text, loop_.span.start as usize);
         let nl = newline(cx.text);
 
-        // Check Pattern A: preceding `const res = []` + loop body pushes into `res`
+        // Emit AT MOST ONE clean rewrite per loop:
+        // Pattern A: preceding `const res = []` + loop body pushes into `res` (preserves exact input order!).
         if let Some((prev_stmt, res_name, push_val_expr, prefix_stmts_src)) =
             detect_result_push_loop(semantic, cx.text, loop_id, loop_, &loop_.body)
         {
-            let map_cb = if prefix_stmts_src.is_empty() {
-                match push_val_expr.get_inner_expression() {
-                    Expression::AwaitExpression(aw) => {
-                        format!("async ({binding_text}) => {}", aw.argument.span().source_text(cx.text))
+            // Ensure no OTHER outer container mutation besides the recognized `res.push(...)` occurred.
+            let other_outer_mutation = semantic.nodes().iter().any(|n| {
+                if !body_span.contains_inclusive(n.kind().span()) {
+                    return false;
+                }
+                if let AstKind::CallExpression(call) = n.kind()
+                    && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+                    && matches!(
+                        m.property.name.as_str(),
+                        "push" | "pop" | "shift" | "unshift" | "splice" | "set" | "add" | "delete" | "clear"
+                    )
+                    && let Some(root) = root_ident_of_expr(&m.object)
+                    && writes_outer(root)
+                {
+                    return root.name.as_str() != res_name;
+                }
+                false
+            });
+            if !other_outer_mutation {
+                let map_cb = if prefix_stmts_src.is_empty() {
+                    match push_val_expr.get_inner_expression() {
+                        Expression::AwaitExpression(aw) => {
+                            format!("async ({binding_text}) => {}", aw.argument.span().source_text(cx.text))
+                        }
+                        _ => format!("async ({binding_text}) => {}", push_val_expr.span().source_text(cx.text)),
                     }
-                    _ => format!("async ({binding_text}) => {}", push_val_expr.span().source_text(cx.text)),
+                } else {
+                    format!(
+                        "async ({binding_text}) => {{{nl}{prefix_stmts_src}{indent}  return {};{nl}{indent}}}",
+                        push_val_expr.span().source_text(cx.text)
+                    )
+                };
+                let decl_prefix = match prev_stmt {
+                    Statement::VariableDeclaration(v) => {
+                        let decl = &v.declarations[0];
+                        let ty = decl.type_annotation.as_ref().map_or(String::new(), |t| t.span.source_text(cx.text).to_string());
+                        format!("{} {res_name}{ty}", v.kind.as_str())
+                    }
+                    _ => format!("const {res_name}"),
+                };
+                let rewritten = format!("{decl_prefix} = await Promise.all({iter_expr}.map({map_cb}));");
+                if let Some(c) = make_candidate(
+                    cx,
+                    "await-in-loop-promise-all-map",
+                    format!("collect loop awaits into `Promise.all` at {}:{}", cx.path, line_num(cx.text, loop_.span.start)),
+                    vec![TextReplacement { file: cx.file, start: prev_stmt.span().start, end: loop_.span.end, text: rewritten }],
+                    None,
+                    false,
+                ) {
+                    out.push(c);
+                    return out;
                 }
-            } else {
-                format!(
-                    "async ({binding_text}) => {{{nl}{prefix_stmts_src}{indent}  return {};{nl}{indent}}}",
-                    push_val_expr.span().source_text(cx.text)
-                )
-            };
-            let decl_prefix = match prev_stmt {
-                Statement::VariableDeclaration(v) => {
-                    let decl = &v.declarations[0];
-                    let ty = decl.type_annotation.as_ref().map_or(String::new(), |t| t.span.source_text(cx.text).to_string());
-                    format!("{} {res_name}{ty}", v.kind.as_str())
-                }
-                _ => format!("const {res_name}"),
-            };
-            let rewritten = format!("{decl_prefix} = await Promise.all({iter_expr}.map({map_cb}));");
-            if let Some(c) = make_candidate(
-                cx,
-                "await-in-loop-promise-all-map",
-                format!("collect loop awaits into `Promise.all` at {}:{}", cx.path, line_num(cx.text, loop_.span.start)),
-                vec![TextReplacement { file: cx.file, start: prev_stmt.span().start, end: loop_.span.end, text: rewritten }],
-                None,
-                false,
-            ) {
-                out.push(c);
             }
         }
 
-        // Pattern B: General side-effecting `for (const x of xs) { ... await ... }` -> `await Promise.all(xs.map(async (x) => { ... }))`
+        // Never parallelize general loops that mutate shared outer containers (`.push()`, `.set()`, `.add()`, etc.).
+        if has_outer_container_mutation {
+            return out;
+        }
+
         let body_src = match &loop_.body {
             Statement::BlockStatement(b) => b.span.source_text(cx.text).to_string(),
             stmt => format!("{{ {} }}", stmt.span().source_text(cx.text)),
         };
-        let promise_all = format!("await Promise.all({iter_expr}.map(async ({binding_text}) => {body_src}));");
-        if let Some(c) = make_candidate(
-            cx,
-            "await-in-loop-promise-all",
-            format!("parallelize independent loop awaits with `Promise.all` at {}:{}", cx.path, line_num(cx.text, loop_.span.start)),
-            vec![TextReplacement { file: cx.file, start: loop_.span.start, end: loop_.span.end, text: promise_all }],
-            None,
-            false,
-        ) {
-            out.push(c);
-        }
 
-        // If the loop does I/O, also offer a bounded-concurrency batch loop so `unbounded-concurrency` doesn't reject it!
+        // Pattern B: For I/O loops, emit bounded concurrency batch ONLY when the iterable is a simple identifier
+        // (never double-evaluating arbitrary expressions in both loop condition and `.slice()`).
         if info.has_io_call {
+            if !iter_is_ident {
+                return out;
+            }
             let used = BTreeSet::new();
             let conc_name = fresh_ident(&used, cx.text, "CONCURRENCY");
             let idx_name = fresh_ident(&used, cx.text, "i");
@@ -1424,6 +1518,20 @@ pub fn fix_await_in_loop(cx: &FileRewriteCx, span: (u32, u32), info: &LoopSafety
             ) {
                 out.push(c);
             }
+            return out;
+        }
+
+        // Pattern C: General independent loop without I/O or shared mutations.
+        let promise_all = format!("await Promise.all({iter_expr}.map(async ({binding_text}) => {body_src}));");
+        if let Some(c) = make_candidate(
+            cx,
+            "await-in-loop-promise-all",
+            format!("parallelize independent loop awaits with `Promise.all` at {}:{}", cx.path, line_num(cx.text, loop_.span.start)),
+            vec![TextReplacement { file: cx.file, start: loop_.span.start, end: loop_.span.end, text: promise_all }],
+            None,
+            false,
+        ) {
+            out.push(c);
         }
         out
     })
@@ -1717,17 +1825,6 @@ pub fn fix_await_non_promise(
             }
         }
 
-        // Otherwise strip `await` alone (other awaits remain in the function, or async is contextual).
-        if let Some(c) = make_candidate(
-            cx,
-            "await-non-promise-strip",
-            format!("remove redundant `await` on non-promise at {}:{}", cx.path, line_num(cx.text, aw_span.start)),
-            vec![strip_rep],
-            None,
-            true,
-        ) {
-            out.push(c);
-        }
         out
     })
     .unwrap_or_default()
@@ -2086,24 +2183,8 @@ pub fn fix_unawaited_return_in_try(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<
         let Some(arg) = &ret.argument else {
             return Vec::new();
         };
-        if let Expression::AwaitExpression(aw) = arg.get_inner_expression() {
-            // Only strip redundant `return await` outside `try` when another `await` remains in the function.
-            let has_other_await = enclosing_fn_node(semantic, ret_id).is_some_and(|f| own_awaits(semantic, f).len() > 1);
-            if !has_other_await {
-                return Vec::new();
-            }
-            let inner = aw.argument.span().source_text(cx.text).to_string();
-            let rep = TextReplacement { file: cx.file, start: aw.span.start, end: aw.span.end, text: inner };
-            return make_candidate(
-                cx,
-                "return-await-strip",
-                format!("remove redundant `await` in `return` at {}:{}", cx.path, line_num(cx.text, ret.span.start)),
-                vec![rep],
-                None,
-                false,
-            )
-            .into_iter()
-            .collect();
+        if matches!(arg.get_inner_expression(), Expression::AwaitExpression(_)) {
+            return Vec::new();
         }
         let arg_span = arg.span();
         let rep = TextReplacement { file: cx.file, start: arg_span.start, end: arg_span.end, text: format_await(cx.text, arg) };
@@ -2112,55 +2193,6 @@ pub fn fix_unawaited_return_in_try(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<
             "unawaited-return-in-try-await",
             format!("rewrite `return` inside `try` to `return await` at {}:{}", cx.path, line_num(cx.text, ret.span.start)),
             vec![rep],
-            None,
-            false,
-        )
-        .into_iter()
-        .collect()
-    })
-    .unwrap_or_default()
-}
-
-// ============================================================================
-// 11. await-inside-promise-combinator (P2)
-// ============================================================================
-
-pub fn fix_await_inside_promise_combinator(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<RewriteCandidate> {
-    with_nodes_semantic(cx.path, cx.text, |_, semantic| {
-        let Some(node) = innermost_node(semantic, span) else {
-            return Vec::new();
-        };
-        // Find the enclosing `Promise.{all,allSettled,race,any}([...])` call and strip ALL inner `await` elements at once.
-        let call_node = std::iter::once(node).chain(semantic.nodes().ancestor_ids(node)).find(|&id| {
-            let AstKind::CallExpression(call) = semantic.nodes().kind(id) else { return false };
-            let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
-            matches!(m.object.get_inner_expression(), Expression::Identifier(i) if i.name == "Promise")
-                && matches!(m.property.name.as_str(), "all" | "allSettled" | "race" | "any")
-        });
-        let Some(call_id) = call_node else {
-            return Vec::new();
-        };
-        let AstKind::CallExpression(call) = semantic.nodes().kind(call_id) else {
-            return Vec::new();
-        };
-        let Some(Expression::ArrayExpression(arr)) =
-            call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression)
-        else {
-            return Vec::new();
-        };
-        let mut edits = Vec::new();
-        for elem in &arr.elements {
-            let Some(expr) = elem.as_expression() else { continue };
-            if let Expression::AwaitExpression(aw) = expr.get_inner_expression() {
-                let inner = aw.argument.span().source_text(cx.text).to_string();
-                edits.push(TextReplacement { file: cx.file, start: aw.span.start, end: aw.span.end, text: inner });
-            }
-        }
-        make_candidate(
-            cx,
-            "await-inside-promise-combinator-strip",
-            format!("remove inner `await` inside Promise combinator at {}:{}", cx.path, line_num(cx.text, call.span.start)),
-            edits,
             None,
             false,
         )
@@ -2731,31 +2763,7 @@ pub fn fix_async_promise_executor(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<R
             }
             _ => return out,
         };
-        let resolve_sym = params.items.first().and_then(|p| p.pattern.get_binding_identifier()).and_then(|id| id.symbol_id.get());
-        let reject_sym = params.items.get(1).and_then(|p| p.pattern.get_binding_identifier()).and_then(|id| id.symbol_id.get());
-        let resolve_used = resolve_sym.is_some_and(|s| semantic.scoping().get_resolved_references(s).next().is_some());
-        let reject_used = reject_sym.is_some_and(|s| semantic.scoping().get_resolved_references(s).next().is_some());
-
-        // Variant 1: If neither `resolve` nor `reject` is used, replace with `(async () => { ... })()`
-        if !resolve_used && !reject_used {
-            let iife = format!("(async () => {body_src})()");
-            if let Some(c) = make_candidate(
-                cx,
-                "async-promise-executor-iife",
-                format!(
-                    "replace unused `new Promise(async ...)` with async IIFE at {}:{}",
-                    cx.path,
-                    line_num(cx.text, new_expr.span.start)
-                ),
-                vec![TextReplacement { file: cx.file, start: new_expr.span.start, end: new_expr.span.end, text: iife }],
-                None,
-                false,
-            ) {
-                out.push(c);
-            }
-        }
-
-        // Variant 2 (general, sound for all async executors):
+        // Keep Promise executor synchronous and forward async errors to `reject`:
         // `new Promise((resolve, reject) => { (async () => { body })().catch(reject); })`
         let res_name = params.items.first().and_then(|p| p.pattern.get_binding_identifier()).map_or("_resolve", |id| id.name.as_str());
         let rej_name = params.items.get(1).and_then(|p| p.pattern.get_binding_identifier()).map_or("reject", |id| id.name.as_str());
@@ -2889,20 +2897,18 @@ pub fn fix_promise_executor_return(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<
             Expression::FunctionExpression(f) => &f.params,
             _ => return out,
         };
-        let resolve_name = params.items.first().and_then(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str());
         let settlers: Vec<&str> =
             params.items.iter().take(2).filter_map(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str()).collect();
 
-        // Case A: Concise arrow executor `new Promise((resolve) => expr)`
+        // Only wrap concise arrow executors that already call resolve/reject in a block body (`{ setTimeout(resolve, 100); }`).
         if let Expression::ArrowFunctionExpression(arrow) = exec
             && let Some(expr) = arrow.body.as_expression()
         {
             let expr_span = expr.span();
             let expr_text = expr_span.source_text(cx.text);
             let uses_settler = settlers.iter().any(|s| super::contains_ident(expr_text, s));
-            if uses_settler {
-                // e.g. `new Promise((resolve) => setTimeout(resolve, 100))` -> `{ setTimeout(resolve, 100); }`
-                if let Some(c) = make_candidate(
+            if uses_settler
+                && let Some(c) = make_candidate(
                     cx,
                     "promise-executor-return-block",
                     format!("wrap Promise executor expression in block body at {}:{}", cx.path, line_num(cx.text, expr_span.start)),
@@ -2914,162 +2920,12 @@ pub fn fix_promise_executor_return(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<
                     }],
                     None,
                     false,
-                ) {
-                    out.push(c);
-                }
-            } else {
-                // e.g. `new Promise((resolve) => value)` -> `Promise.resolve(value)`
-                if let Some(c) = make_candidate(
-                    cx,
-                    "promise-executor-return-promise-resolve",
-                    format!(
-                        "replace `new Promise` returning value with `Promise.resolve` at {}:{}",
-                        cx.path,
-                        line_num(cx.text, new_expr.span.start)
-                    ),
-                    vec![TextReplacement {
-                        file: cx.file,
-                        start: new_expr.span.start,
-                        end: new_expr.span.end,
-                        text: format!("Promise.resolve({expr_text})"),
-                    }],
-                    None,
-                    false,
-                ) {
-                    out.push(c);
-                }
+                )
+            {
+                out.push(c);
             }
-            return out;
-        }
-
-        // Case B: `return expr;` inside block executor
-        let ret_id = std::iter::once(node)
-            .chain(semantic.nodes().ancestor_ids(node))
-            .find(|&id| matches!(semantic.nodes().kind(id), AstKind::ReturnStatement(_)));
-        let Some(ret_id) = ret_id else {
-            return out;
-        };
-        let AstKind::ReturnStatement(ret) = semantic.nodes().kind(ret_id) else {
-            return out;
-        };
-        let Some(arg) = &ret.argument else {
-            return out;
-        };
-        let arg_text = arg.span().source_text(cx.text);
-        let uses_settler = settlers.iter().any(|s| super::contains_ident(arg_text, s));
-        let is_tail = enclosing_fn_node(semantic, ret_id).is_some_and(|f| is_tail_statement(semantic, f, ret.span));
-        let in_single_stmt_branch = matches!(
-            semantic.nodes().parent_kind(ret_id),
-            AstKind::IfStatement(_) | AstKind::ForStatement(_) | AstKind::ForOfStatement(_) | AstKind::WhileStatement(_)
-        );
-        let replacement = if uses_settler {
-            if is_tail {
-                format!("{arg_text};")
-            } else if in_single_stmt_branch {
-                format!("{{ {arg_text}; return; }}")
-            } else {
-                format!("{arg_text}; return;")
-            }
-        } else if let Some(res) = resolve_name {
-            if is_tail {
-                format!("{res}({arg_text});")
-            } else if in_single_stmt_branch {
-                format!("{{ {res}({arg_text}); return; }}")
-            } else {
-                format!("{res}({arg_text}); return;")
-            }
-        } else if is_tail {
-            format!("{arg_text};")
-        } else if in_single_stmt_branch {
-            format!("{{ {arg_text}; return; }}")
-        } else {
-            format!("{arg_text}; return;")
-        };
-        if let Some(c) = make_candidate(
-            cx,
-            "promise-executor-return-settle",
-            format!("settle Promise instead of returning from executor at {}:{}", cx.path, line_num(cx.text, ret.span.start)),
-            vec![TextReplacement { file: cx.file, start: ret.span.start, end: ret.span.end, text: replacement }],
-            None,
-            false,
-        ) {
-            out.push(c);
         }
         out
-    })
-    .unwrap_or_default()
-}
-
-/// `promise-finally-return-value` (P1)
-pub fn fix_promise_finally_return_value(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<RewriteCandidate> {
-    with_nodes_semantic(cx.path, cx.text, |_, semantic| {
-        let Some(node) = innermost_node(semantic, span) else {
-            return Vec::new();
-        };
-        // Case A: `return expr;` inside `.finally(() => { ... return expr; })`
-        if let Some(ret_id) = std::iter::once(node)
-            .chain(semantic.nodes().ancestor_ids(node))
-            .find(|&id| matches!(semantic.nodes().kind(id), AstKind::ReturnStatement(_)))
-            && let AstKind::ReturnStatement(ret) = semantic.nodes().kind(ret_id)
-            && let Some(arg) = &ret.argument
-        {
-            let is_tail = enclosing_fn_node(semantic, ret_id).is_some_and(|f| is_tail_statement(semantic, f, ret.span));
-            let is_pure = matches!(
-                arg.get_inner_expression(),
-                Expression::Identifier(_)
-                    | Expression::NumericLiteral(_)
-                    | Expression::StringLiteral(_)
-                    | Expression::BooleanLiteral(_)
-                    | Expression::NullLiteral(_)
-            );
-            let rep = if is_pure && is_tail {
-                let (ds, de) = statement_deletion_bounds(cx.text, ret.span.start as usize, ret.span.end as usize);
-                TextReplacement { file: cx.file, start: ds as u32, end: de as u32, text: String::new() }
-            } else if is_pure {
-                TextReplacement { file: cx.file, start: ret.span.start, end: ret.span.end, text: "return;".to_string() }
-            } else {
-                let arg_text = arg.span().source_text(cx.text);
-                let text = if is_tail { format!("{arg_text};") } else { format!("{arg_text}; return;") };
-                TextReplacement { file: cx.file, start: ret.span.start, end: ret.span.end, text }
-            };
-            return make_candidate(
-                cx,
-                "promise-finally-drop-return",
-                format!("drop ignored return value in `.finally` callback at {}:{}", cx.path, line_num(cx.text, ret.span.start)),
-                vec![rep],
-                None,
-                false,
-            )
-            .into_iter()
-            .collect();
-        }
-
-        // Case B: Concise arrow `.finally(() => cleanup())` -> `.finally(() => { cleanup(); })`
-        if let Some(arrow_id) = std::iter::once(node)
-            .chain(semantic.nodes().ancestor_ids(node))
-            .find(|&id| matches!(semantic.nodes().kind(id), AstKind::ArrowFunctionExpression(_)))
-            && let AstKind::ArrowFunctionExpression(arrow) = semantic.nodes().kind(arrow_id)
-            && let Some(expr) = arrow.body.as_expression()
-        {
-            let expr_span = expr.span();
-            let expr_text = expr_span.source_text(cx.text);
-            let rep = TextReplacement { file: cx.file, start: expr_span.start, end: expr_span.end, text: format!("{{ {expr_text}; }}") };
-            return make_candidate(
-                cx,
-                "promise-finally-block-body",
-                format!(
-                    "wrap `.finally` expression in block body to discard return value at {}:{}",
-                    cx.path,
-                    line_num(cx.text, expr_span.start)
-                ),
-                vec![rep],
-                None,
-                false,
-            )
-            .into_iter()
-            .collect();
-        }
-        Vec::new()
     })
     .unwrap_or_default()
 }
@@ -3280,14 +3136,12 @@ pub fn fix_reject_non_error(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<Rewrite
             Some(arg) => {
                 let sp = arg.span();
                 let raw = sp.source_text(cx.text);
-                let inner = arg.get_inner_expression();
-                let is_string = matches!(inner, Expression::StringLiteral(_) | Expression::TemplateLiteral(_))
-                    || cx
-                        .facts
-                        .oracle_types
-                        .get(&(sp.start, sp.end))
-                        .is_some_and(|ot| ot.declared.is_some_and(|(t, _)| t == crate::model::TyTag::String));
-                let wrapped = if is_string { format!("new Error({raw})") } else { format!("new Error(String({raw}))") };
+                // Only wrap literal primitives; never blindly `new Error(String(err))` on an existing Error or unknown expression.
+                let wrapped = match arg.get_inner_expression() {
+                    Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => format!("new Error({raw})"),
+                    Expression::NumericLiteral(_) | Expression::BooleanLiteral(_) => format!("new Error(String({raw}))"),
+                    _ => return Vec::new(),
+                };
                 (sp.start, sp.end, wrapped)
             }
         };
@@ -3303,6 +3157,171 @@ pub fn fix_reject_non_error(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<Rewrite
         .collect()
     })
     .unwrap_or_default()
+}
+
+fn is_likely_fire_and_forget_call(expr: &Expression<'_>) -> bool {
+    let Expression::CallExpression(call) = expr.get_inner_expression() else {
+        return false;
+    };
+    let name = match call.callee.get_inner_expression() {
+        Expression::Identifier(id) => id.name.as_str(),
+        Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+        _ => return false,
+    };
+    let tokens = split_ident_words(name);
+    tokens.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "analytics"
+                | "telemetry"
+                | "track"
+                | "tracking"
+                | "metric"
+                | "metrics"
+                | "beacon"
+                | "prefetch"
+                | "ping"
+                | "umami"
+                | "gtag"
+                | "google"
+                | "log"
+                | "notify"
+                | "refresh"
+                | "reload"
+                | "report"
+                | "init"
+        )
+    })
+}
+
+fn split_ident_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in name.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+        } else if ch.is_ascii_uppercase() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch.to_ascii_lowercase());
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_side_effectful_loop_call(call: &CallExpression<'_>) -> bool {
+    const SIDE_EFFECT_WORDS: &[&str] = &[
+        "build", "publish", "sync", "git", "exec", "spawn", "write", "delete", "rm", "mkdir", "cp", "rename", "install", "kill", "close",
+        "send", "post", "put", "patch",
+    ];
+    let names: Vec<&str> = match call.callee.get_inner_expression() {
+        Expression::Identifier(id) => vec![id.name.as_str()],
+        Expression::StaticMemberExpression(m) => {
+            let mut v = vec![m.property.name.as_str()];
+            if let Expression::Identifier(obj) = m.object.get_inner_expression() {
+                v.push(obj.name.as_str());
+            }
+            v
+        }
+        _ => return false,
+    };
+    names.into_iter().any(|n| split_ident_words(n).iter().any(|w| SIDE_EFFECT_WORDS.contains(&w.as_str())))
+}
+
+fn root_ident_of_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a oxc_ast::ast::IdentifierReference<'a>> {
+    match expr.get_inner_expression() {
+        Expression::Identifier(id) => Some(id),
+        Expression::StaticMemberExpression(m) => root_ident_of_expr(&m.object),
+        Expression::ComputedMemberExpression(m) => root_ident_of_expr(&m.object),
+        _ => None,
+    }
+}
+
+fn function_has_sync_throw(semantic: &Semantic, fn_node: NodeId) -> bool {
+    let fn_span = semantic.nodes().kind(fn_node).span();
+    semantic.nodes().iter().any(|n| {
+        if !fn_span.contains_inclusive(n.kind().span()) || enclosing_fn_node(semantic, n.id()) != Some(fn_node) {
+            return false;
+        }
+        if matches!(n.kind(), AstKind::ThrowStatement(_)) {
+            // Check whether inside a `try` block that has a `catch` handler within the same function.
+            let caught = semantic
+                .nodes()
+                .ancestor_ids(n.id())
+                .take_while(|&id| id != fn_node)
+                .any(|id| matches!(semantic.nodes().kind(id), AstKind::TryStatement(t) if t.handler.is_some() && t.block.span.contains_inclusive(n.kind().span())));
+            return !caught;
+        }
+        false
+    })
+}
+
+fn function_returns_mixed_sync_and_promise(cx: &FileRewriteCx, semantic: &Semantic, fn_node: NodeId) -> bool {
+    let is_plain_sync_value = |e: &Expression| -> bool {
+        matches!(
+            e.get_inner_expression(),
+            Expression::ObjectExpression(_)
+                | Expression::ArrayExpression(_)
+                | Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::TemplateLiteral(_)
+        )
+    };
+    let is_maybe_promise_expr = |e: &Expression| -> bool {
+        let inner = e.get_inner_expression();
+        let sp = inner.span();
+        if let Some(ot) = cx.facts.oracle_types.get(&(sp.start, sp.end))
+            && ot.declared.is_some_and(|(tag, _)| tag == crate::model::TyTag::Promise)
+        {
+            return true;
+        }
+        matches!(inner, Expression::CallExpression(_) | Expression::NewExpression(_))
+    };
+    let check_expr = |e: &Expression| -> bool {
+        if let Expression::ConditionalExpression(c) = e.get_inner_expression() {
+            let cons_sync = is_plain_sync_value(&c.consequent);
+            let alt_sync = is_plain_sync_value(&c.alternate);
+            let cons_prom = is_maybe_promise_expr(&c.consequent);
+            let alt_prom = is_maybe_promise_expr(&c.alternate);
+            return (cons_sync && alt_prom) || (alt_sync && cons_prom);
+        }
+        false
+    };
+    if let AstKind::ArrowFunctionExpression(arrow) = semantic.nodes().kind(fn_node)
+        && let Some(expr) = arrow.body.as_expression()
+    {
+        return check_expr(expr);
+    }
+    let fn_span = semantic.nodes().kind(fn_node).span();
+    let mut saw_sync = false;
+    let mut saw_prom = false;
+    for n in semantic.nodes().iter() {
+        if let AstKind::ReturnStatement(ret) = n.kind()
+            && fn_span.contains_inclusive(ret.span)
+            && enclosing_fn_node(semantic, n.id()) == Some(fn_node)
+            && let Some(arg) = &ret.argument
+        {
+            if check_expr(arg) {
+                return true;
+            }
+            if is_plain_sync_value(arg) {
+                saw_sync = true;
+            } else if is_maybe_promise_expr(arg) {
+                saw_prom = true;
+            }
+        }
+    }
+    saw_sync && saw_prom
 }
 
 // ============================================================================

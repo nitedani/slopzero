@@ -6,14 +6,14 @@
 
 use super::{
     FileRewriteCx, RewriteCandidate, TextReplacement, contains_ident, fresh_ident, header_insert_offset, line_indent, line_start, newline,
-    statement_deletion_bounds, valid_after_edits,
+    statement_deletion_bounds, uses_semicolons, valid_after_edits,
 };
 use crate::model::RepoPath;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression, ChainElement,
-    Expression, ForStatementInit, ImportDeclarationSpecifier, ImportOrExportKind, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
+    Expression, ForStatementInit, ImportDeclarationSpecifier, ImportOrExportKind, JSXAttributeName, JSXAttributeValue,
     MethodDefinitionKind, ObjectPropertyKind, PropertyKey, Statement, UnaryOperator,
 };
 use oxc_semantic::{AstNode, NodeId, Semantic, SemanticBuilder};
@@ -89,7 +89,8 @@ pub fn synthesize_file(cx: &FileRewriteCx<'_>, module: &SafetyModuleIntent, targ
         return Vec::new();
     }
     with_semantic_nodes(cx.path, cx.text, |program, semantic| {
-        let scx = SafetyCx { cx, program, semantic, module, nl: newline(cx.text) };
+        let semi = if uses_semicolons(program, cx.text) { ";" } else { "" };
+        let scx = SafetyCx { cx, program, semantic, module, nl: newline(cx.text), semi };
         targets.iter().map(|target| scx.synthesize_one(target)).collect()
     })
     .unwrap_or_else(|| vec![Vec::new(); targets.len()])
@@ -98,7 +99,8 @@ pub fn synthesize_file(cx: &FileRewriteCx<'_>, module: &SafetyModuleIntent, targ
 /// Proactive N11 synthesis: detect and redact URL credentials interpolated into `Error` / `console.*`.
 pub fn synthesize_url_credential_redaction(cx: &FileRewriteCx<'_>, module: &SafetyModuleIntent) -> Vec<RewriteCandidate> {
     with_semantic_nodes(cx.path, cx.text, |program, semantic| {
-        let scx = SafetyCx { cx, program, semantic, module, nl: newline(cx.text) };
+        let semi = if uses_semicolons(program, cx.text) { ";" } else { "" };
+        let scx = SafetyCx { cx, program, semantic, module, nl: newline(cx.text), semi };
         scx.scan_url_credential_redactions()
     })
     .unwrap_or_default()
@@ -107,7 +109,8 @@ pub fn synthesize_url_credential_redaction(cx: &FileRewriteCx<'_>, module: &Safe
 /// Proactive N14 synthesis: guard unbounded stream staging buffer writes with `HIGH_WATER_MARK`.
 pub fn synthesize_stream_backpressure_cap(cx: &FileRewriteCx<'_>, module: &SafetyModuleIntent) -> Vec<RewriteCandidate> {
     with_semantic_nodes(cx.path, cx.text, |program, semantic| {
-        let scx = SafetyCx { cx, program, semantic, module, nl: newline(cx.text) };
+        let semi = if uses_semicolons(program, cx.text) { ";" } else { "" };
+        let scx = SafetyCx { cx, program, semantic, module, nl: newline(cx.text), semi };
         scx.scan_stream_backpressure_caps()
     })
     .unwrap_or_default()
@@ -119,6 +122,7 @@ struct SafetyCx<'a, 's> {
     semantic: &'s Semantic<'s>,
     module: &'a SafetyModuleIntent,
     nl: &'static str,
+    semi: &'static str,
 }
 
 type RawEdit = (u32, u32, String);
@@ -165,19 +169,15 @@ impl<'a, 's> SafetyCx<'a, 's> {
     fn synthesize_one(&self, target: &SafetyTarget<'_>) -> Vec<RewriteCandidate> {
         let mut out = Vec::new();
         match target.rule {
-            // ---- Part A: S9 RepairSafety (41 existing + N11) ----
+            // ---- Part A: S9 RepairSafety ----
             "null-deref-on-feasible-path" => self.fix_null_deref(target, &mut out),
             "swallowed-error" => self.fix_swallowed_error(target, &mut out),
             "unchecked-fetch-status" => self.fix_unchecked_fetch_status(target, &mut out),
-            "exhaustive-union" => self.fix_exhaustive_union(target, &mut out),
             "dropped-error-cause" => self.fix_dropped_error_cause(target, &mut out),
-            "unreasoned-disable" => self.fix_unreasoned_disable(target, &mut out),
             "mixed-plus-operands" => self.fix_mixed_plus_operands(target, &mut out),
             "unescaped-template-context" => self.fix_unescaped_template_context(target, &mut out),
-            "inconsistent-return" => self.fix_inconsistent_return(target, &mut out),
             "prototype-pollution-key" => self.fix_prototype_pollution_key(target, &mut out),
             "url-authority-injection" => self.fix_url_authority_injection(target, &mut out),
-            "array-callback-return" => self.fix_array_callback_return(target, &mut out),
             "falsy-cache-lookup" => self.fix_falsy_cache_lookup(target, &mut out),
             "mismatched-timer-cleanup" => self.fix_mismatched_timer_cleanup(target, &mut out),
             "set-cookie-header-overwrite" => self.fix_set_cookie_header_overwrite(target, &mut out),
@@ -188,10 +188,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "loop-mutation-index-skip" => self.fix_loop_mutation_index_skip(target, &mut out),
             "missing-getter-return" => self.fix_missing_getter_return(target, &mut out),
             "string-case-or-char-mismatch" => self.fix_string_case_mismatch(target, &mut out),
-            "unassigned-variable-read" => self.fix_unassigned_variable_read(target, &mut out),
             "unsafe-html-sink" => self.fix_unsafe_html_sink(target, &mut out),
-            "unsafe-iframe-sandbox" => self.fix_unsafe_iframe_sandbox(target, &mut out),
-            "unsafe-optional-chaining" => self.fix_unsafe_optional_chaining(target, &mut out),
             "unsafe-unary-minus" => self.fix_unsafe_unary_minus(target, &mut out),
             "use-after-close" => self.fix_use_after_close(target, &mut out),
             "weak-crypto" => self.fix_weak_crypto(target, &mut out),
@@ -200,7 +197,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "nullable-guard-gap-on-any" => self.fix_nullable_guard_gap(target, &mut out),
             "partial-function-on-external-text" => self.fix_partial_function(target, &mut out),
             "prototype-chain-lookup" => self.fix_prototype_chain_lookup(target, &mut out),
-            "switch-fallthrough" => self.fix_switch_fallthrough(target, &mut out),
             "timing-unsafe-secret-compare" => self.fix_timing_unsafe_compare(target, &mut out),
             "unchecked-index-deref" => self.fix_unchecked_index_deref(target, &mut out),
             "unsafe-dynamic-regexp" => self.fix_unsafe_dynamic_regexp(target, &mut out),
@@ -211,10 +207,9 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "stale-check-after-await" => self.fix_stale_check_after_await(target, &mut out),
             "raw-sql" => self.fix_raw_sql(target, &mut out),
             "url-credential-leak-in-log" | "url-credential-redaction-in-logs" => self.fix_url_credential_redaction(target, &mut out),
-            // ---- Part B: S8 RepairResource & React Lifecycle (19 existing + N14) ----
+            // ---- Part B: S8 RepairResource & React Lifecycle ----
             "leaked-listener" => self.fix_leaked_listener(target, &mut out),
             "effect-fetch-setstate" => self.fix_effect_fetch_setstate(target, &mut out),
-            "finally-overrides-error" => self.fix_finally_overrides_error(target, &mut out),
             "uncleared-interval" => self.fix_uncleared_interval(target, &mut out),
             "race-timer-leak" => self.fix_race_timer_leak(target, &mut out),
             "unstable-dep-effect-loop" => self.fix_unstable_dep_effect_loop(target, &mut out),
@@ -448,7 +443,22 @@ impl<'a, 's> SafetyCx<'a, 's> {
 
     /// Insert `cleanup_stmt` (without trailing newline) into an effect callback's cleanup return,
     /// either merging into an existing `return () => ...` or appending a new `return () => { ... }`.
+    fn normalize_stmt_semis(&self, code: &str) -> String {
+        if !self.semi.is_empty() {
+            return code.to_string();
+        }
+        code.split('\n')
+            .map(|line| {
+                let trimmed = line.trim_end();
+                if let Some(stripped) = trimmed.strip_suffix(';') { stripped.to_string() } else { line.to_string() }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("; }", " }")
+    }
+
     fn effect_cleanup_edit(&self, effect_fn_id: NodeId, cleanup_stmt: &str) -> Option<RawEdit> {
+        let cleanup_stmt = self.normalize_stmt_semis(cleanup_stmt);
         let fn_kind = self.semantic.nodes().kind(effect_fn_id);
         let body_span = match fn_kind {
             AstKind::ArrowFunctionExpression(f) => match &f.body {
@@ -482,8 +492,10 @@ impl<'a, 's> SafetyCx<'a, 's> {
                         let expr_span = cb.body.span();
                         let expr_txt = self.slice(expr_span);
                         let cb_indent = line_indent(self.text(), ret.span.start as usize);
-                        let replacement =
-                            format!("{{{}{cb_indent}  {expr_txt};{}{cb_indent}  {cleanup_stmt}{}{cb_indent}}}", self.nl, self.nl, self.nl);
+                        let replacement = format!(
+                            "{{{}{cb_indent}  {expr_txt}{}{}{cb_indent}  {cleanup_stmt}{}{cb_indent}}}",
+                            self.nl, self.semi, self.nl, self.nl
+                        );
                         return Some((expr_span.start, expr_span.end, replacement));
                     }
                 },
@@ -502,14 +514,15 @@ impl<'a, 's> SafetyCx<'a, 's> {
         let close_pos = body_span.end.saturating_sub(1);
         let prefix = if self.text()[..close_pos as usize].ends_with('\n') { "" } else { self.nl };
         let snippet = format!(
-            "{prefix}{inner_indent}return () => {{{}{inner_indent}  {cleanup_stmt}{}{inner_indent}}};{}{fn_indent}",
-            self.nl, self.nl, self.nl
+            "{prefix}{inner_indent}return () => {{{}{inner_indent}  {cleanup_stmt}{}{inner_indent}}}{}{}{fn_indent}",
+            self.nl, self.nl, self.semi, self.nl
         );
         Some((close_pos, close_pos, snippet))
     }
 
     /// Append or replace a statement inside a `{ ... }` block right before its closing `}`.
     fn insert_before_block_close(&self, block_span: AstSpan, stmt: &str) -> RawEdit {
+        let stmt = self.normalize_stmt_semis(stmt);
         let close_pos = block_span.end.saturating_sub(1);
         let brace_indent = line_indent(self.text(), close_pos as usize);
         let stmt_indent = format!("{brace_indent}  ");
@@ -533,6 +546,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
 
     /// Insert a statement line right before `stmt_span`.
     fn insert_before_stmt(&self, stmt_span: AstSpan, code: &str) -> RawEdit {
+        let code = self.normalize_stmt_semis(code);
         let ls = line_start(self.text(), stmt_span.start as usize) as u32;
         let indent = self.stmt_indent(stmt_span);
         (ls, ls, format!("{indent}{code}{}", self.nl))
@@ -540,6 +554,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
 
     /// Insert a statement line right after `stmt_span`.
     fn insert_after_stmt(&self, stmt_span: AstSpan, code: &str) -> RawEdit {
+        let code = self.normalize_stmt_semis(code);
         let indent = self.stmt_indent(stmt_span);
         let end = stmt_span.end as usize;
         let rest = &self.text()[end..];
@@ -873,108 +888,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
         }
     }
 
-    /// 4. `exhaustive-union` (P2)
-    fn fix_exhaustive_union(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        let Some(sw_node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::SwitchStatement(_))) else {
-            return;
-        };
-        let AstKind::SwitchStatement(sw) = sw_node.kind() else { return };
-        if sw.cases.iter().any(|c| c.test.is_none()) {
-            return;
-        }
-        let disc = self.slice(sw.discriminant.span()).trim();
-        let sw_indent = self.stmt_indent(sw.span);
-        let case_indent =
-            sw.cases.first().map_or_else(|| format!("{sw_indent}  "), |c| line_indent(self.text(), c.span.start as usize).to_string());
-        let close_pos = sw.span.end.saturating_sub(1);
-        let prev_needs_break = sw.cases.last().is_some_and(|last| {
-            let last_stmt = match last.consequent.last() {
-                Some(Statement::BlockStatement(b)) => b.body.last(),
-                other => other,
-            };
-            !last.consequent.is_empty()
-                && !matches!(
-                    last_stmt,
-                    Some(
-                        Statement::BreakStatement(_)
-                            | Statement::ReturnStatement(_)
-                            | Statement::ThrowStatement(_)
-                            | Statement::ContinueStatement(_)
-                    )
-                )
-        });
-        let break_prefix = if prev_needs_break { format!("  {case_indent}break;{}", self.nl) } else { String::new() };
-
-        // Extract missing case literals from message if listed (e.g. `Cases not matched: "line" | "dot"`).
-        let missing = parse_missing_switch_cases(target.message);
-        if !missing.is_empty() {
-            let mut arms = String::new();
-            for m in &missing {
-                let label = m.trim_matches(['\'', '"']);
-                arms.push_str(&format!(
-                    "{case_indent}case {m}:{}  {case_indent}throw new Error('Unhandled switch case: {label}');{}",
-                    self.nl, self.nl
-                ));
-            }
-            let exh_name = self.fresh("_exhaustive");
-            if self.is_ts() {
-                arms.push_str(&format!(
-                    "{case_indent}default: {{{}  {case_indent}const {exh_name}: never = {disc};{}  {case_indent}throw new Error(`Unhandled switch case: ${{String({exh_name})}}`);{}{case_indent}}}{}",
-                    self.nl, self.nl, self.nl, self.nl
-                ));
-            }
-            let prefix = if self.text()[..close_pos as usize].ends_with('\n') { "" } else { self.nl };
-            self.push_candidate(
-                out,
-                "exhaustive-switch-cases",
-                format!("handle missing union cases in `switch ({disc})` at {}:{}", self.cx.path, target.line),
-                vec![(close_pos, close_pos, format!("{prefix}{break_prefix}{arms}{sw_indent}"))],
-                false,
-            );
-            // Variant without `default` when all missing union members are enumerated as explicit `case` arms.
-            let mut cases_only = String::new();
-            for m in &missing {
-                let label = m.trim_matches(['\'', '"']);
-                cases_only.push_str(&format!(
-                    "{case_indent}case {m}:{}  {case_indent}throw new Error('Unhandled switch case: {label}');{}",
-                    self.nl, self.nl
-                ));
-            }
-            self.push_candidate(
-                out,
-                "exhaustive-switch-missing-cases",
-                format!("add missing `case` arms to `switch ({disc})` at {}:{}", self.cx.path, target.line),
-                vec![(close_pos, close_pos, format!("{prefix}{break_prefix}{cases_only}{sw_indent}"))],
-                false,
-            );
-        }
-
-        // Default throw arm clears `switch-exhaustiveness-check` cleanly without redundant `String(...)` conversion.
-        let prefix = if self.text()[..close_pos as usize].ends_with('\n') { "" } else { self.nl };
-        let default_interp = format!(
-            "{prefix}{break_prefix}{case_indent}default:{}  {case_indent}throw new Error(`Unhandled switch case: ${{{disc}}}`);{}{sw_indent}",
-            self.nl, self.nl
-        );
-        self.push_candidate(
-            out,
-            "exhaustive-switch-default",
-            format!("add `default` guard to `switch ({disc})` at {}:{}", self.cx.path, target.line),
-            vec![(close_pos, close_pos, default_interp)],
-            false,
-        );
-        let default_plain = format!(
-            "{prefix}{break_prefix}{case_indent}default:{}  {case_indent}throw new Error('Unhandled switch case for `{disc}`');{}{sw_indent}",
-            self.nl, self.nl
-        );
-        self.push_candidate(
-            out,
-            "exhaustive-switch-default-plain",
-            format!("add `default` error arm to `switch ({disc})` at {}:{}", self.cx.path, target.line),
-            vec![(close_pos, close_pos, default_plain)],
-            false,
-        );
-    }
-
     /// 5. `dropped-error-cause` (P2)
     fn fix_dropped_error_cause(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         let Some(throw_node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::ThrowStatement(_))) else {
@@ -1032,78 +945,9 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 false,
             );
         }
-
-        // Fallback variant for custom Error subclasses whose constructor only accepts 1 string message.
-        if let [first] = new_expr.arguments.as_slice()
-            && let Some(first_expr) = first.as_expression()
-            && matches!(first_expr.get_inner_expression(), Expression::StringLiteral(_) | Expression::TemplateLiteral(_))
-        {
-            let mut msg_edits = Vec::new();
-            if let Some(pe) = param_edit {
-                msg_edits.push(pe);
-            }
-            let arg_txt = self.slice(first_expr.span());
-            msg_edits.push((
-                first_expr.span().start,
-                first_expr.span().end,
-                format!("`${{{arg_txt}}}: ${{{err_name} instanceof Error ? {err_name}.message : String({err_name})}}`"),
-            ));
-            self.push_candidate(
-                out,
-                "include-cause-in-error-message",
-                format!("include caught `{err_name}` in custom error message at {}:{}", self.cx.path, target.line),
-                msg_edits,
-                false,
-            );
-        }
     }
 
-    /// 6. `unreasoned-disable` (P2)
-    fn fix_unreasoned_disable(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        let start = target.start as usize;
-        let end = target.end as usize;
-        if end > self.text().len() || start >= end {
-            return;
-        }
-        let ls = line_start(self.text(), start);
-        let prefix_blank = self.text()[ls..start].bytes().all(|b| b == b' ' || b == b'\t');
-        let mut del_end = end;
-        while del_end < self.text().len() && matches!(self.text().as_bytes()[del_end], b' ' | b'\t') {
-            del_end += 1;
-        }
-        let (del_start, del_end) =
-            if prefix_blank && del_end < self.text().len() && matches!(self.text().as_bytes()[del_end], b'\r' | b'\n') {
-                if self.text().as_bytes()[del_end] == b'\r' {
-                    del_end += 1;
-                }
-                if del_end < self.text().len() && self.text().as_bytes()[del_end] == b'\n' {
-                    del_end += 1;
-                }
-                (ls, del_end)
-            } else if prefix_blank && del_end == self.text().len() {
-                (ls, del_end)
-            } else {
-                let mut s = start;
-                while s > ls && matches!(self.text().as_bytes()[s - 1], b' ' | b'\t') {
-                    s -= 1;
-                }
-                (s, end)
-            };
-        self.push_candidate(
-            out,
-            "remove-unreasoned-disable",
-            format!("remove unreasoned lint-disable comment at {}:{}", self.cx.path, target.line),
-            vec![(del_start as u32, del_end as u32, String::new())],
-            false,
-        );
-    }
-
-    /// 7. `mixed-plus-operands` (P1 Tournament)
-    ///
-    /// Never emit `Number(l) + Number(r)` when either operand can be a string, function, object,
-    /// symbol, nested `+` chain, or when the expression is a cache/map key — coercing strings or
-    /// functions via `Number(...)` produces `NaN`, which `Map` SameValueZero collapses into a
-    /// single colliding key.
+    /// 7. `mixed-plus-operands` (P1)
     fn fix_mixed_plus_operands(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         if let Some(node) = self.find_overlapping(
             target.start,
@@ -1120,15 +964,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 vec![(bin.span.start, bin.span.end, format!("`${{String({l})}}${{String({r})}}`"))],
                 false,
             );
-            if self.mixed_plus_allows_number_coercion(node.id(), &bin.left, Some(&bin.right), target.message) {
-                self.push_candidate(
-                    out,
-                    "mixed-plus-number",
-                    format!("coerce `+` operands with `Number(...)` at {}:{}", self.cx.path, target.line),
-                    vec![(bin.span.start, bin.span.end, format!("Number({l}) + Number({r})"))],
-                    false,
-                );
-            }
             return;
         }
         if let Some(node) = self.find_overlapping(
@@ -1145,73 +980,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 vec![(a.right.span().start, a.right.span().end, format!("String({r})"))],
                 false,
             );
-            if self.mixed_plus_allows_number_coercion(node.id(), &a.right, None, target.message) {
-                self.push_candidate(
-                    out,
-                    "mixed-plus-assign-number",
-                    format!("coerce `+=` operand with `Number(...)` at {}:{}", self.cx.path, target.line),
-                    vec![(a.right.span().start, a.right.span().end, format!("Number({r})"))],
-                    false,
-                );
-            }
         }
-    }
-
-    fn mixed_plus_allows_number_coercion(
-        &self,
-        node_id: NodeId,
-        left: &Expression<'_>,
-        right: Option<&Expression<'_>>,
-        message: &str,
-    ) -> bool {
-        let lower = message.to_ascii_lowercase();
-        // If the type-checker diagnostic mentions any non-numeric type, coercing to `Number(...)`
-        // produces `NaN` or silently alters string concatenation semantics.
-        for bad in ["string", "function", "object", "symbol", "undefined", "null", "unknown", "any", "never", "void"] {
-            if lower.contains(bad) {
-                return false;
-            }
-        }
-        if !expr_plausibly_numeric_for_plus(left) || right.is_some_and(|r| !expr_plausibly_numeric_for_plus(r)) {
-            return false;
-        }
-        !self.flows_into_string_or_cache_key(node_id)
-    }
-
-    fn flows_into_string_or_cache_key(&self, node_id: NodeId) -> bool {
-        for ancestor in self.semantic.nodes().ancestors(node_id).skip(1).take(6) {
-            match ancestor.kind() {
-                AstKind::VariableDeclarator(d) => {
-                    if let BindingPattern::BindingIdentifier(id) = &d.id
-                        && ident_suggests_string_or_key(id.name.as_str())
-                    {
-                        return true;
-                    }
-                    if let Some(ta) = &d.type_annotation
-                        && self.slice(ta.span()).contains("string")
-                    {
-                        return true;
-                    }
-                }
-                AstKind::AssignmentExpression(a) => {
-                    if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
-                        && ident_suggests_string_or_key(id.name.as_str())
-                    {
-                        return true;
-                    }
-                }
-                AstKind::CallExpression(c) => {
-                    if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression()
-                        && matches!(m.property.name.as_str(), "get" | "set" | "has" | "delete")
-                    {
-                        return true;
-                    }
-                }
-                AstKind::TemplateLiteral(_) => return true,
-                _ => {}
-            }
-        }
-        false
     }
 
     /// 8. `unescaped-template-context` (P1)
@@ -1254,53 +1023,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
             format!("escape HTML special characters in template at {}:{}", self.cx.path, target.line)
         };
         self.push_candidate(out, "escape-template-context", step, edits, false);
-    }
-
-    /// 9. `inconsistent-return` (P2)
-    fn fix_inconsistent_return(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        if let Some(ret_node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::ReturnStatement(_)))
-            && let AstKind::ReturnStatement(ret) = ret_node.kind()
-            && ret.argument.is_none()
-        {
-            self.push_candidate(
-                out,
-                "explicit-return-undefined",
-                format!("make bare `return` explicit `return undefined` at {}:{}", self.cx.path, target.line),
-                vec![(ret.span.start, ret.span.end, "return undefined;".to_string())],
-                false,
-            );
-            return;
-        }
-        let Some(fn_node) = self.find_overlapping(target.start, target.end, is_fn_kind) else { return };
-        let body_span = match fn_node.kind() {
-            AstKind::Function(f) => f.body.as_ref().map(|b| b.span),
-            AstKind::ArrowFunctionExpression(f) => match &f.body {
-                ArrowFunctionBody::FunctionBody(b) => Some(b.span),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(body_span) = body_span else { return };
-        let mut edits = Vec::new();
-        for node in self.nodes() {
-            if body_span.contains_inclusive(node.span())
-                && self.enclosing_function(node.id()) == Some(fn_node.id())
-                && let AstKind::ReturnStatement(ret) = node.kind()
-                && ret.argument.is_none()
-            {
-                edits.push((ret.span.start, ret.span.end, "return undefined;".to_string()));
-            }
-        }
-        if edits.is_empty() {
-            edits.push(self.insert_before_block_close(body_span, "return undefined;"));
-        }
-        self.push_candidate(
-            out,
-            "inconsistent-return-undefined",
-            format!("add explicit `return undefined` on fallthrough path at {}:{}", self.cx.path, target.line),
-            edits,
-            false,
-        );
     }
 
     /// 10. `prototype-pollution-key` (P2)
@@ -1389,7 +1111,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
         } else {
             None
         };
-        let Some((expr_id, expr_span, base_txt, path_txt)) = pair else { return };
+        let Some((expr_id, _expr_span, _base_txt, path_txt)) = pair else { return };
         if let Some((_, stmt_span)) = self.enclosing_statement(expr_id) {
             let guard = format!(
                 "if (!{path_txt}.startsWith('/') || {path_txt}.startsWith('//') || {path_txt}.includes('@')) throw new Error(`Invalid relative URL path: ${{{path_txt}}}`);"
@@ -1401,86 +1123,10 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 vec![self.insert_before_stmt(stmt_span, &guard)],
                 false,
             );
-            let base_arg = if base_txt.starts_with("http://") || base_txt.starts_with("https://") {
-                format!("'{base_txt}'")
-            } else {
-                base_txt.to_string()
-            };
-            self.push_candidate(
-                out,
-                "resolve-url-with-base",
-                format!("resolve `{path_txt}` via `new URL(...)` at {}:{}", self.cx.path, target.line),
-                vec![(expr_span.start, expr_span.end, format!("new URL({path_txt}, {base_arg}).toString()"))],
-                false,
-            );
         }
     }
 
-    /// 12. `array-callback-return` (P1)
-    fn fix_array_callback_return(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        let Some(call_node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::CallExpression(_))) else {
-            return;
-        };
-        let AstKind::CallExpression(call) = call_node.kind() else { return };
-        let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { return };
-        let method = member.property.name.as_str();
-        let (cb_id, body_span, first_param) =
-            match call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression) {
-                Some(Expression::ArrowFunctionExpression(f)) => match &f.body {
-                    ArrowFunctionBody::FunctionBody(b) => {
-                        let p0 = f.params.items.first().and_then(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str());
-                        (f.node_id.get(), b.span, p0)
-                    }
-                    _ => return,
-                },
-                Some(Expression::FunctionExpression(f)) => match &f.body {
-                    Some(b) => {
-                        let p0 = f.params.items.first().and_then(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str());
-                        (f.node_id.get(), b.span, p0)
-                    }
-                    None => return,
-                },
-                _ => return,
-            };
-        let fallback = match method {
-            "reduce" | "reduceRight" => first_param.unwrap_or("undefined"),
-            "flatMap" => "[]",
-            "sort" | "toSorted" => "0",
-            _ => "false",
-        };
-        let ret_stmt = format!("return {fallback};");
-        let mut edits = Vec::new();
-        for node in self.nodes() {
-            if body_span.contains_inclusive(node.span())
-                && self.enclosing_function(node.id()) == Some(cb_id)
-                && let AstKind::ReturnStatement(ret) = node.kind()
-                && ret.argument.is_none()
-            {
-                edits.push((ret.span.start, ret.span.end, ret_stmt.clone()));
-            }
-        }
-        // Check if body can fall off the end.
-        let body_stmts = match self.semantic.nodes().kind(cb_id) {
-            AstKind::ArrowFunctionExpression(f) => match &f.body {
-                ArrowFunctionBody::FunctionBody(b) => Some(&b.statements[..]),
-                _ => None,
-            },
-            AstKind::Function(f) => f.body.as_ref().map(|b| &b.statements[..]),
-            _ => None,
-        };
-        if body_stmts.is_some_and(|stmts| !stmts_always_exit(stmts)) {
-            edits.push(self.insert_before_block_close(body_span, &ret_stmt));
-        }
-        self.push_candidate(
-            out,
-            "array-callback-return-fallback",
-            format!("return `{fallback}` on missing `.{method}` callback path at {}:{}", self.cx.path, target.line),
-            edits,
-            false,
-        );
-    }
-
-    /// 13. `assignment-in-condition` (P1 Tournament)
+    /// 13. `assignment-in-condition` (P1)
     fn fix_assignment_in_condition(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         let Some(node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::AssignmentExpression(_))) else {
             return;
@@ -1491,13 +1137,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
         }
         let left_txt = self.slice(assign.left.span()).trim();
         let right_txt = self.slice(assign.right.span()).trim();
-        self.push_candidate(
-            out,
-            "condition-strict-equality",
-            format!("compare `{left_txt} === {right_txt}` instead of assigning in condition at {}:{}", self.cx.path, target.line),
-            vec![(assign.span.start, assign.span.end, format!("{left_txt} === {right_txt}"))],
-            false,
-        );
         self.push_candidate(
             out,
             "condition-explicit-assignment-parens",
@@ -1800,88 +1439,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
         );
     }
 
-    /// 20. `unassigned-variable-read` (P1)
-    fn fix_unassigned_variable_read(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        // Locate declaration via trace hint ("declared without a value") or by resolving read identifier.
-        let decl_node = target
-            .hints
-            .iter()
-            .find(|(_, _, note)| note.contains("declared"))
-            .and_then(|&(s, e, _)| self.find_overlapping(s, e, |k| matches!(k, AstKind::VariableDeclarator(_))))
-            .or_else(|| {
-                let id_node = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::IdentifierReference(_)))?;
-                let AstKind::IdentifierReference(ident) = id_node.kind() else { return None };
-                let sym = self.semantic.scoping().get_reference(ident.reference_id.get()?).symbol_id()?;
-                let did = self.semantic.scoping().symbol_declaration(sym);
-                let node = self.semantic.nodes().get_node(did);
-                matches!(node.kind(), AstKind::VariableDeclarator(_)).then_some(node)
-            });
-        let Some(decl_node) = decl_node else { return };
-        let AstKind::VariableDeclarator(decl) = decl_node.kind() else { return };
-        if decl.init.is_some() {
-            return;
-        }
-        let name = decl.id.get_binding_identifier().map_or("value", |id| id.name.as_str());
-        let init_val = self.infer_default_initializer(decl, target);
-        self.push_candidate(
-            out,
-            "initialize-unassigned-var",
-            format!("initialize `{name}` with `{init_val}` at {}:{}", self.cx.path, target.line),
-            vec![(decl.span.end, decl.span.end, format!(" = {init_val}"))],
-            false,
-        );
-    }
-
-    fn infer_default_initializer(&self, decl: &oxc_ast::ast::VariableDeclarator<'s>, target: &SafetyTarget<'_>) -> &'static str {
-        if let Some(ann) = &decl.type_annotation {
-            let ty = self.slice(ann.type_annotation.span()).trim();
-            if ty == "number" {
-                return "0";
-            }
-            if ty == "string" {
-                return "''";
-            }
-            if ty == "boolean" {
-                return "false";
-            }
-            if ty == "bigint" {
-                return "0n";
-            }
-            if ty.ends_with("[]") || ty.starts_with("Array<") {
-                return "[]";
-            }
-        }
-        // Inspect read-site context (e.g. `total += x`, `out.push(...)`, `s + ...`).
-        if let Some(read_node) = self.find_overlapping(target.start, target.end, |k| {
-            matches!(k, AstKind::AssignmentExpression(_) | AstKind::BinaryExpression(_) | AstKind::StaticMemberExpression(_))
-        }) {
-            match read_node.kind() {
-                AstKind::AssignmentExpression(a)
-                    if matches!(
-                        a.operator,
-                        AssignmentOperator::Addition
-                            | AssignmentOperator::Subtraction
-                            | AssignmentOperator::Multiplication
-                            | AssignmentOperator::Division
-                    ) =>
-                {
-                    let rhs = self.slice(a.right.span()).trim();
-                    if rhs.starts_with(['\'', '"', '`']) {
-                        return "''";
-                    }
-                    return "0";
-                }
-                AstKind::StaticMemberExpression(m) => {
-                    if matches!(m.property.name.as_str(), "push" | "length" | "map" | "filter") {
-                        return "[]";
-                    }
-                }
-                _ => {}
-            }
-        }
-        "0"
-    }
-
     /// 21. `unsafe-html-sink` (P1)
     fn fix_unsafe_html_sink(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         let Some(node) = self.find_overlapping(target.start, target.end, |k| {
@@ -1938,87 +1495,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
         }
     }
 
-    /// 22. `unsafe-iframe-sandbox` (P1 Tournament)
-    fn fix_unsafe_iframe_sandbox(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        let lit_span =
-            self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::StringLiteral(_))).map(|n| n.span()).or_else(|| {
-                let slice = &self.text()[target.start as usize..target.end as usize];
-                if slice.contains("allow-same-origin") && slice.contains("allow-scripts") {
-                    Some(AstSpan::new(target.start, target.end))
-                } else {
-                    None
-                }
-            });
-        let Some(span) = lit_span else { return };
-        let raw = self.slice(span);
-        if !raw.contains("allow-same-origin") || !raw.contains("allow-scripts") {
-            return;
-        }
-        let strip_token = |s: &str, tok: &str| -> String {
-            let trimmed = s.trim_matches(['"', '\'']);
-            let quote = s.chars().next().filter(|&c| c == '"' || c == '\'');
-            let kept: Vec<&str> = trimmed.split_whitespace().filter(|&w| w != tok).collect();
-            let joined = kept.join(" ");
-            match quote {
-                Some(q) => format!("{q}{joined}{q}"),
-                None => joined,
-            }
-        };
-        self.push_candidate(
-            out,
-            "sandbox-drop-same-origin",
-            format!("remove `allow-same-origin` from iframe `sandbox` at {}:{}", self.cx.path, target.line),
-            vec![(span.start, span.end, strip_token(raw, "allow-same-origin"))],
-            false,
-        );
-        self.push_candidate(
-            out,
-            "sandbox-drop-scripts",
-            format!("remove `allow-scripts` from iframe `sandbox` at {}:{}", self.cx.path, target.line),
-            vec![(span.start, span.end, strip_token(raw, "allow-scripts"))],
-            false,
-        );
-    }
-
-    /// 23. `unsafe-optional-chaining` (P1)
-    fn fix_unsafe_optional_chaining(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        let Some(node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::ChainExpression(_))) else {
-            return;
-        };
-        let chain_span = node.span();
-        let chain_txt = self.slice(chain_span).trim();
-        let (_, parent_kind) = self.parent(node.id());
-        let default = match parent_kind {
-            AstKind::BinaryExpression(b)
-                if matches!(
-                    b.operator,
-                    BinaryOperator::Addition
-                        | BinaryOperator::Subtraction
-                        | BinaryOperator::Multiplication
-                        | BinaryOperator::Division
-                        | BinaryOperator::Remainder
-                        | BinaryOperator::Exponential
-                ) =>
-            {
-                "0"
-            }
-            AstKind::VariableDeclarator(d) => match &d.id {
-                BindingPattern::ObjectPattern(_) => "{}",
-                BindingPattern::ArrayPattern(_) => "[]",
-                _ => "undefined",
-            },
-            AstKind::ForOfStatement(_) | AstKind::SpreadElement(_) => "[]",
-            _ => "0",
-        };
-        self.push_candidate(
-            out,
-            "default-unsafe-optional-chain",
-            format!("add nullish default `({chain_txt} ?? {default})` at {}:{}", self.cx.path, target.line),
-            vec![(chain_span.start, chain_span.end, format!("({chain_txt} ?? {default})"))],
-            false,
-        );
-    }
-
     /// 24. `unsafe-unary-minus` (P1)
     fn fix_unsafe_unary_minus(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         let Some(node) = self.find_overlapping(
@@ -2066,26 +1542,12 @@ impl<'a, 's> SafetyCx<'a, 's> {
 
     /// 26. `weak-crypto` (P1)
     fn fix_weak_crypto(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        // Replace `Math.random()` with WebCrypto / `crypto.randomUUID()` / `crypto.getRandomValues`.
         if let Some(call_node) = self.find_overlapping(
             target.start,
             target.end,
             |k| matches!(k, AstKind::CallExpression(c) if callee_chain(&c.callee) == ["Math", "random"]),
         ) {
             let span = call_node.span();
-            // If part of `Math.random().toString(36).slice(...)`, replace the whole chain with `crypto.randomUUID()`.
-            let chain_outer = self.ancestors(call_node.id()).take(6).fold(span, |acc, (_, k)| match k {
-                AstKind::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "toString" | "slice" | "substring") => m.span,
-                AstKind::CallExpression(c) if c.span.start == acc.start => c.span,
-                _ => acc,
-            });
-            self.push_candidate(
-                out,
-                "crypto-random-uuid",
-                format!("replace `Math.random()` token generation with `crypto.randomUUID()` at {}:{}", self.cx.path, target.line),
-                vec![(chain_outer.start, chain_outer.end, "crypto.randomUUID()".to_string())],
-                false,
-            );
             self.push_candidate(
                 out,
                 "crypto-get-random-values",
@@ -2093,26 +1555,10 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 vec![(span.start, span.end, "(crypto.getRandomValues(new Uint32Array(1))[0] / 0x100000000)".to_string())],
                 false,
             );
-            return;
-        }
-        // ECB cipher literal -> GCM
-        if let Some(lit_node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::StringLiteral(_)))
-            && let AstKind::StringLiteral(s) = lit_node.kind()
-            && let Some(val) = s.value.as_str()
-            && val.to_ascii_lowercase().ends_with("-ecb")
-        {
-            let replacement = format!("'{}-gcm'", &val[..val.len() - 4]);
-            self.push_candidate(
-                out,
-                "cipher-ecb-to-gcm",
-                format!("switch ECB cipher `{val}` to authenticated GCM mode at {}:{}", self.cx.path, target.line),
-                vec![(s.span.start, s.span.end, replacement)],
-                false,
-            );
         }
     }
 
-    /// 27. `controlled-input-without-handler` (P2 Tournament)
+    /// 27. `controlled-input-without-handler` (P2)
     fn fix_controlled_input(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         let Some(open_node) =
             self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::JSXOpeningElement(_) | AstKind::JSXElement(_)))
@@ -2133,26 +1579,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
             vec![(insert_at, insert_at, " readOnly".to_string())],
             false,
         );
-        for attr in &opening.attributes {
-            if let JSXAttributeItem::Attribute(a) = attr
-                && let JSXAttributeName::Identifier(id) = &a.name
-            {
-                let renamed = match id.name.as_str() {
-                    "value" => Some("defaultValue"),
-                    "checked" => Some("defaultChecked"),
-                    _ => None,
-                };
-                if let Some(new_attr) = renamed {
-                    self.push_candidate(
-                        out,
-                        "controlled-input-default-value",
-                        format!("use `{new_attr}` for uncontrolled input at {}:{}", self.cx.path, target.line),
-                        vec![(id.span.start, id.span.end, new_attr.to_string())],
-                        false,
-                    );
-                }
-            }
-        }
     }
 
     /// 28. `incomplete-url-host-check` (P2)
@@ -2265,16 +1691,21 @@ impl<'a, 's> SafetyCx<'a, 's> {
             );
         }
 
+        // Never emit untyped `let x;` + uncaught `throw` inside HTTP server handler callbacks (`createServer`, `(req, res) => ...`).
+        if self.inside_http_handler(node.id()) {
+            return;
+        }
+
         // General focused `try { <stmt> } catch (err) { ... }` wrapper.
         let indent = self.stmt_indent(stmt_span);
         let stmt_txt = self.slice(stmt_span);
         let err_name = self.fresh("err");
-        let is_var_decl =
-            matches!(self.semantic.nodes().kind(self.enclosing_statement(node.id()).unwrap().0), AstKind::VariableDeclaration(_));
+        let (decl_id, _) = self.enclosing_statement(node.id()).unwrap();
+        let is_var_decl = matches!(self.semantic.nodes().kind(decl_id), AstKind::VariableDeclaration(_));
         if !is_var_decl {
             let wrapped = format!(
-                "try {{{}{indent}  {stmt_txt}{}{indent}}} catch ({err_name}) {{{}{indent}  throw new Error('Malformed external input', {{ cause: {err_name} }});{}{indent}}}",
-                self.nl, self.nl, self.nl, self.nl
+                "try {{{}{indent}  {stmt_txt}{}{indent}}} catch ({err_name}) {{{}{indent}  throw new Error('Malformed external input', {{ cause: {err_name} }}){}{}{indent}}}",
+                self.nl, self.nl, self.nl, self.semi, self.nl
             );
             self.push_candidate(
                 out,
@@ -2284,19 +1715,19 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 false,
             );
         } else {
-            // For `const x = decodeURIComponent(raw);`, split declaration (`let x; try { x = ... } catch ...`).
-            let (decl_id, _) = self.enclosing_statement(node.id()).unwrap();
+            // For `const x: T = decodeURIComponent(raw);`, split declaration only when explicitly typed (avoid untyped `let x;` in TS).
             if let AstKind::VariableDeclaration(v) = self.semantic.nodes().kind(decl_id)
                 && let [d] = v.declarations.as_slice()
                 && let Some(id) = d.id.get_binding_identifier()
                 && let Some(init) = &d.init
+                && (!self.is_ts() || d.type_annotation.is_some())
             {
                 let name = id.name.as_str();
                 let ann = d.type_annotation.as_ref().map_or("", |a| self.slice(a.span));
                 let init_txt = self.slice(init.span());
                 let wrapped = format!(
-                    "let {name}{ann};{}{indent}try {{{}{indent}  {name} = {init_txt};{}{indent}}} catch ({err_name}) {{{}{indent}  throw new Error('Malformed external input', {{ cause: {err_name} }});{}{indent}}}",
-                    self.nl, self.nl, self.nl, self.nl, self.nl
+                    "let {name}{ann}{}{}{indent}try {{{}{indent}  {name} = {init_txt}{}{}{indent}}} catch ({err_name}) {{{}{indent}  throw new Error('Malformed external input', {{ cause: {err_name} }}){}{}{indent}}}",
+                    self.semi, self.nl, self.nl, self.semi, self.nl, self.nl, self.semi, self.nl
                 );
                 self.push_candidate(
                     out,
@@ -2307,6 +1738,30 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 );
             }
         }
+    }
+
+    fn inside_http_handler(&self, node_id: NodeId) -> bool {
+        let Some(fn_id) = self.enclosing_function(node_id) else { return false };
+        let params: Option<&[oxc_ast::ast::FormalParameter<'s>]> = match self.semantic.nodes().kind(fn_id) {
+            AstKind::Function(f) => Some(&f.params.items),
+            AstKind::ArrowFunctionExpression(f) => Some(&f.params.items),
+            _ => None,
+        };
+        if let Some(items) = params
+            && items.len() >= 2
+        {
+            let p0 = items[0].pattern.get_binding_identifier().map(|id| id.name.as_str().to_ascii_lowercase());
+            let p1 = items[1].pattern.get_binding_identifier().map(|id| id.name.as_str().to_ascii_lowercase());
+            if matches!(p0.as_deref(), Some("req" | "request")) && matches!(p1.as_deref(), Some("res" | "response")) {
+                return true;
+            }
+        }
+        if let (_, AstKind::CallExpression(call)) = self.parent(fn_id)
+            && matches!(callee_name(&call.callee), Some("createServer" | "createSecureServer"))
+        {
+            return true;
+        }
+        false
     }
 
     /// 31. `prototype-chain-lookup` (P2)
@@ -2371,26 +1826,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 );
             }
         }
-    }
-
-    /// 32. `switch-fallthrough` (P2)
-    fn fix_switch_fallthrough(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        let Some(node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::SwitchCase(_))) else {
-            return;
-        };
-        let AstKind::SwitchCase(case) = node.kind() else { return };
-        let Some(last) = case.consequent.last() else { return };
-        let edit = match last {
-            Statement::BlockStatement(b) => self.insert_before_block_close(b.span, "break;"),
-            stmt => self.insert_after_stmt(stmt.span(), "break;"),
-        };
-        self.push_candidate(
-            out,
-            "insert-switch-break",
-            format!("add missing `break;` to prevent switch fallthrough at {}:{}", self.cx.path, target.line),
-            vec![edit],
-            false,
-        );
     }
 
     /// 33. `timing-unsafe-secret-compare` (P2)
@@ -2576,13 +2011,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
             vec![(s.start, s.end, format!("String({txt})"))],
             false,
         );
-        self.push_candidate(
-            out,
-            "template-json-stringify",
-            format!("serialize template interpolation `{txt}` with `JSON.stringify(...)` at {}:{}", self.cx.path, target.line),
-            vec![(s.start, s.end, format!("JSON.stringify({txt})"))],
-            false,
-        );
     }
 
     /// 37. `unvalidated-postmessage-origin` (P2)
@@ -2673,17 +2101,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 vec![(clause.span.start, clause.span.end, String::new())],
                 false,
             );
-            return;
-        }
-        if let Some(first) = clause.body.body.first() {
-            let (ds, de) = statement_deletion_bounds(self.text(), first.span().start as usize, first.span().end as usize);
-            self.push_candidate(
-                out,
-                "drop-redundant-catch-log",
-                format!("remove redundant `console.error` before rethrow at {}:{}", self.cx.path, target.line),
-                vec![(ds as u32, de as u32, String::new())],
-                false,
-            );
         }
     }
 
@@ -2768,33 +2185,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
         let Some((_, await_stmt_span)) = self.enclosing_statement(await_node.id()) else { return };
         let test_txt = self.slice(if_stmt.test.span()).trim();
 
-        // Strategy 1: if the checked state is claimed (`state = true`) right after `await`, claim it BEFORE `await`.
-        if let Statement::BlockStatement(block) = &if_stmt.consequent
-            && let Some(await_idx) = block.body.iter().position(|s| s.span() == await_stmt_span)
-            && let Some(subject) = checked_subject(&if_stmt.test, self.text())
-        {
-            for later in &block.body[await_idx + 1..] {
-                if let Statement::ExpressionStatement(es) = later
-                    && let Expression::AssignmentExpression(assign) = es.expression.get_inner_expression()
-                    && self.slice(assign.left.span()).trim() == subject
-                    && !matches!(assign.right.get_inner_expression(), Expression::NullLiteral(_))
-                    && !self.slice(assign.right.span()).contains("await")
-                {
-                    let (ds, de) = statement_deletion_bounds(self.text(), later.span().start as usize, later.span().end as usize);
-                    let claim_txt = self.slice(later.span()).trim();
-                    self.push_candidate(
-                        out,
-                        "claim-state-before-await",
-                        format!("set `{subject}` before `await` so concurrent calls see it at {}:{}", self.cx.path, target.line),
-                        vec![self.insert_before_stmt(await_stmt_span, claim_txt), (ds as u32, de as u32, String::new())],
-                        false,
-                    );
-                    break;
-                }
-            }
-        }
-
-        // Strategy 2: cleanly negated re-check guard after `await`.
+        // Cleanly negated re-check guard after `await`.
         let negated = negate_condition_text(&if_stmt.test, self.text());
         let guard = format!("if ({negated}) return;");
         self.push_candidate(
@@ -2994,28 +2385,35 @@ impl<'a, 's> SafetyCx<'a, 's> {
             }
         }
 
-        // Strategy 2: hoist inline handler + emit matching removal in effect cleanup or returned disposer.
+        // Strategy 2: hoist any non-identifier handler expression (`throttle(...)`, `.bind(...)`, inline arrow)
+        // into a `const` so `removeEventListener` passes the exact same function identity.
         let remove_method = match method {
             "addEventListener" => "removeEventListener",
             "on" | "addListener" => "off",
             _ => return,
         };
         let Some((_, stmt_span)) = self.enclosing_statement(call_node.id()) else { return };
-        let handler_name = self.fresh("onEvent");
-        let hoist_stmt = format!("const {handler_name} = {handler_txt};");
-        let remove_stmt = format!("{target_txt}.{remove_method}({event_txt}, {handler_name});");
+        let (handler_ref, hoist_edits) = if !matches!(handler_arg.get_inner_expression(), Expression::Identifier(_)) {
+            let handler_name = self.fresh("onEvent");
+            let hoist_stmt = format!("const {handler_name} = {handler_txt}{}", self.semi);
+            (
+                handler_name.clone(),
+                vec![self.insert_before_stmt(stmt_span, &hoist_stmt), (handler_arg.span().start, handler_arg.span().end, handler_name)],
+            )
+        } else {
+            (handler_txt.to_string(), Vec::new())
+        };
+        let remove_stmt = format!("{target_txt}.{remove_method}({event_txt}, {handler_ref}){}", self.semi);
 
         if let Some((_, _, effect_fn)) = self.enclosing_effect(call_node.id()) {
             if let Some(cleanup_edit) = self.effect_cleanup_edit(effect_fn, &remove_stmt) {
+                let mut edits = hoist_edits;
+                edits.push(cleanup_edit);
                 self.push_candidate(
                     out,
                     "listener-effect-cleanup",
-                    format!("hoist listener `{handler_name}` and remove it in effect cleanup at {}:{}", self.cx.path, target.line),
-                    vec![
-                        self.insert_before_stmt(stmt_span, &hoist_stmt),
-                        (handler_arg.span().start, handler_arg.span().end, handler_name),
-                        cleanup_edit,
-                    ],
+                    format!("remove listener `{handler_ref}` in effect cleanup at {}:{}", self.cx.path, target.line),
+                    edits,
                     false,
                 );
             }
@@ -3033,16 +2431,14 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 _ => None,
             };
             if let Some(bspan) = fn_body {
-                let disposer = format!("return () => {{ {remove_stmt} }};");
+                let disposer = format!("return () => {{ {remove_stmt} }}{}", self.semi);
+                let mut edits = hoist_edits;
+                edits.push(self.insert_before_block_close(bspan, &disposer));
                 self.push_candidate(
                     out,
                     "listener-return-disposer",
-                    format!("hoist listener `{handler_name}` and return cleanup disposer at {}:{}", self.cx.path, target.line),
-                    vec![
-                        self.insert_before_stmt(stmt_span, &hoist_stmt),
-                        (handler_arg.span().start, handler_arg.span().end, handler_name),
-                        self.insert_before_block_close(bspan, &disposer),
-                    ],
+                    format!("return cleanup disposer for listener `{handler_ref}` at {}:{}", self.cx.path, target.line),
+                    edits,
                     false,
                 );
             }
@@ -3174,70 +2570,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
             },
             _ => None,
         }
-    }
-
-    /// 3. `finally-overrides-error` (P1)
-    fn fix_finally_overrides_error(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        let Some(exit_node) = self.find_overlapping(target.start, target.end, |k| {
-            matches!(
-                k,
-                AstKind::ReturnStatement(_) | AstKind::ThrowStatement(_) | AstKind::BreakStatement(_) | AstKind::ContinueStatement(_)
-            )
-        }) else {
-            return;
-        };
-        let exit_span = exit_node.span();
-        let exit_txt = self.slice(exit_span).trim().to_string();
-        let try_stmt = self.ancestors(exit_node.id()).take_while(|(_, k)| !is_fn_kind(k)).find_map(|(_, k)| match k {
-            AstKind::TryStatement(t) if t.finalizer.as_ref().is_some_and(|f| f.span.contains_inclusive(exit_span)) => Some(t),
-            _ => None,
-        });
-        let Some(try_stmt) = try_stmt else { return };
-        let Some(finalizer) = &try_stmt.finalizer else { return };
-
-        let (ds, de) = statement_deletion_bounds(self.text(), exit_span.start as usize, exit_span.end as usize);
-        let try_always_returns =
-            stmts_always_exit(&try_stmt.block.body) && try_stmt.handler.as_ref().is_none_or(|h| stmts_always_exit(&h.body.body));
-
-        // If `finally` ONLY contained this exit statement, strip the empty `finally { ... }` block too!
-        let only_stmt_in_finally = finalizer.body.len() == 1 && finalizer.body[0].span() == exit_span;
-        let remove_edit = if only_stmt_in_finally && let Some(handler) = &try_stmt.handler {
-            // `try { ... } catch { ... } finally { return x }` -> drop empty `finally`
-            (handler.span.end, finalizer.span.end, String::new())
-        } else if only_stmt_in_finally {
-            // `try { ... } finally { return x }` -> unwrap try block when try has no catch and finally becomes empty.
-            let inner = self.extract_block_inner(try_stmt.block.span);
-            let replacement =
-                if try_always_returns { inner } else { format!("{inner}{}{}{exit_txt}", self.nl, self.stmt_indent(try_stmt.span)) };
-            self.push_candidate(
-                out,
-                "remove-finally-exit",
-                format!("remove overriding `{exit_txt}` from `finally` so errors propagate at {}:{}", self.cx.path, target.line),
-                vec![(try_stmt.span.start, try_stmt.span.end, replacement)],
-                false,
-            );
-            return;
-        } else {
-            (ds as u32, de as u32, String::new())
-        };
-
-        if try_always_returns {
-            self.push_candidate(
-                out,
-                "remove-finally-exit",
-                format!("remove overriding `{exit_txt}` from `finally` at {}:{}", self.cx.path, target.line),
-                vec![remove_edit.clone()],
-                false,
-            );
-        }
-        // Relocate exit after `try/finally` so normal control flow preserves fallback return while errors propagate.
-        self.push_candidate(
-            out,
-            "relocate-finally-exit",
-            format!("move `{exit_txt}` out of `finally` to after `try/finally` at {}:{}", self.cx.path, target.line),
-            vec![remove_edit, self.insert_after_stmt(try_stmt.span, &exit_txt)],
-            false,
-        );
     }
 
     /// 4. `uncleared-interval` (P1)
@@ -3827,20 +3159,22 @@ impl<'a, 's> SafetyCx<'a, 's> {
                         let remove_fn = if method == "addEventListener" { "removeEventListener" } else { "off" };
                         let target_txt = self.slice(callee.object.span()).trim();
                         let ev_txt = self.slice(ev_arg.span()).trim();
-                        let (handler_ref, hoist_edits) = if handler_arg.get_inner_expression().is_function() {
+                        // Hoist ANY non-identifier handler expression (e.g. `throttle(...)`, `.bind(...)`, inline arrow)
+                        // so `removeEventListener` receives the exact same function reference.
+                        let (handler_ref, hoist_edits) = if !matches!(handler_arg.get_inner_expression(), Expression::Identifier(_)) {
                             let name = self.fresh("onEvent");
                             let htxt = self.slice(handler_arg.span()).trim();
                             (
                                 name.clone(),
                                 vec![
-                                    self.insert_before_stmt(stmt_span, &format!("const {name} = {htxt};")),
+                                    self.insert_before_stmt(stmt_span, &format!("const {name} = {htxt}{}", self.semi)),
                                     (handler_arg.span().start, handler_arg.span().end, name),
                                 ],
                             )
                         } else {
                             (self.slice(handler_arg.span()).trim().to_string(), Vec::new())
                         };
-                        let remove_stmt = format!("{target_txt}.{remove_fn}({ev_txt}, {handler_ref});");
+                        let remove_stmt = format!("{target_txt}.{remove_fn}({ev_txt}, {handler_ref}){}", self.semi);
                         if let Some(cleanup) = self.effect_cleanup_edit(effect_fn_id, &remove_stmt) {
                             let mut edits = hoist_edits;
                             edits.push(cleanup);

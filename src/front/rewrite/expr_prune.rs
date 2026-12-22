@@ -1,8 +1,8 @@
 //! Semantic AST rewrite synthesis (bounded local e-graph) for S1:RewriteExpr + S2:PruneLocal (+ N02/N07/N10/N12/N13/N16/N18).
 
 use super::{
-    FileRewriteCx, RewriteCandidate, TextReplacement, contains_ident, fresh_ident, header_insert_offset, line_indent, line_start, newline,
-    statement_deletion_bounds, valid_after_edits_in_spans,
+    FileRewriteCx, RewriteCandidate, TextReplacement, contains_ident, fresh_ident, header_insert_offset, line_indent, line_start,
+    module_hoist_insert_offset, newline, statement_deletion_bounds, uses_semicolons, valid_after_edits_in_spans,
 };
 use crate::model::{FileId, Nullability, RepoPath, TyTag};
 use oxc_allocator::Allocator;
@@ -10,9 +10,9 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget, BinaryOperator, CallExpression,
     ChainElement, ClassElement, Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName, LogicalOperator,
-    ModuleExportName, ObjectPropertyKind, PropertyKey, Statement, TSType, UnaryOperator, VariableDeclarationKind,
+    ObjectPropertyKind, PropertyKey, Statement, TSType, UnaryOperator, VariableDeclarationKind,
 };
-use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
+use oxc_semantic::{NodeId, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, Span as OxcSpan};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,12 +88,10 @@ pub const S1_RULES: &[&str] = &[
     "optional-chain-opportunity",
     "nullish-default-opportunity",
     "redundant-boolean-comparison",
-    "boolean-naming",
     "loose-equality",
     "nested-ternary",
     "early-let-mutation",
     "else-after-exit",
-    "repeated-literal",
     "unnecessary-template-expression",
     "throw-non-error",
     "for-in-array",
@@ -105,9 +103,7 @@ pub const S1_RULES: &[&str] = &[
     // P1 correctness rewrites
     "ai-artifact-leak",
     "array-callback-extra-args",
-    "array-delete",
     "array-fill-shared-reference",
-    "bad-bitwise-or-xor-power",
     "broken-date-or-buffer-api",
     "broken-sort-comparator",
     "concurrent-snapshot-without-local-context",
@@ -140,15 +136,10 @@ pub const S1_RULES: &[&str] = &[
     "deprecated-js-construct",
     "error-enumeration-loss",
     "falsy-caught-value",
-    "generator-without-yield",
     "json-roundtrip-clone",
-    "lossy-json-stringify",
     "missing-jsx-key",
-    "object-to-string",
     "sparse-array-hole",
     "stateful-regex-lastindex",
-    "template-curly-in-string",
-    "unsorted-array-sort",
     // P3 / P4 rewrites
     "dead-overwrite-before-read",
     "explicit-undefined-override",
@@ -170,7 +161,6 @@ pub const S1_RULES: &[&str] = &[
 pub const S2_RULES: &[&str] = &[
     "unnecessary-condition",
     "unused-binding",
-    "import-alias",
     "zombie-branch",
     "identical-branches",
     "unused-expression-statement",
@@ -186,25 +176,17 @@ pub const S2_RULES: &[&str] = &[
     "unused-suppression",
 ];
 
-/// Mined semantic candidates (N02 / N07 / N10 / N12 / N13 / N16 / N18).
+/// Mined semantic candidates (N02 / N10 / N13 / N16).
 pub const MINED_CANDIDATES: &[&str] = &[
     "node-engine-unsupported-api",
-    "spread-concat-then-filter",
     "windows-posix-path-normalization",
-    "repeated-subexpression-branch-cse",
     "date-utc-two-digit-year-guard",
     "defensive-optional-chain-after-assert",
-    "dev-only-guard-tree-shaking",
 ];
 
 /// Classify a rule id into S1 or S2 if handled by this module.
 pub fn category_of(rule: &str) -> Option<RewriteCategory> {
-    if S1_RULES.contains(&rule)
-        || matches!(
-            rule,
-            "node-engine-unsupported-api" | "date-utc-two-digit-year" | "spread-concat-then-iterate" | "repeated-branch-subexpression"
-        )
-    {
+    if S1_RULES.contains(&rule) || matches!(rule, "node-engine-unsupported-api" | "date-utc-two-digit-year") {
         Some(RewriteCategory::ReplaceExpr)
     } else if S2_RULES.contains(&rule) || rule == "defensive-optional-chain-after-assert" {
         Some(RewriteCategory::PruneLocal)
@@ -254,19 +236,16 @@ pub fn synthesize_file(file: &FileRewriteCx<'_>, ctx: &ExprFileContext, findings
     .unwrap_or_default()
 }
 
-/// Synthesize proactive mined candidates (`N02`, `N07`, `N10`, `N12`, `N13`, `N16`, `N18`) for a file.
+/// Synthesize proactive mined candidates (`N02`, `N10`, `N13`, `N16`) for a file.
 pub fn synthesize_mined_for_file(file: &FileRewriteCx<'_>, ctx: &ExprFileContext) -> Vec<RewriteCandidate> {
     with_semantic_nodes(file.path, file.text, |program, semantic| {
         let top_spans: Vec<(u32, u32)> = program.body.iter().map(|s| (s.span().start, s.span().end)).collect();
         let scx = SynthCx { file, ctx, program, semantic, top_spans, used_idents_cache: std::cell::OnceCell::new() };
         let mut out = Vec::new();
         out.extend(scx.mined_n02_node_engine_api());
-        out.extend(scx.mined_n07_spread_concat_filter());
         out.extend(scx.mined_n10_windows_posix_path());
-        out.extend(scx.mined_n12_branch_cse());
         out.extend(scx.mined_n13_date_utc_year_guard());
         out.extend(scx.mined_n16_opt_chain_after_assert());
-        out.extend(scx.mined_n18_dev_only_guard());
         out
     })
     .unwrap_or_default()
@@ -1764,12 +1743,10 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             "optional-chain-opportunity" => self.fix_optional_chain_opportunity(f).into_iter().collect(),
             "nullish-default-opportunity" => self.fix_nullish_default_opportunity(f).into_iter().collect(),
             "redundant-boolean-comparison" => self.fix_redundant_boolean_comparison(f).into_iter().collect(),
-            "boolean-naming" => self.fix_boolean_naming(f).into_iter().collect(),
             "loose-equality" => self.fix_loose_equality(f).into_iter().collect(),
             "nested-ternary" => self.fix_nested_ternary(f).into_iter().collect(),
             "early-let-mutation" => self.fix_early_let_mutation(f).into_iter().collect(),
             "else-after-exit" => self.fix_else_after_exit(f).into_iter().collect(),
-            "repeated-literal" => self.fix_repeated_literal(f).into_iter().collect(),
             "unnecessary-template-expression" => self.fix_unnecessary_template_expr(f).into_iter().collect(),
             "throw-non-error" => self.fix_throw_non_error(f).into_iter().collect(),
             "for-in-array" => self.fix_for_in_array(f).into_iter().collect(),
@@ -1781,9 +1758,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             // --- Part A.2: P1/P2/P3/P4 S1 correctness & performance ---
             "ai-artifact-leak" => self.fix_ai_artifact_leak(f).into_iter().collect(),
             "array-callback-extra-args" => self.fix_array_callback_extra_args(f).into_iter().collect(),
-            "array-delete" => self.fix_array_delete(f).into_iter().collect(),
             "array-fill-shared-reference" => self.fix_array_fill_shared_reference(f).into_iter().collect(),
-            "bad-bitwise-or-xor-power" => self.fix_bad_bitwise_or_xor_power(f).into_iter().collect(),
             "broken-date-or-buffer-api" => self.fix_broken_date_or_buffer_api(f),
             "broken-sort-comparator" => self.fix_broken_sort_comparator(f).into_iter().collect(),
             "concurrent-snapshot-without-local-context" => self.fix_concurrent_snapshot(f).into_iter().collect(),
@@ -1814,15 +1789,10 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             "deprecated-js-construct" => self.fix_deprecated_js_construct(f).into_iter().collect(),
             "error-enumeration-loss" => self.fix_error_enumeration_loss(f).into_iter().collect(),
             "falsy-caught-value" => self.fix_falsy_caught_value(f).into_iter().collect(),
-            "generator-without-yield" => self.fix_generator_without_yield(f).into_iter().collect(),
             "json-roundtrip-clone" => self.fix_json_roundtrip_clone(f).into_iter().collect(),
-            "lossy-json-stringify" => self.fix_lossy_json_stringify(f).into_iter().collect(),
             "missing-jsx-key" => self.fix_missing_jsx_key(f).into_iter().collect(),
-            "object-to-string" => self.fix_object_to_string(f).into_iter().collect(),
             "sparse-array-hole" => self.fix_sparse_array_hole(f).into_iter().collect(),
             "stateful-regex-lastindex" => self.fix_stateful_regex_lastindex(f),
-            "template-curly-in-string" => self.fix_template_curly_in_string(f).into_iter().collect(),
-            "unsorted-array-sort" => self.fix_unsorted_array_sort(f).into_iter().collect(),
             "dead-overwrite-before-read" => self.fix_dead_overwrite_before_read(f).into_iter().collect(),
             "explicit-undefined-override" => self.fix_explicit_undefined_override(f).into_iter().collect(),
             "hot-path-allocation" => self.fix_hot_path_allocation(f).into_iter().collect(),
@@ -1839,10 +1809,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             }
             "unnecessary-qualifier" => self.fix_unnecessary_qualifier(f).into_iter().collect(),
             "unthrowing-try" => self.fix_unthrowing_try(f).into_iter().collect(),
-            // --- Part B: S2:PruneLocal (16 rules) ---
+            // --- Part B: S2:PruneLocal (15 rules) ---
             "unnecessary-condition" => self.fix_unnecessary_condition(f),
             "unused-binding" => self.fix_unused_binding(f).into_iter().collect(),
-            "import-alias" => self.fix_import_alias(f).into_iter().collect(),
             "zombie-branch" => self.fix_zombie_branch(f).into_iter().collect(),
             "identical-branches" => self.fix_identical_branches(f).into_iter().collect(),
             "unused-expression-statement" => self.fix_unused_expression_statement(f).into_iter().collect(),
@@ -1858,8 +1827,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             "unused-suppression" => self.fix_unused_suppression(f).into_iter().collect(),
             // --- Part C: Newly registered mined rules ---
             "node-engine-unsupported-api" => filter_overlapping(self.mined_n02_node_engine_api(), f.start, f.end),
-            "spread-concat-then-iterate" => filter_overlapping(self.mined_n07_spread_concat_filter(), f.start, f.end),
-            "repeated-branch-subexpression" => filter_overlapping(self.mined_n12_branch_cse(), f.start, f.end),
             "date-utc-two-digit-year" => filter_overlapping(self.mined_n13_date_utc_year_guard(), f.start, f.end),
             "defensive-optional-chain-after-assert" => filter_overlapping(self.mined_n16_opt_chain_after_assert(), f.start, f.end),
             _ => Vec::new(),
@@ -1886,9 +1853,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         if !hoisted.insert(name.clone()) || self.used_idents().contains(&name) {
             return None;
         }
-        let insert = header_insert_offset(self.text()) as u32;
+        let insert = module_hoist_insert_offset(self.program, self.text()) as u32;
         let nl = self.nl();
-        let semi = if self.text().contains(";\n") { ";" } else { "" };
+        let semi = if uses_semicolons(self.program, self.text()) { ";" } else { "" };
         let hoisted = format!("const {name} = {raw}{semi}{nl}");
         let step = format!("hoist constant regex `{raw}` to module-level `{name}`");
         self.make_candidate("hoist-regex", step, vec![(insert, insert, hoisted), (span.start, span.end, name)], None, false)
@@ -1901,6 +1868,10 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let id = func.id.as_ref()?;
         let sym = id.symbol_id.get()?;
         let old_name = id.name.as_str();
+        // Never dedent/reindent functions containing multiline template literals (alters runtime string content).
+        if self.contains_multiline_template_literal(func.span) {
+            return None;
+        }
         // Verify zero captures (never hoist if it touches `this`, `arguments`, or outer non-root local).
         let scope = func.scope_id.get()?;
         let scoping = self.semantic.scoping();
@@ -1943,7 +1914,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         } else {
             fn_raw
         };
-        let insert = header_insert_offset(self.text()) as u32;
+        let insert = module_hoist_insert_offset(self.program, self.text()) as u32;
         let nl = self.nl();
         let (ds, de) = statement_deletion_bounds(self.text(), func.span.start as usize, func.span.end as usize);
         let mut edits = vec![(insert, insert, format!("{hoisted_body}{nl}{nl}")), (ds as u32, de as u32, String::new())];
@@ -2027,6 +1998,10 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::LogicalExpression(_) | AstKind::ConditionalExpression(_)))?;
         let kind = self.semantic.nodes().kind(node);
         let span = kind.span();
+        // Never rewrite boolean disjunction `a || b` inside `assert(...)` or conditional tests to `??`.
+        if matches!(kind, AstKind::LogicalExpression(l) if l.operator == LogicalOperator::Or) && self.in_boolean_or_assert_context(node) {
+            return None;
+        }
         if let Some(simplified) = egraph_simplify_kind(self.file, self.semantic, kind) {
             return self.single_edit(
                 "nullish-coalesce",
@@ -2080,9 +2055,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
 
     /// `redundant-boolean-comparison`: `x === true` -> `x`, `x === false` -> `!x`, `x !== true` -> `!x`, `x !== false` -> `x`.
     fn fix_redundant_boolean_comparison(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        if let Some(c) = self.fix_egraph_expr(f, "egraph-redundant-bool", "simplify redundant boolean comparison") {
-            return Some(c);
-        }
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::BinaryExpression(_)))?;
         let AstKind::BinaryExpression(b) = self.semantic.nodes().kind(node) else { return None };
         let is_eq = matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality);
@@ -2095,6 +2067,13 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             (Expression::BooleanLiteral(bl), e) => (e, bl.value),
             _ => return None,
         };
+        // Never rewrite `x === false` / `x === true` unless `x` is proven to be a non-nullish boolean.
+        if !self.is_proven_non_null_boolean(other) {
+            return None;
+        }
+        if let Some(c) = self.fix_egraph_expr(f, "egraph-redundant-bool", "simplify redundant boolean comparison") {
+            return Some(c);
+        }
         let keep_positive = (is_eq && lit_val) || (is_neq && !lit_val);
         let repl = if keep_positive { self.slice(other.span()).trim().to_string() } else { negate_expr_text(self.text(), other) };
         self.single_edit(
@@ -2106,100 +2085,153 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         )
     }
 
-    /// `boolean-naming`: invert double-negative local/private boolean across declaration & all references in scope.
-    fn fix_boolean_naming(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::VariableDeclarator(_) | AstKind::UnaryExpression(_)))?;
-        let scoping = self.semantic.scoping();
-        match self.semantic.nodes().kind(node) {
-            AstKind::VariableDeclarator(d) => {
-                let id = d.id.get_binding_identifier()?;
-                let sym = id.symbol_id.get()?;
-                if self.is_exported_symbol(sym) {
-                    return None;
-                }
-                let positive = invert_negative_name(id.name.as_str())?;
-                if scoping.symbol_ids().any(|s| s != sym && scoping.symbol_name(s) == positive) || contains_ident(self.text(), &positive) {
-                    return None;
-                }
-                let init = d.init.as_ref()?;
-                let inv_init = negate_expr_text(self.text(), init);
-                let mut edits = vec![(id.span.start, id.span.end, positive.clone()), (init.span().start, init.span().end, inv_init)];
-                for r in scoping.get_resolved_references(sym) {
-                    if r.is_write() {
-                        return None;
-                    }
-                    let r_id = r.node_id();
-                    if let Some((_, AstKind::UnaryExpression(u))) = self.parent(r_id)
-                        && u.operator == UnaryOperator::LogicalNot
+    fn contains_multiline_template_literal(&self, span: OxcSpan) -> bool {
+        self.semantic.nodes().iter().any(|n| {
+            let AstKind::TemplateLiteral(t) = n.kind() else { return false };
+            span.contains_inclusive(t.span) && self.slice(t.span).contains('\n')
+        })
+    }
+
+    fn in_boolean_or_assert_context(&self, node_id: NodeId) -> bool {
+        let mut cur = node_id;
+        loop {
+            let Some((parent_id, parent_kind)) = self.parent(cur) else {
+                return false;
+            };
+            let cur_span = self.semantic.nodes().kind(cur).span();
+            match parent_kind {
+                AstKind::ParenthesizedExpression(_) => {}
+                AstKind::LogicalExpression(l) if matches!(l.operator, LogicalOperator::And | LogicalOperator::Or) => {}
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => return true,
+                AstKind::IfStatement(ifs) if ifs.test.span().contains_inclusive(cur_span) => return true,
+                AstKind::ConditionalExpression(c) if c.test.span().contains_inclusive(cur_span) => return true,
+                AstKind::WhileStatement(w) if w.test.span().contains_inclusive(cur_span) => return true,
+                AstKind::DoWhileStatement(w) if w.test.span().contains_inclusive(cur_span) => return true,
+                AstKind::ForStatement(f) if f.test.as_ref().is_some_and(|t| t.span().contains_inclusive(cur_span)) => return true,
+                AstKind::CallExpression(call) => {
+                    let name = match call.callee.get_inner_expression() {
+                        Expression::Identifier(id) => Some(id.name.as_str()),
+                        Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                        _ => None,
+                    };
+                    if let Some(n) = name
+                        && (n == "assert"
+                            || n == "invariant"
+                            || n == "Boolean"
+                            || n == "expect"
+                            || n.starts_with("assert") && n.as_bytes().get(6).is_some_and(u8::is_ascii_uppercase))
                     {
-                        edits.push((u.span.start, u.span.end, positive.clone()));
-                    } else if let Some((_, AstKind::ObjectProperty(p))) = self.parent(r_id)
-                        && p.shorthand
-                    {
-                        edits.push((p.span.start, p.span.end, format!("{}: !{positive}", id.name)));
-                    } else {
-                        let sp = self.semantic.nodes().kind(r_id).span();
-                        edits.push((sp.start, sp.end, format!("!{positive}")));
+                        return true;
                     }
+                    return false;
                 }
-                let step = format!("rename `{}` to positive `{positive}` and flip references", id.name);
-                self.make_candidate("invert-boolean-naming", step, edits, None, false)
+                _ => return false,
             }
-            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
-                let Expression::Identifier(id) = u.argument.get_inner_expression() else { return None };
-                let sym = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id())?;
-                if self.is_exported_symbol(sym) {
-                    return None;
-                }
-                let decl_node = scoping.symbol_declaration(sym);
-                let AstKind::VariableDeclarator(d) = self.semantic.nodes().kind(decl_node) else { return None };
-                let init = d.init.as_ref()?;
-                let positive = invert_negative_name(id.name.as_str())?;
-                if scoping.symbol_ids().any(|s| s != sym && scoping.symbol_name(s) == positive) || contains_ident(self.text(), &positive) {
-                    return None;
-                }
-                let decl_id = d.id.get_binding_identifier()?;
-                let inv_init = negate_expr_text(self.text(), init);
-                let mut edits =
-                    vec![(decl_id.span.start, decl_id.span.end, positive.clone()), (init.span().start, init.span().end, inv_init)];
-                for r in scoping.get_resolved_references(sym) {
-                    if r.is_write() {
-                        return None;
-                    }
-                    let r_id = r.node_id();
-                    if let Some((_, AstKind::UnaryExpression(pu))) = self.parent(r_id)
-                        && pu.operator == UnaryOperator::LogicalNot
-                    {
-                        edits.push((pu.span.start, pu.span.end, positive.clone()));
-                    } else if let Some((_, AstKind::ObjectProperty(p))) = self.parent(r_id)
-                        && p.shorthand
-                    {
-                        edits.push((p.span.start, p.span.end, format!("{}: !{positive}", id.name)));
-                    } else {
-                        let sp = self.semantic.nodes().kind(r_id).span();
-                        edits.push((sp.start, sp.end, format!("!{positive}")));
-                    }
-                }
-                let step = format!("rename `{}` to positive `{positive}` and simplify `!{}`", id.name, id.name);
-                self.make_candidate("invert-boolean-naming", step, edits, None, false)
-            }
-            _ => None,
+            cur = parent_id;
         }
     }
 
-    fn is_exported_symbol(&self, sym: SymbolId) -> bool {
-        let scoping = self.semantic.scoping();
-        if scoping.symbol_scope_id(sym) != scoping.root_scope_id() {
-            return false;
-        }
-        let decl = scoping.symbol_declaration(sym);
-        for k in self.semantic.nodes().ancestor_kinds(decl) {
-            match k {
-                AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_) | AstKind::ExportDeclaration(_) => return true,
-                AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Class(_) | AstKind::BlockStatement(_) => {
-                    return false;
+    fn is_proven_non_null_boolean(&self, expr: &Expression<'a>) -> bool {
+        let inner = expr.get_inner_expression();
+        match inner {
+            Expression::BooleanLiteral(_) => return true,
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => return true,
+            Expression::BinaryExpression(b)
+                if matches!(
+                    b.operator,
+                    BinaryOperator::Equality
+                        | BinaryOperator::Inequality
+                        | BinaryOperator::StrictEquality
+                        | BinaryOperator::StrictInequality
+                        | BinaryOperator::LessThan
+                        | BinaryOperator::LessEqualThan
+                        | BinaryOperator::GreaterThan
+                        | BinaryOperator::GreaterEqualThan
+                        | BinaryOperator::In
+                        | BinaryOperator::Instanceof
+                ) =>
+            {
+                return true;
+            }
+            Expression::CallExpression(c) => {
+                if let Expression::Identifier(id) = c.callee.get_inner_expression()
+                    && id.name == "Boolean"
+                {
+                    return true;
                 }
-                _ => {}
+            }
+            _ => {}
+        }
+        let sp = inner.span();
+        if let Some(ev) = self.oracle_at(sp.start, sp.end) {
+            return ev.tag == TyTag::Bool && ev.nullability == Nullability::NonNull;
+        }
+        // Fallback for local typed `boolean` parameters/bindings when `oracle_types` wasn't populated (e.g. local-only runs).
+        if let Expression::Identifier(id) = inner
+            && let Some(sym) = id.reference_id.get().and_then(|r| self.semantic.scoping().get_reference(r).symbol_id())
+        {
+            let decl = self.semantic.scoping().symbol_declaration(sym);
+            let ann = match self.semantic.nodes().kind(decl) {
+                AstKind::FormalParameter(p) => p.type_annotation.as_deref(),
+                AstKind::VariableDeclarator(d) => d.type_annotation.as_deref(),
+                _ => None,
+            };
+            if let Some(a) = ann
+                && matches!(a.type_annotation, TSType::TSBooleanKeyword(_))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn in_reduce_callback_or_json_validator(&self, start: u32, end: u32) -> bool {
+        let Some(node) = self.node_at(start, end) else {
+            return false;
+        };
+        // 1. Inside a `.reduce(...)` / `.reduceRight(...)` callback where accumulator may be nullish at runtime.
+        for anc in self.semantic.nodes().ancestors(node) {
+            if matches!(anc.kind(), AstKind::ArrowFunctionExpression(_) | AstKind::Function(_))
+                && let Some((_, AstKind::CallExpression(call))) = self.parent(anc.id())
+                && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+                && matches!(m.property.name.as_str(), "reduce" | "reduceRight")
+            {
+                return true;
+            }
+        }
+        // 2. Inside a JSON / JSONC parse or runtime validator function/module.
+        let lower_text = self.text().to_ascii_lowercase();
+        let has_json_parse = lower_text.contains("json.parse")
+            || lower_text.contains("readjsonc")
+            || lower_text.contains("parsejsonc")
+            || lower_text.contains("jsonc");
+        if has_json_parse {
+            if let Some(fn_node) = self.enclosing_function_node(node) {
+                let fn_name = match self.semantic.nodes().kind(fn_node) {
+                    AstKind::Function(f) => f.id.as_ref().map(|id| id.name.as_str()),
+                    AstKind::ArrowFunctionExpression(_) => match self.parent(fn_node) {
+                        Some((_, AstKind::VariableDeclarator(d))) => d.id.get_binding_identifier().map(|id| id.name.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(name) = fn_name {
+                    let ln = name.to_ascii_lowercase();
+                    if ln.contains("problem")
+                        || ln.contains("valid")
+                        || ln.contains("check")
+                        || ln.contains("parse")
+                        || ln.contains("verify")
+                        || ln.contains("readjson")
+                    {
+                        return true;
+                    }
+                }
+            }
+            let path_lower = self.file.path.as_str().to_ascii_lowercase();
+            if path_lower.contains("check") || path_lower.contains("valid") || path_lower.contains("parse") || path_lower.contains("jsonc")
+            {
+                return true;
             }
         }
         false
@@ -2285,37 +2317,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 break;
             }
         }
-        // Case 3: Extract inner ternary into a `const` before the enclosing statement, ONLY if every
-        // referenced binding is already in scope before `stmt_span.start` (never hoist inner params/locals!).
-        let scoping = self.semantic.scoping();
-        for node in self.semantic.nodes().iter() {
-            let AstKind::IdentifierReference(id) = node.kind() else { continue };
-            if !(inner.span.start <= id.span.start && id.span.end <= inner.span.end) {
-                continue;
-            }
-            if let Some(sym) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
-                let decl_span = self.semantic.nodes().kind(scoping.symbol_declaration(sym)).span();
-                if decl_span.start >= stmt_span.start {
-                    return None;
-                }
-            }
-        }
-        let inner_text = self.slice(inner.span).trim();
-        let var = fresh_ident(self.used_idents(), self.text(), "branchValue");
-        let insert_at = line_start(self.text(), stmt_span.start as usize) as u32;
-        let decl = format!("{indent}const {var} = {inner_text}{semi}{nl}");
-        // Also strip redundant surrounding parens around inner if present.
-        let (rep_start, rep_end) = match self.parent(inner_id) {
-            Some((_, AstKind::ParenthesizedExpression(p))) => (p.span.start, p.span.end),
-            _ => (inner.span.start, inner.span.end),
-        };
-        self.make_candidate(
-            "extract-nested-ternary",
-            format!("extract nested ternary into `const {var}`"),
-            vec![(insert_at, insert_at, decl), (rep_start, rep_end, var)],
-            None,
-            false,
-        )
+        None
     }
 
     /// `early-let-mutation`: fold `let x; if (c) { x = a; } else { x = b; }` -> `const x = c ? a : b`.
@@ -2358,6 +2360,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let if_id = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::IfStatement(_)))?;
         let AstKind::IfStatement(if_stmt) = self.semantic.nodes().kind(if_id) else { return None };
         let Some(Statement::BlockStatement(alt)) = &if_stmt.alternate else { return None };
+        if self.contains_multiline_template_literal(alt.span) {
+            return None;
+        }
         let indent = line_indent(self.text(), if_stmt.span.start as usize);
         let nl = self.nl();
         let inner = self.text().get(alt.span.start as usize + 1..alt.span.end as usize - 1)?;
@@ -2371,27 +2376,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             alt.span.end,
             repl,
         )
-    }
-
-    /// `repeated-literal`: hoist string literal repeated 5+ times to module `const`.
-    fn fix_repeated_literal(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let lit_id = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::StringLiteral(_)))?;
-        let AstKind::StringLiteral(lit) = self.semantic.nodes().kind(lit_id) else { return None };
-        let raw = self.slice(lit.span);
-        let value = lit.value.as_str()?;
-        let base = screaming_snake(value, "LITERAL");
-        let name = fresh_ident(self.used_idents(), self.text(), &base);
-        let insert = header_insert_offset(self.text()) as u32;
-        let nl = self.nl();
-        let semi = if self.text().contains(";\n") { ";" } else { "" };
-        let mut edits = vec![(insert, insert, format!("const {name} = {raw}{semi}{nl}")), (lit.span.start, lit.span.end, name.clone())];
-        for &(ws, we) in &f.witnesses {
-            if ws != lit.span.start || we != lit.span.end {
-                edits.push((ws, we, name.clone()));
-            }
-        }
-        let step = format!("hoist repeated literal {raw} into module `const {name}`");
-        self.make_candidate("hoist-repeated-literal", step, edits, None, false)
     }
 
     /// `unnecessary-template-expression`: `` `${str}` `` -> `str` or fold constant interpolation.
@@ -2438,17 +2422,17 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             .flatten()
     }
 
-    /// `throw-non-error`: `throw 'msg'` -> `throw new Error('msg')`.
+    /// `throw-non-error`: `throw 'msg'` -> `throw new Error('msg')` (literal primitives only).
     fn fix_throw_non_error(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::ThrowStatement(_)))?;
         let AstKind::ThrowStatement(t) = self.semantic.nodes().kind(node) else { return None };
         let arg = &t.argument;
         let raw = self.slice(arg.span()).trim();
-        let is_str = matches!(arg.get_inner_expression(), Expression::StringLiteral(_) | Expression::TemplateLiteral(_))
-            || self
-                .oracle_at(arg.span().start, arg.span().end)
-                .is_some_and(|ev| ev.tag == TyTag::String && ev.nullability == Nullability::NonNull);
-        let wrapped = if is_str { format!("new Error({raw})") } else { format!("new Error(String({raw}))") };
+        let wrapped = match arg.get_inner_expression() {
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => format!("new Error({raw})"),
+            Expression::NumericLiteral(_) | Expression::BooleanLiteral(_) => format!("new Error(String({raw}))"),
+            _ => return None,
+        };
         self.single_edit("wrap-throw-error", format!("throw `{wrapped}`"), arg.span().start, arg.span().end, wrapped)
     }
 
@@ -2654,17 +2638,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         )
     }
 
-    /// `array-delete`: `delete arr[i]` -> `arr.splice(i, 1)`.
-    fn fix_array_delete(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete))?;
-        let AstKind::UnaryExpression(u) = self.semantic.nodes().kind(node) else { return None };
-        let Expression::ComputedMemberExpression(m) = u.argument.get_inner_expression() else { return None };
-        let arr = self.slice(m.object.span()).trim();
-        let idx = self.slice(m.expression.span()).trim();
-        let repl = format!("{arr}.splice({idx}, 1)");
-        self.single_edit("array-delete-to-splice", format!("replace `delete {arr}[{idx}]` with `{repl}`"), u.span.start, u.span.end, repl)
-    }
-
     /// `array-fill-shared-reference`: `new Array(n).fill([])` -> `Array.from({ length: n }, () => [])`.
     fn fix_array_fill_shared_reference(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::CallExpression(_)))?;
@@ -2687,22 +2660,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         };
         let repl = format!("Array.from({{ length: {len_arg} }}, () => {body})");
         self.single_edit("array-fill-to-from", format!("create fresh instances with `{repl}`"), call.span.start, call.span.end, repl)
-    }
-
-    /// `bad-bitwise-or-xor-power`: `2 ^ 8` -> `2 ** 8`, boolean `a | b` -> `a || b`, `a & b` -> `a && b`.
-    fn fix_bad_bitwise_or_xor_power(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::BinaryExpression(_)))?;
-        let AstKind::BinaryExpression(b) = self.semantic.nodes().kind(node) else { return None };
-        let new_op = match b.operator {
-            BinaryOperator::BitwiseXOR => "**",
-            BinaryOperator::BitwiseOR => "||",
-            BinaryOperator::BitwiseAnd => "&&",
-            _ => return None,
-        };
-        let left = self.slice(b.left.span()).trim();
-        let right = self.slice(b.right.span()).trim();
-        let repl = format!("{left} {new_op} {right}");
-        self.single_edit("fix-bitwise-op", format!("replace `{}` with `{new_op}`", b.operator.as_str()), b.span.start, b.span.end, repl)
     }
 
     /// `broken-date-or-buffer-api` (+ `N13` `Date.UTC` 2-digit year guard).
@@ -2728,20 +2685,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                     ne.span.end,
                     repl,
                 ) {
-                    out.push(c);
-                }
-            } else if id.name == "Date" && ne.arguments.len() >= 2 {
-                // Check `new Date(year, 12, ...)` month 12 -> 11
-                if let Some(Expression::NumericLiteral(m)) = ne.arguments[1].as_expression().map(Expression::get_inner_expression)
-                    && (m.value - 12.0).abs() < f64::EPSILON
-                    && let Some(c) = self.single_edit(
-                        "date-zero-based-month",
-                        "fix 0-based month `12` -> `11`".to_string(),
-                        m.span.start,
-                        m.span.end,
-                        "11".to_string(),
-                    )
-                {
                     out.push(c);
                 }
             } else if id.name == "Date"
@@ -2887,23 +2830,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 }
             }
             AstKind::BinaryExpression(b) => {
-                // Tournament for `!a === null`: (1) fix precedence `!(a === null)`, (2) literal `false`/`true`.
-                if let Expression::UnaryExpression(u) = b.left.get_inner_expression()
-                    && u.operator == UnaryOperator::LogicalNot
-                {
-                    let inner = self.slice(u.argument.span()).trim();
-                    let right = self.slice(b.right.span()).trim();
-                    let fixed = format!("!({inner} {} {right})", b.operator.as_str());
-                    if let Some(c) = self.single_edit(
-                        "fix-negation-precedence",
-                        format!("parenthesize negation as `{fixed}`"),
-                        b.span.start,
-                        b.span.end,
-                        fixed,
-                    ) {
-                        out.push(c);
-                    }
-                }
                 let lit = if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality) { "false" } else { "true" };
                 if let Some(c) = self.single_edit(
                     "fold-constant-equality",
@@ -2987,39 +2913,13 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         )
     }
 
-    /// `ignored-pure-return`: tournament: (1) assign `s = s.trim()` when mutable `let`, (2) delete dead pure call.
+    /// `ignored-pure-return`: delete dead pure call statement.
     fn fix_ignored_pure_return(&self, f: &ExprFinding<'_>) -> Vec<RewriteCandidate> {
         let mut out = Vec::new();
         let Some(call_id) = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::CallExpression(_))) else {
             return out;
         };
         let Some((_, stmt_span)) = self.enclosing_statement(call_id) else { return out };
-        if let AstKind::CallExpression(call) = self.semantic.nodes().kind(call_id)
-            && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
-            && let Expression::Identifier(id) = m.object.get_inner_expression()
-            && let Some(sym) = id.reference_id.get().and_then(|r| self.semantic.scoping().get_reference(r).symbol_id())
-        {
-            let decl = self.semantic.scoping().symbol_declaration(sym);
-            let is_mutable_local = self
-                .semantic
-                .nodes()
-                .ancestor_kinds(decl)
-                .any(|k| matches!(k, AstKind::VariableDeclaration(vd) if vd.kind != VariableDeclarationKind::Const));
-            if is_mutable_local {
-                let call_text = self.slice(call.span).trim();
-                let repl = format!("{} = {call_text}", id.name);
-                if let Some(c) = self.single_edit(
-                    "assign-pure-return",
-                    format!("assign result back to `{}`", id.name),
-                    call.span.start,
-                    call.span.end,
-                    repl,
-                ) {
-                    out.push(c);
-                    return out;
-                }
-            }
-        }
         if let Some(c) =
             self.delete_stmt("delete-ignored-pure-call", "delete ignored pure call statement".to_string(), stmt_span.start, stmt_span.end)
         {
@@ -3049,7 +2949,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         out
     }
 
-    /// `invalid-dom-event-usage`: capture `const currentTarget = event.currentTarget` before first `await`.
+    /// `invalid-dom-event-usage`: capture `const currentTarget = event.currentTarget` inside the handler body before first `await`.
     fn fix_invalid_dom_event_usage(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::StaticMemberExpression(_)))?;
         let AstKind::StaticMemberExpression(m) = self.semantic.nodes().kind(node) else { return None };
@@ -3057,10 +2957,13 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             return None;
         }
         let fn_node = self.enclosing_function_node(node)?;
-        let body_stmts: &[Statement<'a>] = match self.semantic.nodes().kind(fn_node) {
-            AstKind::Function(fn_) => &fn_.body.as_ref()?.statements,
+        let (body_span, body_stmts): (OxcSpan, &[Statement<'a>]) = match self.semantic.nodes().kind(fn_node) {
+            AstKind::Function(fn_) => {
+                let b = fn_.body.as_ref()?;
+                (b.span, &b.statements)
+            }
             AstKind::ArrowFunctionExpression(a) => match &a.body {
-                ArrowFunctionBody::FunctionBody(b) => &b.statements,
+                ArrowFunctionBody::FunctionBody(b) => (b.span, &b.statements),
                 _ => return None,
             },
             _ => return None,
@@ -3068,11 +2971,17 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let first_stmt = body_stmts.first()?;
         let ev_text = self.slice(m.object.span()).trim();
         let var = fresh_ident(self.used_idents(), self.text(), "currentTarget");
-        let indent = line_indent(self.text(), first_stmt.span().start as usize);
         let nl = self.nl();
-        let semi = if self.text().contains(";\n") { ";" } else { "" };
-        let insert_at = line_start(self.text(), first_stmt.span().start as usize) as u32;
-        let decl = format!("{indent}const {var} = {ev_text}.currentTarget{semi}{nl}");
+        let semi = if uses_semicolons(self.program, self.text()) { ";" } else { "" };
+        let ls = line_start(self.text(), first_stmt.span().start as usize) as u32;
+        // On a single-line handler `async function h(e) { await p; ... }`, `ls` precedes the function
+        // header; insert inside the body directly before `first_stmt` instead.
+        let (insert_at, decl) = if ls > body_span.start {
+            let indent = line_indent(self.text(), first_stmt.span().start as usize);
+            (ls, format!("{indent}const {var} = {ev_text}.currentTarget{semi}{nl}"))
+        } else {
+            (first_stmt.span().start, format!("const {var} = {ev_text}.currentTarget; "))
+        };
         self.make_candidate(
             "capture-current-target",
             format!("capture `{ev_text}.currentTarget` into `{var}` before `await`"),
@@ -3082,27 +2991,70 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         )
     }
 
-    /// `invalid-nan-or-neg-zero-check`: `x === NaN` -> `Number.isNaN(x)`, `x === -0` -> `Object.is(x, -0)`.
+    /// `invalid-nan-or-neg-zero-check`: `x === NaN` -> `Number.isNaN(x)`, `x === -0` -> `Object.is(x, -0)`,
+    /// `xs.indexOf(NaN) !== -1` -> `xs.includes(NaN)` (rewriting the whole comparison).
     fn fix_invalid_nan_or_neg_zero(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         if let Some(cand) = self.fix_egraph_expr(f, "fix-nan-or-neg-zero", "use `Number.isNaN`/`Object.is`") {
             return Some(cand);
         }
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::CallExpression(_) | AstKind::BinaryExpression(_)))?;
-        if let AstKind::CallExpression(call) = self.semantic.nodes().kind(node)
-            && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
-            && m.property.name == "indexOf"
-        {
-            let recv = self.slice(m.object.span()).trim();
-            let repl = format!("{recv}.includes(NaN)");
-            return self.single_edit(
-                "indexof-nan-to-includes",
-                format!("replace `indexOf(NaN)` with `{repl}`"),
-                call.span.start,
-                call.span.end,
-                repl,
-            );
+        let call_id = match self.semantic.nodes().kind(node) {
+            AstKind::CallExpression(_) => node,
+            AstKind::BinaryExpression(b) => {
+                if let Expression::CallExpression(_) = b.left.get_inner_expression() {
+                    self.find_kind(b.left.span().start, b.left.span().end, |k| matches!(k, AstKind::CallExpression(_)))?
+                } else if let Expression::CallExpression(_) = b.right.get_inner_expression() {
+                    self.find_kind(b.right.span().start, b.right.span().end, |k| matches!(k, AstKind::CallExpression(_)))?
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let AstKind::CallExpression(call) = self.semantic.nodes().kind(call_id) else { return None };
+        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return None };
+        if m.property.name != "indexOf" {
+            return None;
         }
-        None
+        // Rewrite the entire comparison (`!== -1` / `=== -1` / `>= 0` / `< 0`), never leaving `.includes(NaN) !== -1`.
+        let mut parent_id = self.parent(call_id)?.0;
+        while matches!(self.semantic.nodes().kind(parent_id), AstKind::ParenthesizedExpression(_)) {
+            parent_id = self.parent(parent_id)?.0;
+        }
+        let AstKind::BinaryExpression(bin) = self.semantic.nodes().kind(parent_id) else { return None };
+        let (call_on_left, other) = if bin.left.span().contains_inclusive(call.span) {
+            (true, bin.right.get_inner_expression())
+        } else if bin.right.span().contains_inclusive(call.span) {
+            (false, bin.left.get_inner_expression())
+        } else {
+            return None;
+        };
+        let is_neg_one = matches!(
+            other,
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation
+                && matches!(u.argument.get_inner_expression(), Expression::NumericLiteral(n) if (n.value - 1.0).abs() < f64::EPSILON)
+        );
+        let is_zero = matches!(other, Expression::NumericLiteral(n) if n.value.abs() < f64::EPSILON);
+        let positive = match bin.operator {
+            BinaryOperator::StrictInequality | BinaryOperator::Inequality if is_neg_one => true,
+            BinaryOperator::StrictEquality | BinaryOperator::Equality if is_neg_one => false,
+            BinaryOperator::GreaterEqualThan if call_on_left && is_zero => true,
+            BinaryOperator::LessEqualThan if !call_on_left && is_zero => true,
+            BinaryOperator::GreaterThan if call_on_left && is_neg_one => true,
+            BinaryOperator::LessThan if !call_on_left && is_neg_one => true,
+            BinaryOperator::LessThan if call_on_left && is_zero => false,
+            BinaryOperator::GreaterThan if !call_on_left && is_zero => false,
+            _ => return None,
+        };
+        let recv = self.slice(m.object.span()).trim();
+        let repl = if positive { format!("{recv}.includes(NaN)") } else { format!("!{recv}.includes(NaN)") };
+        self.single_edit(
+            "indexof-nan-to-includes",
+            format!("replace `indexOf(NaN)` comparison with `{repl}`"),
+            bin.span.start,
+            bin.span.end,
+            repl,
+        )
     }
 
     /// `leaked-jsx-render-value`: tournament `{count > 0 && <X/>}` and `{Boolean(count) && <X/>}`.
@@ -3623,25 +3575,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         self.make_candidate("explicit-has-error-flag", format!("track caught error explicitly with `{flag}`"), edits, None, false)
     }
 
-    /// `generator-without-yield`: remove `*` from non-yielding generator.
-    fn fix_generator_without_yield(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::Function(_) | AstKind::MethodDefinition(_)))?;
-        let span = self.semantic.nodes().kind(node).span();
-        let raw = self.slice(span);
-        let star = raw.find('*')?;
-        let mut del_end = star + 1;
-        if raw.as_bytes().get(del_end) == Some(&b' ') && star > 0 && raw.as_bytes()[star - 1] == b' ' {
-            del_end += 1;
-        }
-        self.single_edit(
-            "drop-unused-generator-star",
-            "remove unused `*` on non-yielding generator".to_string(),
-            span.start + star as u32,
-            span.start + del_end as u32,
-            String::new(),
-        )
-    }
-
     /// `json-roundtrip-clone`: `JSON.parse(JSON.stringify(x))` -> `structuredClone(x)` when runtime supports it.
     fn fix_json_roundtrip_clone(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         if !self.ctx.supports_structured_clone {
@@ -3655,26 +3588,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         let target = self.slice(inner.arguments.first()?.span()).trim();
         let repl = format!("structuredClone({target})");
         self.single_edit("structured-clone", format!("replace JSON roundtrip with `{repl}`"), outer.span.start, outer.span.end, repl)
-    }
-
-    /// `lossy-json-stringify`: add `Map`/`Set`/`bigint`-safe replacer to `JSON.stringify(x)`.
-    fn fix_lossy_json_stringify(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::CallExpression(_)))?;
-        let AstKind::CallExpression(call) = self.semantic.nodes().kind(node) else { return None };
-        if call.arguments.len() != 1 {
-            return None;
-        }
-        let arg = self.slice(call.arguments[0].span()).trim();
-        let repl = format!(
-            "JSON.stringify({arg}, (_k, v) => (v instanceof Map ? Object.fromEntries(v) : v instanceof Set ? [...v] : typeof v === 'bigint' ? v.toString() : v))"
-        );
-        self.single_edit(
-            "safe-json-replacer",
-            "add `Map`/`Set`/`bigint`-safe replacer to `JSON.stringify`".to_string(),
-            call.span.start,
-            call.span.end,
-            repl,
-        )
     }
 
     /// `missing-jsx-key`: convert `<>...</>` to `<Fragment key={...}>` or add `key={...}` to `<Row />`.
@@ -3718,16 +3631,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         }
     }
 
-    /// `object-to-string`: replace implicit `[object Object]` coercion with `JSON.stringify(x)`.
-    fn fix_object_to_string(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, is_expr_kind)?;
-        let span = self.semantic.nodes().kind(node).span();
-        let raw = self.slice(span).trim();
-        let repl = format!("JSON.stringify({raw})");
-        self.single_edit("object-to-json-stringify", format!("serialize object explicitly with `{repl}`"), span.start, span.end, repl)
-    }
-
-    /// `sparse-array-hole`: `Array(n).map(f)` -> `Array.from({ length: n }, f)`, `[a, , b]` -> `[a, undefined, b]`.
+    /// `sparse-array-hole`: `Array(n).map(f)` -> `Array.from({ length: n }, f)`, `[a, , b]` -> `[a, undefined, b]` (non-test only).
     fn fix_sparse_array_hole(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
         let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::CallExpression(_) | AstKind::ArrayExpression(_)))?;
         match self.semantic.nodes().kind(node) {
@@ -3749,6 +3653,10 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 )
             }
             AstKind::ArrayExpression(arr) => {
+                // `toStrictEqual` in test suites distinguishes sparse elisions from explicit `undefined`.
+                if self.ctx.is_test {
+                    return None;
+                }
                 let elems: Vec<String> = arr
                     .elements
                     .iter()
@@ -3770,7 +3678,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         }
     }
 
-    /// `stateful-regex-lastindex`: drop `g`/`y` flag or reset `re.lastIndex = 0` before `.test`/`.exec`.
+    /// `stateful-regex-lastindex`: reset `re.lastIndex = 0` before `.test`/`.exec`.
     fn fix_stateful_regex_lastindex(&self, f: &ExprFinding<'_>) -> Vec<RewriteCandidate> {
         let mut out = Vec::new();
         let Some(node) = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::CallExpression(_) | AstKind::RegExpLiteral(_))) else {
@@ -3778,83 +3686,24 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         };
         if let AstKind::CallExpression(call) = self.semantic.nodes().kind(node)
             && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+            && let Some((_, stmt_span)) = self.enclosing_statement(node)
         {
-            // Variant 1: if receiver is an identifier initialized to a regex literal, drop `g`/`y` flag.
-            if let Expression::Identifier(id) = m.object.get_inner_expression()
-                && let Some(sym) = id.reference_id.get().and_then(|r| self.semantic.scoping().get_reference(r).symbol_id())
-                && let AstKind::VariableDeclarator(d) = self.semantic.nodes().kind(self.semantic.scoping().symbol_declaration(sym))
-                && let Some(Expression::RegExpLiteral(re)) = d.init.as_ref().map(Expression::get_inner_expression)
-            {
-                let raw = self.slice(re.span);
-                if let Some((body, flags)) = raw.rsplit_once('/') {
-                    let clean_flags: String = flags.chars().filter(|c| *c != 'g' && *c != 'y').collect();
-                    if clean_flags != flags
-                        && let Some(c) = self.single_edit(
-                            "drop-stateful-regex-flag",
-                            format!("drop stateful flag on `{}`", id.name),
-                            re.span.start,
-                            re.span.end,
-                            format!("{body}/{clean_flags}"),
-                        )
-                    {
-                        out.push(c);
-                    }
-                }
-            }
-            // Variant 2: reset `re.lastIndex = 0;` right before the enclosing statement.
-            if let Some((_, stmt_span)) = self.enclosing_statement(node) {
-                let recv = self.slice(m.object.span()).trim();
-                let indent = line_indent(self.text(), stmt_span.start as usize);
-                let nl = self.nl();
-                let semi = if self.text().contains(";\n") { ";" } else { "" };
-                let ins = line_start(self.text(), stmt_span.start as usize) as u32;
-                if let Some(c) = self.single_edit(
-                    "reset-regex-lastindex",
-                    format!("reset `{recv}.lastIndex = 0` before calling `.{}`", m.property.name),
-                    ins,
-                    ins,
-                    format!("{indent}{recv}.lastIndex = 0{semi}{nl}"),
-                ) {
-                    out.push(c);
-                }
+            let recv = self.slice(m.object.span()).trim();
+            let indent = line_indent(self.text(), stmt_span.start as usize);
+            let nl = self.nl();
+            let semi = if uses_semicolons(self.program, self.text()) { ";" } else { "" };
+            let ins = line_start(self.text(), stmt_span.start as usize) as u32;
+            if let Some(c) = self.single_edit(
+                "reset-regex-lastindex",
+                format!("reset `{recv}.lastIndex = 0` before calling `.{}`", m.property.name),
+                ins,
+                ins,
+                format!("{indent}{recv}.lastIndex = 0{semi}{nl}"),
+            ) {
+                out.push(c);
             }
         }
         out
-    }
-
-    /// `template-curly-in-string`: `'Hello ${name}'` -> `` `Hello ${name}` ``.
-    fn fix_template_curly_in_string(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::StringLiteral(_)))?;
-        let AstKind::StringLiteral(lit) = self.semantic.nodes().kind(node) else { return None };
-        let raw = self.slice(lit.span);
-        if raw.len() < 2 {
-            return None;
-        }
-        let quote = raw.chars().next()?;
-        if quote != '\'' && quote != '"' {
-            return None;
-        }
-        let inner = &raw[1..raw.len() - 1];
-        let unescaped = if quote == '\'' { inner.replace("\\'", "'") } else { inner.replace("\\\"", "\"") };
-        let repl = format!("`{}`", unescaped.replace('`', "\\`"));
-        self.single_edit("string-to-template", format!("use template literal {repl}"), lit.span.start, lit.span.end, repl)
-    }
-
-    /// `unsorted-array-sort`: `xs.sort()` -> `xs.sort((a, b) => a - b)`.
-    fn fix_unsorted_array_sort(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::CallExpression(_)))?;
-        let AstKind::CallExpression(call) = self.semantic.nodes().kind(node) else { return None };
-        if !call.arguments.is_empty() {
-            return None;
-        }
-        let insert = call.span.end - 1;
-        self.single_edit(
-            "add-numeric-sort-comparator",
-            "pass numeric comparator `(a, b) => a - b` to `.sort()`".to_string(),
-            insert,
-            insert,
-            "(a, b) => a - b".to_string(),
-        )
     }
 
     /// `dead-overwrite-before-read`: remove dead pure initializer `let x = init;` -> `let x;` or delete dead assignment.
@@ -4054,12 +3903,16 @@ impl<'f, 'a> SynthCx<'f, 'a> {
 
     /// `unnecessary-type-conversion`: `String(s)` -> `s`, `!!b` -> `b`, `+n` -> `n`, `s.toString()` -> `s`.
     fn fix_unnecessary_type_conversion(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        if let Some(cand) = self.fix_egraph_expr(f, "strip-type-conversion", "remove unnecessary type conversion") {
-            return Some(cand);
-        }
         let node = self.find_kind(f.start, f.end, is_expr_kind)?;
         let kind = self.semantic.nodes().kind(node);
         let span = kind.span();
+        // Node's `.isTTY` is `true | undefined` at runtime despite `@types/node` typing it as `boolean`.
+        if self.slice(span).contains(".isTTY") {
+            return None;
+        }
+        if let Some(cand) = self.fix_egraph_expr(f, "strip-type-conversion", "remove unnecessary type conversion") {
+            return Some(cand);
+        }
         let inner = match kind {
             AstKind::CallExpression(c) => {
                 if let Some(a) = c.arguments.first() {
@@ -4243,52 +4096,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         out
     }
 
-    /// `N07: spread-concat-then-filter`: rewrite `[...a, ...b].filter/some/find(f)` to avoid intermediate array copy.
-    fn mined_n07_spread_concat_filter(&self) -> Vec<RewriteCandidate> {
-        let mut out = Vec::new();
-        for n in self.semantic.nodes().iter() {
-            let AstKind::CallExpression(call) = n.kind() else { continue };
-            let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
-            let method = m.property.name.as_str();
-            if !matches!(method, "filter" | "some" | "find") || call.arguments.len() != 1 {
-                continue;
-            }
-            let Expression::ArrayExpression(arr) = m.object.get_inner_expression() else { continue };
-            if arr.elements.len() < 2 || !arr.elements.iter().all(|e| matches!(e, ArrayExpressionElement::SpreadElement(_))) {
-                continue;
-            }
-            let spreads: Vec<&str> = arr
-                .elements
-                .iter()
-                .filter_map(|e| match e {
-                    ArrayExpressionElement::SpreadElement(s) => Some(self.slice(s.argument.span()).trim()),
-                    _ => None,
-                })
-                .collect();
-            let pred = self.slice(call.arguments[0].span()).trim();
-            let repl = match method {
-                "some" => format!("({})", spreads.iter().map(|s| format!("{s}.some({pred})")).collect::<Vec<_>>().join(" || ")),
-                "find" => format!("({})", spreads.iter().map(|s| format!("{s}.find({pred})")).collect::<Vec<_>>().join(" ?? ")),
-                "filter" => {
-                    let first = format!("{}.filter({pred})", spreads[0]);
-                    let rest = spreads[1..].iter().map(|s| format!(".concat({s}.filter({pred}))")).collect::<String>();
-                    format!("{first}{rest}")
-                }
-                _ => continue,
-            };
-            if let Some(c) = self.single_edit(
-                "n07-spread-concat-then-filter",
-                format!("avoid intermediate spread copy before `.{method}()`"),
-                call.span.start,
-                call.span.end,
-                repl,
-            ) {
-                out.push(c);
-            }
-        }
-        out
-    }
-
     /// `N10: windows-posix-path-normalization`: use repo's `toPosixPath` or `path.posix` on hardcoded `'/'` path splits.
     fn mined_n10_windows_posix_path(&self) -> Vec<RewriteCandidate> {
         let mut out = Vec::new();
@@ -4329,61 +4136,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 false,
             ) {
                 out.push(c);
-            }
-        }
-        out
-    }
-
-    /// `N12: repeated-subexpression-branch-cse`: hoist pure expression identical across all branches of `if/else`.
-    fn mined_n12_branch_cse(&self) -> Vec<RewriteCandidate> {
-        let mut out = Vec::new();
-        for n in self.semantic.nodes().iter() {
-            let AstKind::IfStatement(if_stmt) = n.kind() else { continue };
-            let Some(alt) = &if_stmt.alternate else { continue };
-            if matches!(alt, Statement::IfStatement(_)) {
-                continue;
-            }
-            let cons_span = if_stmt.consequent.span();
-            let alt_span = alt.span();
-            let mut cons_exprs: BTreeMap<String, Vec<OxcSpan>> = BTreeMap::new();
-            let mut alt_exprs: BTreeMap<String, Vec<OxcSpan>> = BTreeMap::new();
-            for sub in self.semantic.nodes().iter() {
-                if !matches!(sub.kind(), AstKind::CallExpression(_) | AstKind::BinaryExpression(_)) {
-                    continue;
-                }
-                let sp = sub.kind().span();
-                if sp.end - sp.start < 12 || !self.is_pure_span(sp) {
-                    continue;
-                }
-                let text = self.slice(sp).trim().to_string();
-                if cons_span.contains_inclusive(sp) {
-                    cons_exprs.entry(text).or_default().push(sp);
-                } else if alt_span.contains_inclusive(sp) {
-                    alt_exprs.entry(text).or_default().push(sp);
-                }
-            }
-            if let Some((expr_text, c_spans)) =
-                cons_exprs.into_iter().filter(|(k, _)| alt_exprs.contains_key(k)).max_by_key(|(k, _)| k.len())
-            {
-                let a_spans = &alt_exprs[&expr_text];
-                let var = fresh_ident(self.used_idents(), self.text(), "sharedValue");
-                let indent = line_indent(self.text(), if_stmt.span.start as usize);
-                let nl = self.nl();
-                let semi = if self.text().contains(";\n") { ";" } else { "" };
-                let ins = line_start(self.text(), if_stmt.span.start as usize) as u32;
-                let mut edits = vec![(ins, ins, format!("{indent}const {var} = {expr_text}{semi}{nl}"))];
-                for sp in c_spans.iter().chain(a_spans.iter()) {
-                    edits.push((sp.start, sp.end, var.clone()));
-                }
-                if let Some(c) = self.make_candidate(
-                    "n12-branch-cse",
-                    format!("hoist shared pure expression `{expr_text}` into `const {var}`"),
-                    edits,
-                    None,
-                    false,
-                ) {
-                    out.push(c);
-                }
             }
         }
         out
@@ -4455,60 +4207,20 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         out
     }
 
-    /// `N18: dev-only-guard-tree-shaking`: wrap dev diagnostics (`console.assert`/`assertUsage`) in `if (import.meta.env.DEV)` in browser modules.
-    fn mined_n18_dev_only_guard(&self) -> Vec<RewriteCandidate> {
-        let mut out = Vec::new();
-        if !self.ctx.is_browser || self.ctx.is_test {
-            return out;
-        }
-        for n in self.semantic.nodes().iter() {
-            let AstKind::ExpressionStatement(es) = n.kind() else { continue };
-            let Expression::CallExpression(call) = es.expression.get_inner_expression() else { continue };
-            let is_dev_diag = match call.callee.get_inner_expression() {
-                Expression::StaticMemberExpression(m) => {
-                    matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "console")
-                        && matches!(m.property.name.as_str(), "assert" | "debug")
-                }
-                Expression::Identifier(id) => matches!(id.name.as_str(), "assertWarning" | "assertUsage"),
-                _ => false,
-            };
-            if !is_dev_diag {
-                continue;
-            }
-            // Skip if already guarded by `DEV` / `NODE_ENV`.
-            let guarded = self.semantic.nodes().ancestor_kinds(n.id()).any(|k| {
-                matches!(k, AstKind::IfStatement(ifs) if self.slice(ifs.test.span()).contains("DEV") || self.slice(ifs.test.span()).contains("NODE_ENV"))
-            });
-            if guarded {
-                continue;
-            }
-            let indent = line_indent(self.text(), es.span.start as usize);
-            let nl = self.nl();
-            let raw = self.slice(es.span).trim();
-            let repl = format!("if (import.meta.env.DEV) {{{nl}{indent}  {raw}{nl}{indent}}}");
-            if let Some(c) = self.single_edit(
-                "n18-dev-only-guard",
-                "guard dev diagnostic behind `if (import.meta.env.DEV)`".to_string(),
-                es.span.start,
-                es.span.end,
-                repl,
-            ) {
-                out.push(c);
-            }
-        }
-        out
-    }
-
     // ========================================================================
-    // Part B: S2:PruneLocal (ALL 16 Rules!)
+    // Part B: S2:PruneLocal (15 Rules)
     // ========================================================================
 
     /// `unnecessary-condition`: `nonNull?.prop` -> `nonNull.prop`, `nonNull ?? d` -> `nonNull`, constant `if`/`?:`/`&&`/`||`.
     fn fix_unnecessary_condition(&self, f: &ExprFinding<'_>) -> Vec<RewriteCandidate> {
         let mut out = Vec::new();
         let raw_span = self.text().get(f.start as usize..f.end as usize).unwrap_or("");
+        let skip_chain_or_coalesce = self.in_reduce_callback_or_json_validator(f.start, f.end);
         // Case 1: Optional chaining token `?.` directly flagged (`nonNull?.prop` -> `nonNull.prop`, `nonNull?.[k]` -> `nonNull[k]`, `nonNull?.()` -> `nonNull()`).
         if raw_span == "?." {
+            if skip_chain_or_coalesce {
+                return out;
+            }
             let next_char = self.text().get(f.end as usize..).and_then(|s| s.chars().next());
             let repl = if matches!(next_char, Some('[' | '(')) { "" } else { "." };
             if let Some(c) = self.single_edit(
@@ -4524,7 +4236,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         }
         if let Some(node) = self.node_at(f.start, f.end) {
             match self.semantic.nodes().kind(node) {
-                AstKind::ChainExpression(chain) => match &chain.expression {
+                AstKind::ChainExpression(chain) if !skip_chain_or_coalesce => match &chain.expression {
                     ChainElement::StaticMemberExpression(m) if m.optional => {
                         if let Some(q) = self.text()[m.object.span().end as usize..m.property.span.start as usize].find("?.") {
                             let q_pos = m.object.span().end + q as u32;
@@ -4569,7 +4281,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                     }
                     _ => {}
                 },
-                AstKind::StaticMemberExpression(m) if m.optional => {
+                AstKind::StaticMemberExpression(m) if m.optional && !skip_chain_or_coalesce => {
                     if let Some(q) = self.text()[m.object.span().end as usize..m.property.span.start as usize].find("?.") {
                         let q_pos = m.object.span().end + q as u32;
                         if let Some(c) = self.single_edit(
@@ -4583,7 +4295,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                         }
                     }
                 }
-                AstKind::ComputedMemberExpression(m) if m.optional => {
+                AstKind::ComputedMemberExpression(m) if m.optional && !skip_chain_or_coalesce => {
                     if let Some(q) = self.text()[m.object.span().end as usize..m.expression.span().start as usize].find("?.") {
                         let q_pos = m.object.span().end + q as u32;
                         if let Some(c) = self.single_edit(
@@ -4597,7 +4309,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                         }
                     }
                 }
-                AstKind::CallExpression(call) if call.optional => {
+                AstKind::CallExpression(call) if call.optional && !skip_chain_or_coalesce => {
                     if let Some(q) = self.text()[call.callee.span().end as usize..call.span.end as usize].find("?.") {
                         let q_pos = call.callee.span().end + q as u32;
                         if let Some(c) = self.single_edit(
@@ -4611,7 +4323,7 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                         }
                     }
                 }
-                AstKind::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
+                AstKind::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce && !skip_chain_or_coalesce => {
                     let keep = if f.message.contains("always nullish") {
                         self.slice(l.right.span()).trim()
                     } else {
@@ -4629,6 +4341,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 }
                 _ => {
                     if f.message.contains("optional chain") {
+                        if skip_chain_or_coalesce {
+                            return out;
+                        }
                         for anc in self.semantic.nodes().ancestors(node).take(3) {
                             if self.try_prune_optional_chain(anc.id(), &mut out) {
                                 return out;
@@ -4929,6 +4644,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             match anc.kind() {
                 AstKind::ImportSpecifier(spec) => {
                     let (_, AstKind::ImportDeclaration(decl)) = self.parent(anc.id())? else { return None };
+                    if has_attached_comment(self.text(), decl.span.start as usize) {
+                        return None;
+                    }
                     let specs = decl.specifiers.as_ref()?;
                     let named: Vec<_> = specs.iter().filter(|s| matches!(s, ImportDeclarationSpecifier::ImportSpecifier(_))).collect();
                     if specs.len() == 1 {
@@ -4963,6 +4681,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 }
                 AstKind::ImportDefaultSpecifier(spec) => {
                     let (_, AstKind::ImportDeclaration(decl)) = self.parent(anc.id())? else { return None };
+                    if has_attached_comment(self.text(), decl.span.start as usize) {
+                        return None;
+                    }
                     let specs = decl.specifiers.as_ref()?;
                     if specs.len() == 1 {
                         return self.delete_stmt(
@@ -4983,6 +4704,9 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 }
                 AstKind::ImportNamespaceSpecifier(spec) => {
                     let (_, AstKind::ImportDeclaration(decl)) = self.parent(anc.id())? else { return None };
+                    if has_attached_comment(self.text(), decl.span.start as usize) {
+                        return None;
+                    }
                     return self.delete_stmt(
                         "prune-unused-import",
                         format!("delete unused namespace import `{}`", spec.local.name),
@@ -5050,40 +4774,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             }
         }
         None
-    }
-
-    /// `import-alias`: `import { a as b }` -> `import { a }` and rename every local reference (preserving `{ b }` -> `{ b: a }` shorthand!).
-    fn fix_import_alias(&self, f: &ExprFinding<'_>) -> Option<RewriteCandidate> {
-        let node = self.find_kind(f.start, f.end, |k| matches!(k, AstKind::ImportSpecifier(_)))?;
-        let AstKind::ImportSpecifier(spec) = self.semantic.nodes().kind(node) else { return None };
-        let ModuleExportName::IdentifierName(imported) = &spec.imported else { return None };
-        let orig = imported.name.as_str();
-        let alias = spec.local.name.as_str();
-        if orig == alias {
-            return None;
-        }
-        let sym = spec.local.symbol_id.get()?;
-        let scoping = self.semantic.scoping();
-        // Verify `orig` is not shadowed at any reference site.
-        for r in scoping.get_resolved_references(sym) {
-            let scope = self.semantic.nodes().get_node(r.node_id()).scope_id();
-            if scoping.find_binding(scope, orig.into()).is_some() {
-                return None;
-            }
-        }
-        let mut edits = vec![(spec.span.start, spec.span.end, orig.to_string())];
-        for r in scoping.get_resolved_references(sym) {
-            let r_id = r.node_id();
-            let sp = self.semantic.nodes().kind(r_id).span();
-            if let Some((_, AstKind::ObjectProperty(p))) = self.parent(r_id)
-                && p.shorthand
-            {
-                edits.push((p.span.start, p.span.end, format!("{alias}: {orig}")));
-            } else {
-                edits.push((sp.start, sp.end, orig.to_string()));
-            }
-        }
-        self.make_candidate("drop-import-alias", format!("drop alias `as {alias}` and use `{orig}` directly"), edits, None, false)
     }
 
     /// `zombie-branch`: prune statically unreachable branch of `if`.
@@ -5399,31 +5089,6 @@ impl<'f, 'a> SynthCx<'f, 'a> {
         ) {
             out.push(c);
         }
-        // Variant 2 (N16): synthesize `assert(root)` + direct chain when repo has an assert helper.
-        if let Some((assert_name, rel_import)) = &self.ctx.assert_helper
-            && let Some(root) = direct.split('.').next().map(str::to_string)
-            && let Some((_, stmt_span)) = self.enclosing_statement(node)
-        {
-            let indent = line_indent(self.text(), stmt_span.start as usize);
-            let nl = self.nl();
-            let semi = if self.text().contains(";\n") { ";" } else { "" };
-            let ins_stmt = line_start(self.text(), stmt_span.start as usize) as u32;
-            let mut edits =
-                vec![(ins_stmt, ins_stmt, format!("{indent}{assert_name}({root}){semi}{nl}")), (l.span.start, l.span.end, direct)];
-            if !contains_ident(self.text(), assert_name) {
-                let ins_hdr = header_insert_offset(self.text()) as u32;
-                edits.push((ins_hdr, ins_hdr, format!("import {{ {assert_name} }} from '{rel_import}'{semi}{nl}")));
-            }
-            if let Some(c) = self.make_candidate(
-                "n16-assert-and-direct-chain",
-                format!("assert `{root}` once and read without `?.`"),
-                edits,
-                None,
-                false,
-            ) {
-                out.push(c);
-            }
-        }
         out
     }
 
@@ -5651,9 +5316,60 @@ fn invert_negative_name(name: &str) -> Option<String> {
 }
 
 fn derive_regex_const_name(raw: &str) -> String {
-    let words: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    // Strip `/.../flags` delimiters and skip regex escape sequences (`\s`, `\d`, `\w`, `\b`, etc.)
+    // so `\shref` becomes `HREF_RE` instead of `SHREF_RE`.
+    let body = if let Some(rest) = raw.strip_prefix('/')
+        && let Some((inner, _flags)) = rest.rsplit_once('/')
+    {
+        inner
+    } else {
+        raw
+    };
+    let mut words = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            words.push('_');
+            if let Some(esc) = chars.next() {
+                match esc {
+                    'x' => {
+                        chars.next();
+                        chars.next();
+                    }
+                    'u' | 'p' | 'P' => {
+                        if chars.peek() == Some(&'{') {
+                            for ch in chars.by_ref() {
+                                if ch == '}' {
+                                    break;
+                                }
+                            }
+                        } else if esc == 'u' {
+                            for _ in 0..4 {
+                                chars.next();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if c.is_ascii_alphanumeric() {
+            words.push(c.to_ascii_uppercase());
+        } else {
+            words.push('_');
+        }
+    }
     let trimmed: Vec<&str> = words.split('_').filter(|w| w.len() >= 2).take(3).collect();
     if trimmed.is_empty() { "REGEX_PATTERN".to_string() } else { format!("{}_RE", trimmed.join("_")) }
+}
+
+fn has_attached_comment(text: &str, decl_start: usize) -> bool {
+    let ls = line_start(text, decl_start);
+    let before = &text[..ls];
+    let Some(prev_line) = before.strip_suffix('\n').or(Some(before)).and_then(|s| s.rsplit('\n').next()) else {
+        return false;
+    };
+    let prev = prev_line.trim();
+    prev.starts_with("//") || prev.ends_with("*/") || prev.starts_with("/*") || prev.starts_with('*')
 }
 
 fn screaming_snake(value: &str, fallback: &str) -> String {

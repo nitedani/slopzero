@@ -1457,8 +1457,9 @@ pub fn fix_dto_strip(
 // ============================================================================
 
 /// `param-mutation` & `aliased-input-mutation` (+ N17 nested clone upgrade):
-/// - On `arr.sort(...)` / `arr.reverse()` / `arr.splice(...)`: rewrite to ES2023 `.toSorted`/`.toReversed`/`.toSpliced`
+/// - On `arr.sort(...)` / `arr.reverse()`: rewrite to ES2023 `.toSorted`/`.toReversed`
 ///   when `caps.es2023_array`, else `[...arr].sort(...)` / `[...arr].reverse()`.
+///   Never rewrite `.splice(...)` to `.toSpliced(...)` (different return value: removed items vs new array).
 /// - On property assignment / delete / other array mutation on a parameter: insert a local copy on entry
 ///   (`const next = { ...p }`, `const next = [...p]`, or `structuredClone(p)` for nested mutations) and
 ///   rewrite body references to the local copy.
@@ -1478,9 +1479,9 @@ pub fn fix_param_mutation(
         let kind = nodes.kind(node_id);
         let params = params_of_kind(&kind)?;
 
-        // 1. Direct expression-level immutable array method rewrite for `.sort`/`.reverse`/`.splice`
+        // 1. Direct expression-level immutable array method rewrite for `.sort`/`.reverse`
         //    when the call's return value is directly used (e.g. `return arr.sort(...)`, `const x = arr.sort(...)`)
-        //    and not relying on mutating `arr` for subsequent reads.
+        //    and not relying on mutating `arr` for subsequent reads. Never rewrite `.splice` to `.toSpliced`.
         if let Some(call_node) = find_call_at(semantic, mutation_span)
             && let AstKind::CallExpression(call) = nodes.kind(call_node)
             && let Expression::StaticMemberExpression(mem) = call.callee.get_inner_expression()
@@ -1489,7 +1490,6 @@ pub fn fix_param_mutation(
             let es2023_name = match method {
                 "sort" => Some("toSorted"),
                 "reverse" => Some("toReversed"),
-                "splice" => Some("toSpliced"),
                 _ => None,
             };
             let parent_is_expr_stmt = matches!(nodes.kind(nodes.parent_id(call_node)), AstKind::ExpressionStatement(_));
@@ -1894,7 +1894,8 @@ fn resolve_mutated_param_binding(
     None
 }
 
-/// `unbound-method`: tournament between `obj.method.bind(obj)` and `(...args) => obj.method(...args)`.
+/// `unbound-method`: bind simple stable receiver via `obj.method.bind(obj)` when not an event listener
+/// or monkey-patch backup. Never wrap in deferred arrow closures.
 pub fn fix_unbound_method(cx: &FileRewriteCx<'_>, span: (u32, u32)) -> Vec<RewriteCandidate> {
     let Some(Some(cands)) = with_semantic(cx.path, cx.text, |_, semantic| {
         let mut results = Vec::new();
@@ -1908,60 +1909,64 @@ pub fn fix_unbound_method(cx: &FileRewriteCx<'_>, span: (u32, u32)) -> Vec<Rewri
         let obj_text = mem.object.span().source_text(cx.text);
         let full_text = mem.span.source_text(cx.text);
         let simple_obj = is_simple_pure_receiver(&mem.object);
-
-        if simple_obj {
-            let bind_edit =
-                TextReplacement { file: cx.file, start: mem.span.start, end: mem.span.end, text: format!("{full_text}.bind({obj_text})") };
-            if validate_single_file(cx, std::slice::from_ref(&bind_edit)) {
-                results.push(RewriteCandidate {
-                    strategy: "bind-unbound-method",
-                    step: format!("bind `{full_text}` to `{obj_text}` with `.bind({obj_text})`"),
-                    edits: vec![bind_edit],
-                    text: None,
-                    cascading: false,
-                });
-            }
+        if !simple_obj || is_event_listener_or_monkey_patch_backup(semantic, node.id(), full_text, cx.text) {
+            return Some(results);
         }
 
-        // Wrapper arrow tournament candidate (handles overloaded/generic methods or complex receivers).
-        let wrap_text = if is_ts_file(cx.path) {
-            format!("(...args: Parameters<typeof {full_text}>) => {full_text}(...args)")
-        } else {
-            format!("(...args) => {full_text}(...args)")
-        };
-        let wrap_edit = TextReplacement { file: cx.file, start: mem.span.start, end: mem.span.end, text: wrap_text };
-        if validate_single_file(cx, std::slice::from_ref(&wrap_edit)) {
+        let bind_edit =
+            TextReplacement { file: cx.file, start: mem.span.start, end: mem.span.end, text: format!("{full_text}.bind({obj_text})") };
+        if validate_single_file(cx, std::slice::from_ref(&bind_edit)) {
             results.push(RewriteCandidate {
-                strategy: "wrap-unbound-method-arrow",
-                step: format!("wrap `{full_text}` in an arrow function preserving receiver `{obj_text}`"),
-                edits: vec![wrap_edit],
+                strategy: "bind-unbound-method",
+                step: format!("bind `{full_text}` to `{obj_text}` with `.bind({obj_text})`"),
+                edits: vec![bind_edit],
                 text: None,
                 cascading: false,
             });
-        }
-        // Untyped arrow candidate for contextually-typed callback arguments (e.g. `arr.map(obj.method)`).
-        if is_ts_file(cx.path) {
-            let ctx_edit = TextReplacement {
-                file: cx.file,
-                start: mem.span.start,
-                end: mem.span.end,
-                text: format!("(...args) => {full_text}(...args)"),
-            };
-            if validate_single_file(cx, std::slice::from_ref(&ctx_edit)) {
-                results.push(RewriteCandidate {
-                    strategy: "wrap-unbound-method-contextual-arrow",
-                    step: format!("wrap `{full_text}` in a receiver-preserving arrow callback"),
-                    edits: vec![ctx_edit],
-                    text: None,
-                    cascading: false,
-                });
-            }
         }
         Some(results)
     }) else {
         return Vec::new();
     };
     cands
+}
+
+fn is_event_listener_or_monkey_patch_backup(semantic: &Semantic<'_>, node_id: NodeId, full_text: &str, file_text: &str) -> bool {
+    // Monkey-patch backup: the method property itself is reassigned elsewhere in the file (e.g. `process.stdout.write = ...`).
+    if file_text.contains(&format!("{full_text} =")) && !file_text.contains(&format!("{full_text} ==")) {
+        return true;
+    }
+    let mut parent_id = semantic.nodes().parent_id(node_id);
+    while matches!(semantic.nodes().kind(parent_id), AstKind::ParenthesizedExpression(_)) {
+        let next = semantic.nodes().parent_id(parent_id);
+        if next == parent_id {
+            break;
+        }
+        parent_id = next;
+    }
+    match semantic.nodes().kind(parent_id) {
+        AstKind::CallExpression(call) => {
+            let callee_name = match call.callee.get_inner_expression() {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                _ => None,
+            };
+            matches!(
+                callee_name,
+                Some("addEventListener" | "removeEventListener" | "on" | "off" | "once" | "addListener" | "removeListener")
+            )
+        }
+        AstKind::VariableDeclarator(decl) => {
+            if let Some(ident) = decl.id.get_binding_identifier() {
+                let name = ident.name.as_str();
+                if file_text.contains(&format!("{name}.call(")) || file_text.contains(&format!("{name}.apply(")) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn is_simple_pure_receiver(expr: &Expression<'_>) -> bool {
@@ -3568,8 +3573,9 @@ pub fn split_long_condition(cx: &FileRewriteCx<'_>, if_span: (u32, u32)) -> Vec<
                 }
                 let take = if prev_var.is_none() { remaining.clamp(2, 3) } else { remaining.min(2) };
                 let slice = &parts[idx..idx + take];
-                let expr_parts: Vec<&str> = slice.iter().map(|e| e.span().source_text(cx.text)).collect();
-                let base_name = derive_predicate_name(&expr_parts, decls.len() + 1);
+                let expr_parts: Vec<String> = slice.iter().map(|e| format_logical_clause(e, op, cx.text)).collect();
+                let expr_refs: Vec<&str> = expr_parts.iter().map(String::as_str).collect();
+                let base_name = derive_predicate_name(&expr_refs, decls.len() + 1);
                 let var = fresh_ident(&used, cx.text, &base_name);
                 used.insert(var.clone());
                 let rhs = match &prev_var {
@@ -3582,7 +3588,7 @@ pub fn split_long_condition(cx: &FileRewriteCx<'_>, if_span: (u32, u32)) -> Vec<
             }
             if let Some(prev) = prev_var {
                 let final_test = if idx < parts.len() {
-                    let tail: Vec<&str> = parts[idx..].iter().map(|e| e.span().source_text(cx.text)).collect();
+                    let tail: Vec<String> = parts[idx..].iter().map(|e| format_logical_clause(e, op, cx.text)).collect();
                     format!("{prev} {op_str} {}", tail.join(&format!(" {op_str} ")))
                 } else {
                     prev
@@ -3648,8 +3654,18 @@ fn flatten_logical<'a>(expr: &'a Expression<'a>, op: LogicalOperator) -> Vec<&'a
             out.extend(flatten_logical(&l.right, op));
             out
         }
-        other => vec![other],
+        _ => vec![expr],
     }
+}
+
+fn format_logical_clause(expr: &Expression<'_>, parent_op: LogicalOperator, text: &str) -> String {
+    let raw = expr.span().source_text(text).trim();
+    let needs_parens = match expr.without_parentheses() {
+        Expression::LogicalExpression(inner) => inner.operator != parent_op,
+        Expression::ConditionalExpression(_) | Expression::AssignmentExpression(_) | Expression::SequenceExpression(_) => true,
+        _ => false,
+    };
+    if needs_parens && !(raw.starts_with('(') && raw.ends_with(')')) { format!("({raw})") } else { raw.to_string() }
 }
 
 fn is_type_guard(expr: &Expression<'_>) -> bool {
@@ -3665,10 +3681,16 @@ fn is_type_guard(expr: &Expression<'_>) -> bool {
 }
 
 fn derive_predicate_name(parts: &[&str], index: usize) -> String {
+    let all_negated = !parts.is_empty() && parts.iter().all(|p| p.trim_start().starts_with('!'));
     for p in parts {
-        let tokens: Vec<&str> = p.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 2).collect();
+        let trimmed = p.trim_start();
+        let negated = all_negated || trimmed.starts_with('!');
+        let tokens: Vec<&str> = trimmed.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 2).collect();
         if let Some(&word) = tokens.iter().find(|w| !matches!(**w, "typeof" | "null" | "undefined" | "true" | "false" | "length")) {
             let cap = capitalize(word);
+            if negated {
+                return format!("missing{cap}");
+            }
             return if cap.starts_with("Is") || cap.starts_with("Has") || cap.starts_with("Can") {
                 format!("{}{}", cap[..1].to_ascii_lowercase(), &cap[1..])
             } else {
@@ -3676,7 +3698,7 @@ fn derive_predicate_name(parts: &[&str], index: usize) -> String {
             };
         }
     }
-    format!("matchesCondition{index}")
+    if all_negated { format!("missingCondition{index}") } else { format!("matchesCondition{index}") }
 }
 
 /// `control-flow-as-table`: convert 6+-branch literal `if/else if` or `switch` returning/assigning pure

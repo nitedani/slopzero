@@ -83,11 +83,6 @@ fn high_frequency_vike_telefunc_s1_moves_are_oracle_verified() {
             "a ?? b",
         ),
         ("redundant-boolean-comparison", "export function check(flag: boolean) {\n  return flag === true;\n}\n", "+  return flag;"),
-        (
-            "boolean-naming",
-            "export function status(x: number) {\n  const isNotReady = x < 0;\n  return !isNotReady;\n}\n",
-            "+  const isReady = x >= 0;",
-        ),
         ("loose-equality", "export function same(a: number, b: number) {\n  return a == b;\n}\n", "+  return a === b;"),
         (
             "early-let-mutation",
@@ -134,13 +129,11 @@ fn high_frequency_vike_telefunc_s1_moves_are_oracle_verified() {
 fn p1_p2_p3_p4_s1_correctness_and_perf_moves_are_oracle_verified() {
     let cases: &[(&str, &str, &str)] = &[
         ("array-callback-extra-args", "export function nums(xs: string[]) {\n  return xs.map(parseInt);\n}\n", "parseInt(x, 10)"),
-        ("array-delete", "export function dropAt(xs: number[], i: number) {\n  delete xs[i];\n}\n", "+  xs.splice(i, 1);"),
         (
             "array-fill-shared-reference",
             "export function grid(n: number) {\n  const rows = new Array(n).fill([]);\n  rows[0].push(1);\n  return rows;\n}\n",
             "Array.from({ length: n }, () => [])",
         ),
-        ("bad-bitwise-or-xor-power", "export const bits = 2 ^ 8;\n", "+export const bits = 2 ** 8;"),
         (
             "broken-sort-comparator",
             "export function sortAsc(xs: number[]) {\n  return xs.sort((a, b) => a > b);\n}\n",
@@ -158,20 +151,10 @@ fn p1_p2_p3_p4_s1_correctness_and_perf_moves_are_oracle_verified() {
             "+it('works', () => {});",
         ),
         ("identical-operands", "export function isNanVal(x: number) {\n  return x !== x;\n}\n", "+  return Number.isNaN(x);"),
-        (
-            "ignored-pure-return",
-            "export function norm(input: string) {\n  let s = input;\n  s.trim();\n  return s;\n}\n",
-            "+  s = s.trim();",
-        ),
         ("invalid-nan-or-neg-zero-check", "export function isNegZero(x: number) {\n  return x === -0;\n}\n", "+  return Object.is(x, -0);"),
         ("misrefactored-assign-op", "export function add(a: number, b: number) {\n  a += a + b;\n  return a;\n}\n", "+  a += b;"),
         ("non-global-regex-in-all-method", "export function all(s: string) {\n  return [...s.matchAll(/foo/i)];\n}\n", "/foo/ig"),
         ("self-assignment", "export function noop(x: number) {\n  x = x;\n  return x;\n}\n", "-  x = x;"),
-        (
-            "unsafe-negation",
-            "export function missing(k: string, o: Record<string, number>) {\n  return !k in o;\n}\n",
-            "+  return !(k in o);",
-        ),
         ("boxed-primitive-wrapper", "export function wrap(x: unknown) {\n  return new String(x);\n}\n", "+  return String(x);"),
         (
             "coercing-global-isnan-isfinite",
@@ -182,12 +165,6 @@ fn p1_p2_p3_p4_s1_correctness_and_perf_moves_are_oracle_verified() {
             "json-roundtrip-clone",
             "export function clone<T>(x: T): T {\n  return JSON.parse(JSON.stringify(x));\n}\n",
             "+  return structuredClone(x);",
-        ),
-        ("template-curly-in-string", "export function greet(name: string) {\n  return 'Hello ${name}';\n}\n", "+  return `Hello ${name}`;"),
-        (
-            "unsorted-array-sort",
-            "export function sortNums(xs: number[]) {\n  return xs.sort();\n}\n",
-            "+  return xs.sort((a, b) => a - b);",
         ),
         (
             "hot-path-allocation",
@@ -234,14 +211,6 @@ fn s2_prune_local_moves_are_oracle_verified() {
             "unused-binding",
             &[("src/a.ts", "export function f(x: number) {\n  const unused = 123;\n  return x;\n}\n")],
             "-  const unused = 123;",
-        ),
-        (
-            "import-alias",
-            &[
-                ("src/lib.ts", "export const format = (s: string) => s;\n"),
-                ("src/a.ts", "import { format as fmt } from './lib';\nexport const run = (s: string) => ({ fmt, out: fmt(s) });\n"),
-            ],
-            "fmt: format, out: format(s)",
         ),
         (
             "zombie-branch",

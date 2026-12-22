@@ -91,6 +91,8 @@ pub struct FileTypeContext<'a> {
     pub path: &'a RepoPath,
     pub text: &'a str,
     pub is_root: bool,
+    pub has_missing_types: bool,
+    pub excluded_from_tsconfig: bool,
     pub supports_object_has_own: bool,
     pub assert_hint: Option<&'a AssertHint>,
     pub functions: &'a [FunctionHint],
@@ -338,7 +340,7 @@ pub fn synthesize_file_type_fixes(ctx: &FileTypeContext<'_>) -> Vec<TypeCandidat
                     fix_weak_boundary_type(ctx, semantic, finding, &mut out);
                 }
                 "ts-ignore" => {
-                    fix_ts_ignore(ctx, finding, &mut out);
+                    fix_ts_ignore(ctx, semantic, finding, &mut out);
                 }
                 "single-use-type-parameter" => {
                     fix_single_use_type_parameter(ctx, semantic, finding, &mut out);
@@ -385,9 +387,6 @@ pub fn synthesize_file_type_fixes(ctx: &FileTypeContext<'_>) -> Vec<TypeCandidat
                 "incompatible-accessors" => {
                     fix_incompatible_accessors(ctx, semantic, finding, &mut out);
                 }
-                "mixed-enum" => {
-                    fix_mixed_enum(ctx, semantic, finding, &mut out);
-                }
                 "unchecked-rejection-parameter" => {
                     fix_unchecked_rejection_parameter(ctx, semantic, finding, &mut out);
                 }
@@ -426,7 +425,7 @@ pub fn synthesize_suppression_cluster(program: &Program, finding: &TypeFinding, 
             for &(ws, we) in spans {
                 let raw = text.get(ws as usize..we as usize).unwrap_or("");
                 if raw.contains("@ts-ignore") || raw.contains("@ts-expect-error") {
-                    let (ds, de) = comment_deletion_bounds(text, ws as usize, we as usize);
+                    let (ds, de) = comment_deletion_bounds(Some(semantic), text, ws as usize, we as usize);
                     file_edits.push((ds as u32, de as u32, String::new()));
                 } else if let Some(node_id) =
                     find_node_at(semantic, ws, we, |k| matches!(k, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_)))
@@ -521,7 +520,7 @@ pub fn synthesize_suppression_cluster(program: &Program, finding: &TypeFinding, 
                         for &(ws, we) in spans {
                             let raw = text.get(ws as usize..we as usize).unwrap_or("");
                             if raw.contains("@ts-ignore") || raw.contains("@ts-expect-error") {
-                                let (ds, de) = comment_deletion_bounds(text, ws as usize, we as usize);
+                                let (ds, de) = comment_deletion_bounds(Some(semantic), text, ws as usize, we as usize);
                                 file_edits.push((ds as u32, de as u32, String::new()));
                             } else if let Some(node_id) =
                                 find_node_at(semantic, ws, we, |k| matches!(k, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_)))
@@ -1110,7 +1109,12 @@ fn emit_satisfies_variant(
     ty: &TSType<'_>,
     out: &mut Vec<TypeCandidate>,
 ) {
-    let is_literal_like = matches!(expr.without_parentheses(), Expression::ObjectExpression(_) | Expression::ArrayExpression(_));
+    // Empty `[]` / `{}` literals narrow to `never[]` / `{}` under `satisfies` instead of keeping `ty`.
+    let is_literal_like = match expr.without_parentheses() {
+        Expression::ObjectExpression(obj) => !obj.properties.is_empty(),
+        Expression::ArrayExpression(arr) => !arr.elements.is_empty(),
+        _ => false,
+    };
     let disallowed_ty = matches!(ty, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) | TSType::TSNeverKeyword(_))
         || matches!(ty, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "const"));
     if !is_literal_like || disallowed_ty {
@@ -1134,15 +1138,17 @@ fn emit_satisfies_variant(
     }
 }
 
-/// Rule 3: `non-null-assertion` (3-variant tournament: strip -> guard + dominated strips -> optional chain).
+/// Rule 3: `non-null-assertion` (strip when safe + narrowing guard + dominated strips).
 fn fix_non_null_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
     let Some(node_id) = find_node_at(semantic, finding.start, finding.end, |k| matches!(k, AstKind::TSNonNullExpression(_))) else {
         return;
     };
     let AstKind::TSNonNullExpression(nn) = semantic.nodes().kind(node_id) else { return };
 
-    // Variant 1 (rank 0): Speculative oracle-proved strip `expr!` -> `expr`.
-    if let Some((s, e, rep)) = unwrap_expr_for_parent(semantic, ctx.text, node_id, &nn.expression)
+    // Variant 1 (rank 0): Speculative oracle-proved strip `expr!` -> `expr` (only with full tsconfig + types).
+    if !ctx.has_missing_types
+        && !ctx.excluded_from_tsconfig
+        && let Some((s, e, rep)) = unwrap_expr_for_parent(semantic, ctx.text, node_id, &nn.expression)
         && valid_after_edits(ctx.path, ctx.text, &[(s, e, rep.as_str())])
     {
         out.push(single_file_cand(
@@ -1161,6 +1167,7 @@ fn fix_non_null_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, fi
     // Variant 2 (rank 1): Narrowing guard (`assert(x != null)` or `if (x == null) throw ...`) + dominated strips.
     if is_pure_guardable_expr(&nn.expression)
         && !inside_short_circuit_rhs(semantic, node_id)
+        && !inside_assert_call(semantic, node_id, ctx.assert_hint)
         && let Some((stmt_id, stmt_span, block_stmts)) = find_enclosing_block_statement(semantic, node_id)
     {
         let fn_hint = enclosing_function_hint(ctx.functions, finding.start, finding.end);
@@ -1187,7 +1194,6 @@ fn fix_non_null_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, fi
                     Some((1, format!("{indent}if ({expr_text} == null) throw new Error('Expected {expr_text} to be defined'){semi}{nl}")));
             }
         } else if fn_hint.is_some_and(|f| f.returns_nullable) {
-            // Rank 3 so a 1-token optional chain (`obj?.prop`, rank 2) wins when valid.
             guard_line = Some((3, format!("{indent}if ({expr_text} == null) return undefined{semi}{nl}")));
         }
 
@@ -1235,40 +1241,6 @@ fn fix_non_null_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, fi
             }
         }
     }
-
-    // Variant 3 (rank 2): Safe optional chain `x!.prop` -> `x?.prop`, `x![k]` -> `x?.[k]`, `x!(...)` -> `x?.(...)`.
-    let parent_id = semantic.nodes().parent_id(node_id);
-    let inner_text = &ctx.text[nn.expression.span().start as usize..nn.expression.span().end as usize];
-    let chain_edit = match semantic.nodes().kind(parent_id) {
-        AstKind::StaticMemberExpression(m) if m.object.span() == nn.span && !m.optional => {
-            let prop_text = m.property.name.as_str();
-            Some((m.span.start, m.span.end, format!("{inner_text}?.{prop_text}")))
-        }
-        AstKind::ComputedMemberExpression(m) if m.object.span() == nn.span && !m.optional => {
-            let idx_text = &ctx.text[m.expression.span().start as usize..m.expression.span().end as usize];
-            Some((m.span.start, m.span.end, format!("{inner_text}?.[{idx_text}]")))
-        }
-        AstKind::CallExpression(c) if c.callee.span() == nn.span && !c.optional => {
-            // Insert `?.` by replacing `!` (`nn.expression.span().end..nn.span.end`) with `?.`.
-            Some((nn.expression.span().end, nn.span.end, "?.".to_string()))
-        }
-        _ => None,
-    };
-    if let Some((s, e, rep)) = chain_edit
-        && valid_after_edits(ctx.path, ctx.text, &[(s, e, rep.as_str())])
-    {
-        out.push(single_file_cand(
-            finding.index,
-            vec![finding.index],
-            2,
-            true,
-            "non-null-to-optional-chain",
-            "Replace `!` assertion with optional chaining `?.`".to_string(),
-            ctx.file,
-            vec![(s, e, rep)],
-            false,
-        ));
-    }
 }
 
 /// Rule 4: `double-cast` (`x as unknown as T` -> `x` or `x satisfies T` or `x as T`; `x as any` -> `x` or `x as unknown`).
@@ -1306,7 +1278,12 @@ fn fix_double_cast(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: 
     if !matches!(outer_ty, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_)) {
         let inner_text = &ctx.text[inner_most.span().start as usize..inner_most.span().end as usize];
         let ty_text = &ctx.text[outer_ty.span().start as usize..outer_ty.span().end as usize];
-        if matches!(inner_most.without_parentheses(), Expression::ObjectExpression(_) | Expression::ArrayExpression(_)) {
+        let inner_non_empty_literal = match inner_most.without_parentheses() {
+            Expression::ObjectExpression(obj) => !obj.properties.is_empty(),
+            Expression::ArrayExpression(arr) => !arr.elements.is_empty(),
+            _ => false,
+        };
+        if inner_non_empty_literal {
             let rep = format!("{inner_text} satisfies {ty_text}");
             if valid_after_edits(ctx.path, ctx.text, &[(outer_span.start, outer_span.end, rep.as_str())]) {
                 out.push(single_file_cand(
@@ -1460,7 +1437,10 @@ fn fix_any_type(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &Ty
     }
 
     // Fallback variant: replace `any` with `unknown`, proved by `tsrs`.
-    if valid_after_edits(ctx.path, ctx.text, &[(any_span.start, any_span.end, "unknown")]) {
+    // Never mutate exported generic defaults (`<Page = any>`) or contravariant function-type parameters (`(...args: any[]) => ...`).
+    if !is_unsafe_any_to_unknown_position(semantic, node_id, any_span)
+        && valid_after_edits(ctx.path, ctx.text, &[(any_span.start, any_span.end, "unknown")])
+    {
         out.push(TypeCandidate {
             group: finding.index,
             aims,
@@ -1480,31 +1460,7 @@ fn fix_any_type(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &Ty
 
 /// Rules 6 & 7: `unsafe-any-leak` and `unsafe-argument` when not already cleared by an `any-type` finding.
 fn fix_unsafe_any_use(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
-    // 1. If the finding is directly on an unannotated `VariableDeclarator` (e.g. `const data = JSON.parse(s)`), annotate `: unknown`.
-    if let Some(decl_id) = find_enclosing_node(semantic, finding.start, finding.end, |k| matches!(k, AstKind::VariableDeclarator(_)))
-        && let AstKind::VariableDeclarator(decl) = semantic.nodes().kind(decl_id)
-        && decl.type_annotation.is_none()
-        && let Some(ident) = decl.id.get_binding_identifier()
-        && ident.span.start <= finding.start
-        && finding.end <= decl.span.end
-    {
-        let ins = ident.span.end;
-        if valid_after_edits(ctx.path, ctx.text, &[(ins, ins, ": unknown")]) {
-            out.push(single_file_cand(
-                finding.index,
-                vec![finding.index],
-                0,
-                true,
-                "annotate-any-leak-unknown",
-                format!("Annotate `{}` as `unknown` to stop `any` propagation", ident.name),
-                ctx.file,
-                vec![(ins, ins, ": unknown".to_string())],
-                true,
-            ));
-        }
-    }
-
-    // 2. Trace an identifier reference at the finding span back to its local declaration (`: any` or unannotated param).
+    // Trace an identifier reference at the finding span back to its local explicit `: any` declaration.
     if let Some(id_node) = find_node_at(semantic, finding.start, finding.end, |k| matches!(k, AstKind::IdentifierReference(_)))
         && let AstKind::IdentifierReference(ident) = semantic.nodes().kind(id_node)
         && let Some(sym) = ident.reference_id.get().and_then(|r| semantic.scoping().get_reference(r).symbol_id())
@@ -1553,23 +1509,6 @@ fn fix_unsafe_any_use(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, findin
                             format!("Tighten `{}` from `any` to `unknown`", ident.name),
                             ctx.file,
                             vec![(sp.start, sp.end, "unknown".to_string())],
-                            true,
-                        ));
-                    }
-                } else if decl.type_annotation.is_none()
-                    && let Some(b) = decl.id.get_binding_identifier()
-                {
-                    let ins = b.span.end;
-                    if valid_after_edits(ctx.path, ctx.text, &[(ins, ins, ": unknown")]) {
-                        out.push(single_file_cand(
-                            finding.index,
-                            vec![finding.index],
-                            1,
-                            true,
-                            "annotate-any-source-unknown",
-                            format!("Annotate `{}` as `unknown`", b.name),
-                            ctx.file,
-                            vec![(ins, ins, ": unknown".to_string())],
                             true,
                         ));
                     }
@@ -1656,24 +1595,26 @@ fn weak_ref_part(r: &oxc_ast::ast::TSTypeReference<'_>) -> Option<(OxcSpan, &'st
 }
 
 /// Rule 9: `ts-ignore` (Variant 1: delete stale directive; Variant 2: upgrade `@ts-ignore` -> `@ts-expect-error -- <reason>`).
-fn fix_ts_ignore(ctx: &FileTypeContext<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
+fn fix_ts_ignore(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
     let (start, end) = (finding.start as usize, finding.end as usize);
     let Some(comment_text) = ctx.text.get(start..end) else { return };
 
-    // Variant 1 (rank 0): Speculatively delete the directive comment (proves it was stale via `tsrs`).
-    let (ds, de) = comment_deletion_bounds(ctx.text, start, end);
-    if valid_after_edits(ctx.path, ctx.text, &[(ds as u32, de as u32, "")]) {
-        out.push(single_file_cand(
-            finding.index,
-            vec![finding.index],
-            0,
-            true,
-            "delete-stale-ts-ignore",
-            "Delete stale TypeScript suppression comment".to_string(),
-            ctx.file,
-            vec![(ds as u32, de as u32, String::new())],
-            false,
-        ));
+    // Variant 1 (rank 0): Speculatively delete the directive comment (only when file has full types & tsconfig coverage).
+    if !ctx.has_missing_types && !ctx.excluded_from_tsconfig {
+        let (ds, de) = comment_deletion_bounds(Some(semantic), ctx.text, start, end);
+        if valid_after_edits(ctx.path, ctx.text, &[(ds as u32, de as u32, "")]) {
+            out.push(single_file_cand(
+                finding.index,
+                vec![finding.index],
+                0,
+                true,
+                "delete-stale-ts-ignore",
+                "Delete stale TypeScript suppression comment".to_string(),
+                ctx.file,
+                vec![(ds as u32, de as u32, String::new())],
+                false,
+            ));
+        }
     }
 
     // Variant 2 (rank 1): Upgrade `@ts-ignore <reason>` -> `@ts-expect-error <reason>`
@@ -1725,6 +1666,14 @@ fn fix_single_use_type_parameter(ctx: &FileTypeContext<'_>, semantic: &Semantic<
     };
     let owner_id = semantic.nodes().parent_id(list_id);
     let owner_span = semantic.nodes().kind(owner_id).span();
+
+    // Never drop a type parameter on an exported/public declaration or when another type parameter's constraint/default references it.
+    if is_exported_or_public_type_param_owner(ctx, semantic, owner_id, owner_span) {
+        return;
+    }
+    if type_param_referenced_in_siblings(semantic, decl_list, tp.span, tp_name) {
+        return;
+    }
 
     let Some(tp_idx) = decl_list.params.iter().position(|p| p.span == tp.span) else { return };
     let mut edits: Vec<(u32, u32, String)> = Vec::new();
@@ -1960,6 +1909,8 @@ fn fix_unsafe_type_assertion(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>,
     if fn_hint.is_none_or(|f| f.can_throw || f.asserts)
         && let Expression::Identifier(id) = expr.get_inner_expression()
         && !inside_short_circuit_rhs(semantic, node_id)
+        && !is_error_like_type(ty)
+        && !is_catch_binding(semantic, id)
         && let Some((_, stmt_span, _)) = find_enclosing_block_statement(semantic, node_id)
         && let Some(check_cond) = runtime_check_for_type(id.name.as_str(), ty, ctx.text)
         && let Some((us, ue, urep)) = unwrap_expr_for_parent(semantic, ctx.text, node_id, expr)
@@ -2082,21 +2033,6 @@ fn fix_unvalidated_parse(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, fin
                 }
             }
         }
-    } else if let Some((us, ue, urep)) = unwrap_expr_for_parent(semantic, ctx.text, node_id, expr)
-        && valid_after_edits(ctx.path, ctx.text, &[(us, ue, urep.as_str())])
-    {
-        // Bare expression `return JSON.parse(s) as T`: speculative strip when caller accepts it.
-        out.push(single_file_cand(
-            finding.index,
-            vec![finding.index],
-            0,
-            true,
-            "unvalidated-parse-strip",
-            "Remove unchecked cast on parsed value".to_string(),
-            ctx.file,
-            vec![(us, ue, urep)],
-            false,
-        ));
     }
 }
 
@@ -2125,6 +2061,22 @@ fn fix_redundant_or_duplicate_constituent(
         && !(finding.start == semantic.nodes().kind(container_id).span().start
             && finding.end == semantic.nodes().kind(container_id).span().end)
     {
+        // Never delete a named type alias constituent unless it is an exact duplicate in the same union/intersection.
+        if matches!(types[idx], TSType::TSTypeReference(_)) {
+            let target_norm: String =
+                ctx.text[types[idx].span().start as usize..types[idx].span().end as usize].chars().filter(|c| !c.is_whitespace()).collect();
+            let dup_count = types
+                .iter()
+                .filter(|t| {
+                    let norm: String =
+                        ctx.text[t.span().start as usize..t.span().end as usize].chars().filter(|c| !c.is_whitespace()).collect();
+                    norm == target_norm
+                })
+                .count();
+            if dup_count < 2 {
+                return;
+            }
+        }
         let (del_s, del_e) =
             if idx == 0 { (types[0].span().start, types[1].span().start) } else { (types[idx - 1].span().end, types[idx].span().end) };
         if valid_after_edits(ctx.path, ctx.text, &[(del_s, del_e, "")]) {
@@ -2198,8 +2150,18 @@ fn fix_empty_object_type(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, fin
     };
     let span = match semantic.nodes().kind(node_id) {
         AstKind::TSTypeLiteral(lit) if lit.members.is_empty() => lit.span,
-        AstKind::TSTypeReference(r) => r.span,
-        AstKind::TSMappedType(m) => m.span,
+        AstKind::TSTypeReference(r) => {
+            if references_augmentable_or_indexed_type(semantic, r.span, Some(r)) {
+                return;
+            }
+            r.span
+        }
+        AstKind::TSMappedType(m) => {
+            if references_augmentable_or_indexed_type(semantic, m.span, None) {
+                return;
+            }
+            m.span
+        }
         _ => return,
     };
     let in_constraint = matches!(semantic.nodes().parent_kind(node_id), AstKind::TSTypeParameter(_));
@@ -2780,57 +2742,6 @@ fn fix_incompatible_accessors(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>
     }
 }
 
-/// Rule 28: `mixed-enum` (normalize heterogeneous closed enum to consistent string enum).
-fn fix_mixed_enum(ctx: &FileTypeContext<'_>, semantic: &Semantic<'_>, finding: &TypeFinding, out: &mut Vec<TypeCandidate>) {
-    if ctx.is_root {
-        return;
-    }
-    let Some(enum_id) = find_enclosing_node(semantic, finding.start, finding.end, |k| matches!(k, AstKind::TSEnumDeclaration(_))) else {
-        return;
-    };
-    let AstKind::TSEnumDeclaration(decl) = semantic.nodes().kind(enum_id) else { return };
-    if decl.declare {
-        return;
-    }
-    let mut edits = Vec::new();
-    let mut next_num = 0i64;
-    for member in &decl.body.members {
-        match &member.initializer {
-            Some(Expression::StringLiteral(_)) => {}
-            Some(Expression::NumericLiteral(n)) => {
-                let sp = n.span;
-                let s = if n.value.fract() == 0.0 { format!("'{}'", n.value as i64) } else { format!("'{}'", n.value) };
-                edits.push((sp.start, sp.end, s));
-                next_num = n.value as i64 + 1;
-            }
-            None => {
-                let ins = member.id.span().end;
-                edits.push((ins, ins, format!(" = '{next_num}'")));
-                next_num += 1;
-            }
-            _ => return,
-        }
-    }
-    if edits.is_empty() {
-        return;
-    }
-    dedup_non_overlapping(&mut edits);
-    let check: Vec<(u32, u32, &str)> = edits.iter().map(|(s, e, t)| (*s, *e, t.as_str())).collect();
-    if valid_after_edits(ctx.path, ctx.text, &check) {
-        out.push(single_file_cand(
-            finding.index,
-            vec![finding.index],
-            0,
-            true,
-            "normalize-mixed-enum",
-            format!("Normalize mixed enum `{}` members to string literals", decl.id.name),
-            ctx.file,
-            edits,
-            false,
-        ));
-    }
-}
-
 /// Rule 29: `unchecked-rejection-parameter` (`.catch((err) => ...)` -> `.catch((err: unknown) => ...)`).
 fn fix_unchecked_rejection_parameter(
     ctx: &FileTypeContext<'_>,
@@ -2927,6 +2838,26 @@ type FileDiags = BTreeMap<FileId, DiagCounts>;
 /// Maximum individual `tsrs` fallback trials per `seeds()` call to stay well inside latency budgets.
 const MAX_INDIVIDUAL_CHECKS: usize = 64;
 
+/// TypeScript diagnostic codes indicating unresolved modules, ambient declarations, or missing types.
+pub(crate) fn is_missing_type_diag_code(code: i32) -> bool {
+    matches!(code, 2304 | 2305 | 2307 | 2503 | 2580 | 2582 | 2591 | 2593 | 2688 | 2724 | 2792 | 7016 | 7026)
+}
+
+/// Return the subset of `files` whose baseline `tsrs` diagnostics contain unresolved module/type errors.
+/// Returns `None` if `tsrs` could not run (fail closed for speculative edits).
+pub(crate) fn find_missing_type_files_with_tsrs(program: &Program, files: &[FileId]) -> Option<BTreeSet<FileId>> {
+    let check_files: Vec<FileId> = files.iter().copied().filter(|&f| is_typecheckable_file(program, f)).collect();
+    if check_files.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let baseline = run_tsrs_diagnostics(program, &BTreeMap::new(), &check_files)?;
+    let missing = check_files
+        .into_iter()
+        .filter(|f| baseline.get(f).is_some_and(|counts| counts.keys().any(|&(code, _)| is_missing_type_diag_code(code))))
+        .collect();
+    Some(missing)
+}
+
 /// Verify all `TypeCandidate`s against `tsrs` semantic + syntactic diagnostics in batched passes.
 /// Returns surviving `(aims, RewriteCandidate)` pairs ordered deterministically by `(group, rank)`.
 pub fn verify_candidates_with_typechecker(
@@ -2991,6 +2922,17 @@ pub fn verify_candidates_with_typechecker(
         return proved.into_iter().map(|(_, _, aims, cand)| (aims, cand)).collect();
     };
 
+    // Refuse speculative type-tightening edits on files with unresolved module/type diagnostics
+    // so missing `node_modules` / ambient types never certify broken casts or `!` removals.
+    let missing_type_files: BTreeSet<FileId> = check_list
+        .iter()
+        .copied()
+        .filter(|&f| {
+            baseline.get(&f).is_some_and(|counts| counts.keys().any(|&(code, _)| is_missing_type_diag_code(code)))
+                || program.checker.type_errors_for(&program.files[f].path).keys().any(|&code| is_missing_type_diag_code(code as i32))
+        })
+        .collect();
+
     let mut solved_groups: BTreeSet<usize> = BTreeSet::new();
     let mut individual_checks = 0usize;
     let max_rank = need_check.iter().map(|c| c.rank).max().unwrap_or(0);
@@ -3004,7 +2946,11 @@ pub fn verify_candidates_with_typechecker(
         let indices: Vec<usize> = (0..need_check.len())
             .filter(|&i| {
                 let c = &need_check[i];
-                c.rank == rank && (!solved_groups.contains(&c.group) || c.cand.strategy == "assertion-to-satisfies")
+                let blocked_by_missing_types = c.cand.edits.iter().any(|e| missing_type_files.contains(&e.file))
+                    || cand_check_files[i].iter().any(|f| missing_type_files.contains(f));
+                !blocked_by_missing_types
+                    && c.rank == rank
+                    && (!solved_groups.contains(&c.group) || c.cand.strategy == "assertion-to-satisfies")
             })
             .collect();
         if indices.is_empty() {
@@ -3673,7 +3619,286 @@ fn param_index_in_enclosing_function(semantic: &Semantic<'_>, param_id: NodeId) 
     fps.items.iter().position(|p| p.span == sp)
 }
 
-fn comment_deletion_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {
+fn inside_assert_call(semantic: &Semantic<'_>, node_id: NodeId, assert_hint: Option<&AssertHint>) -> bool {
+    let mut cur = node_id;
+    loop {
+        let parent = semantic.nodes().parent_id(cur);
+        if parent == cur {
+            return false;
+        }
+        match semantic.nodes().kind(parent) {
+            AstKind::CallExpression(call) => {
+                let callee_name = match call.callee.get_inner_expression() {
+                    Expression::Identifier(id) => Some(id.name.as_str()),
+                    Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                    _ => None,
+                };
+                if let Some(name) = callee_name
+                    && (name == "assert"
+                        || name == "invariant"
+                        || name.starts_with("assert") && name.as_bytes().get(6).is_some_and(u8::is_ascii_uppercase)
+                        || assert_hint.is_some_and(|ah| ah.name == name))
+                {
+                    return true;
+                }
+            }
+            AstKind::BlockStatement(_) | AstKind::FunctionBody(_) | AstKind::Program(_) => return false,
+            _ => {}
+        }
+        cur = parent;
+    }
+}
+
+fn is_unsafe_any_to_unknown_position(semantic: &Semantic<'_>, node_id: NodeId, any_span: OxcSpan) -> bool {
+    let mut cur = node_id;
+    loop {
+        let parent = semantic.nodes().parent_id(cur);
+        if parent == cur {
+            return false;
+        }
+        match semantic.nodes().kind(parent) {
+            AstKind::TSFunctionType(f) if f.params.span.contains_inclusive(any_span) => return true,
+            AstKind::TSConstructorType(f) if f.params.span.contains_inclusive(any_span) => return true,
+            AstKind::TSCallSignatureDeclaration(f) if f.params.span.contains_inclusive(any_span) => return true,
+            AstKind::TSMethodSignature(f) if f.params.span.contains_inclusive(any_span) => return true,
+            AstKind::TSRestType(_) | AstKind::FormalParameterRest(_) => return true,
+            AstKind::TSTypeParameter(tp) if tp.default.as_ref().is_some_and(|d| d.span().contains_inclusive(any_span)) => {
+                // Check whether the generic declaration owning this default is exported.
+                let mut anc = parent;
+                loop {
+                    let next = semantic.nodes().parent_id(anc);
+                    if next == anc {
+                        break;
+                    }
+                    if matches!(
+                        semantic.nodes().kind(next),
+                        AstKind::ExportDeclaration(_) | AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_)
+                    ) {
+                        return true;
+                    }
+                    anc = next;
+                }
+                // Also handle `export { Name }` named exports for the declaring identifier.
+                let list_id = semantic.nodes().parent_id(parent);
+                let owner_id = semantic.nodes().parent_id(list_id);
+                if let Some(owner_name) = decl_owner_name(semantic, owner_id)
+                    && is_name_exported(semantic, owner_name)
+                {
+                    return true;
+                }
+            }
+            AstKind::Program(_) => return false,
+            _ => {}
+        }
+        cur = parent;
+    }
+}
+
+fn decl_owner_name<'a>(semantic: &'a Semantic<'a>, owner_id: NodeId) -> Option<&'a str> {
+    match semantic.nodes().kind(owner_id) {
+        AstKind::Function(f) => f.id.as_ref().map(|id| id.name.as_str()),
+        AstKind::TSTypeAliasDeclaration(d) => Some(d.id.name.as_str()),
+        AstKind::TSInterfaceDeclaration(d) => Some(d.id.name.as_str()),
+        AstKind::Class(c) => c.id.as_ref().map(|id| id.name.as_str()),
+        AstKind::ArrowFunctionExpression(_) => match semantic.nodes().parent_kind(owner_id) {
+            AstKind::VariableDeclarator(d) => d.id.get_binding_identifier().map(|b| b.name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_name_exported(semantic: &Semantic<'_>, name: &str) -> bool {
+    semantic.nodes().iter().any(|node| match node.kind() {
+        AstKind::ExportSpecifier(spec) => spec.local.name() == name,
+        _ => false,
+    })
+}
+
+fn is_exported_or_public_type_param_owner(
+    ctx: &FileTypeContext<'_>,
+    semantic: &Semantic<'_>,
+    owner_id: NodeId,
+    owner_span: OxcSpan,
+) -> bool {
+    let mut anc = owner_id;
+    loop {
+        let next = semantic.nodes().parent_id(anc);
+        if next == anc {
+            break;
+        }
+        if matches!(
+            semantic.nodes().kind(next),
+            AstKind::ExportDeclaration(_) | AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_)
+        ) {
+            return true;
+        }
+        if matches!(semantic.nodes().kind(next), AstKind::BlockStatement(_) | AstKind::FunctionBody(_) | AstKind::Program(_)) {
+            break;
+        }
+        anc = next;
+    }
+    if let Some(name) = decl_owner_name(semantic, owner_id)
+        && is_name_exported(semantic, name)
+    {
+        return true;
+    }
+    match semantic.nodes().kind(owner_id) {
+        AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+            !enclosing_function_hint(ctx.functions, owner_span.start, owner_span.end).is_some_and(|f| f.closed)
+        }
+        AstKind::MethodDefinition(m) => {
+            !matches!(m.accessibility, Some(oxc_ast::ast::TSAccessibility::Private)) && !matches!(m.key, PropertyKey::PrivateIdentifier(_))
+        }
+        _ => false,
+    }
+}
+
+fn type_param_referenced_in_siblings(
+    semantic: &Semantic<'_>,
+    decl_list: &TSTypeParameterDeclaration<'_>,
+    self_span: OxcSpan,
+    tp_name: &str,
+) -> bool {
+    for node in semantic.nodes().iter() {
+        let AstKind::TSTypeReference(tr) = node.kind() else { continue };
+        let sp = tr.span;
+        if sp.start < decl_list.span.start || sp.end > decl_list.span.end {
+            continue;
+        }
+        if sp.start >= self_span.start && sp.end <= self_span.end {
+            continue;
+        }
+        if let TSTypeName::IdentifierReference(id) = &tr.type_name
+            && id.name == tp_name
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_error_like_type(ty: &TSType<'_>) -> bool {
+    match ty {
+        TSType::TSTypeReference(r) => match &r.type_name {
+            TSTypeName::IdentifierReference(id) => {
+                let name = id.name.as_str();
+                name == "Error" || name.ends_with("Error")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_catch_binding(semantic: &Semantic<'_>, ident: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+    let Some(sym) = ident.reference_id.get().and_then(|r| semantic.scoping().get_reference(r).symbol_id()) else {
+        return false;
+    };
+    let decl = semantic.scoping().symbol_declaration(sym);
+    let mut cur = decl;
+    loop {
+        if matches!(semantic.nodes().kind(cur), AstKind::CatchParameter(_)) {
+            return true;
+        }
+        let parent = semantic.nodes().parent_id(cur);
+        if parent == cur
+            || matches!(
+                semantic.nodes().kind(parent),
+                AstKind::CatchClause(_) | AstKind::BlockStatement(_) | AstKind::FunctionBody(_) | AstKind::Program(_)
+            )
+        {
+            return false;
+        }
+        cur = parent;
+    }
+}
+
+fn references_augmentable_or_indexed_type(
+    semantic: &Semantic<'_>,
+    span: OxcSpan,
+    outer_ref: Option<&oxc_ast::ast::TSTypeReference<'_>>,
+) -> bool {
+    const BUILTIN_UTILITIES: &[&str] = &["Omit", "Pick", "Partial", "Required", "Readonly", "Record"];
+    if let Some(r) = outer_ref {
+        match &r.type_name {
+            TSTypeName::QualifiedName(_) | TSTypeName::ThisExpression(_) => return true,
+            TSTypeName::IdentifierReference(id) if !BUILTIN_UTILITIES.contains(&id.name.as_str()) => return true,
+            _ => {}
+        }
+    }
+    let mut local_private_types: BTreeSet<&str> = BTreeSet::new();
+    for node in semantic.nodes().iter() {
+        match node.kind() {
+            AstKind::TSInterfaceDeclaration(d) => {
+                let exported = d.declare
+                    || matches!(
+                        semantic.nodes().parent_kind(node.id()),
+                        AstKind::ExportDeclaration(_)
+                            | AstKind::ExportNamedDeclaration(_)
+                            | AstKind::ExportDefaultDeclaration(_)
+                            | AstKind::TSModuleBlock(_)
+                    )
+                    || is_name_exported(semantic, d.id.name.as_str());
+                if !exported {
+                    local_private_types.insert(d.id.name.as_str());
+                }
+            }
+            AstKind::TSTypeAliasDeclaration(d) => {
+                let exported = d.declare
+                    || matches!(
+                        semantic.nodes().parent_kind(node.id()),
+                        AstKind::ExportDeclaration(_)
+                            | AstKind::ExportNamedDeclaration(_)
+                            | AstKind::ExportDefaultDeclaration(_)
+                            | AstKind::TSModuleBlock(_)
+                    )
+                    || is_name_exported(semantic, d.id.name.as_str());
+                if !exported {
+                    local_private_types.insert(d.id.name.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    for node in semantic.nodes().iter() {
+        let sp = node.kind().span();
+        if sp.start < span.start || sp.end > span.end {
+            continue;
+        }
+        match node.kind() {
+            AstKind::TSIndexedAccessType(_) | AstKind::TSQualifiedName(_) => return true,
+            AstKind::TSTypeReference(r) if r.span != span => {
+                if let TSTypeName::IdentifierReference(id) = &r.type_name {
+                    let name = id.name.as_str();
+                    if !BUILTIN_UTILITIES.contains(&name) && !local_private_types.contains(name) {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn comment_deletion_bounds(semantic: Option<&Semantic<'_>>, text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    // Expand JSX `{/* @ts-ignore */}` to delete the enclosing empty `JSXExpressionContainer` `{ ... }` cleanly.
+    if let Some(sem) = semantic {
+        for node in sem.nodes().iter() {
+            let AstKind::JSXExpressionContainer(container) = node.kind() else { continue };
+            if matches!(container.expression, oxc_ast::ast::JSXExpression::EmptyExpression(_))
+                && (container.span.start as usize) <= start
+                && end <= (container.span.end as usize)
+            {
+                start = container.span.start as usize;
+                end = container.span.end as usize;
+                break;
+            }
+        }
+    }
     let ls = line_start(text, start);
     let prefix_blank = text[ls..start].bytes().all(|b| b == b' ' || b == b'\t');
     let mut del_end = end.min(text.len());

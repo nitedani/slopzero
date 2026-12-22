@@ -215,9 +215,9 @@ mod tests {
 
     #[test]
     fn catalogs_cover_all_s1_s2_and_mined_rules() {
-        assert!(S1_RULES.len() >= 78, "expected >=78 S1 rules, got {}", S1_RULES.len());
-        assert_eq!(S2_RULES.len(), 16, "expected 16 S2 rules");
-        assert_eq!(MINED_CANDIDATES.len(), 7, "expected 7 mined candidates");
+        assert!(S1_RULES.len() >= 60, "expected >=60 S1 rules, got {}", S1_RULES.len());
+        assert_eq!(S2_RULES.len(), 15, "expected 15 S2 rules");
+        assert_eq!(MINED_CANDIDATES.len(), 4, "expected 4 mined candidates");
     }
 
     #[test]
@@ -256,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_local_deletes_unused_binding_and_drops_import_alias() {
+    fn prune_local_deletes_unused_binding_and_keeps_import_alias() {
         let lib = "export const helper = (x: number) => x + 1;\n";
         let src = "import { helper as h } from './lib';\nexport function run(n: number) {\n  const dead = 42;\n  return h(n);\n}\n";
         let (_, reported, moves) = run_seeds(&[("src/lib.ts", lib), ("src/a.ts", src)]);
@@ -266,11 +266,10 @@ mod tests {
         let after_unused = apply_move(src, unused_mv);
         assert!(!after_unused.contains("dead"), "{after_unused}");
 
-        let alias_mv = moves.iter().find(|m| reported[m.aims[0]].finding.rule.name() == "import-alias").expect("import-alias move");
-        assert_eq!(alias_mv.kind, MoveKind::PruneLocal);
-        let after_alias = apply_move(src, alias_mv);
-        assert!(after_alias.contains("import { helper } from './lib';"), "{after_alias}");
-        assert!(after_alias.contains("return helper(n);"), "{after_alias}");
+        assert!(
+            moves.iter().all(|m| reported[m.aims[0]].finding.rule.name() != "import-alias"),
+            "drop-import-alias strategy should be removed"
+        );
     }
 
     #[test]
@@ -307,15 +306,9 @@ export function devDiag(ok: boolean) {
         };
         let cands = expr_prune::synthesize_mined_for_file(&cx, &ctx);
         let strategies: Vec<&str> = cands.iter().map(|c| c.strategy).collect();
-        for expected in [
-            "n02-node-engine-unsupported-api",
-            "n07-spread-concat-then-filter",
-            "n10-windows-posix-path",
-            "n12-branch-cse",
-            "n13-date-utc-two-digit-year-guard",
-            "n16-opt-chain-after-assert",
-            "n18-dev-only-guard",
-        ] {
+        for expected in
+            ["n02-node-engine-unsupported-api", "n10-windows-posix-path", "n13-date-utc-two-digit-year-guard", "n16-opt-chain-after-assert"]
+        {
             assert!(strategies.contains(&expected), "missing {expected} in {strategies:?}");
         }
     }

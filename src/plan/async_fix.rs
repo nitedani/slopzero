@@ -164,13 +164,6 @@ impl Generator for RepairAsync {
                         }
                     }
                 }
-                "await-inside-promise-combinator" => {
-                    for cand in async_ops::fix_await_inside_promise_combinator(&fcx, span) {
-                        if let Some(mv) = semantic_move(program, MoveKind::RepairAsync, vec![aim], cand) {
-                            moves.push(mv);
-                        }
-                    }
-                }
                 "delayed-rejection" => {
                     let conflicts = sequential_conflicts(program, file, rep.finding.span);
                     for cand in async_ops::fix_delayed_rejection(&fcx, span, &conflicts) {
@@ -209,13 +202,6 @@ impl Generator for RepairAsync {
                 }
                 "promise-executor-return" => {
                     for cand in async_ops::fix_promise_executor_return(&fcx, span) {
-                        if let Some(mv) = semantic_move(program, MoveKind::RepairAsync, vec![aim], cand) {
-                            moves.push(mv);
-                        }
-                    }
-                }
-                "promise-finally-return-value" => {
-                    for cand in async_ops::fix_promise_finally_return_value(&fcx, span) {
                         if let Some(mv) = semantic_move(program, MoveKind::RepairAsync, vec![aim], cand) {
                             moves.push(mv);
                         }
@@ -327,7 +313,8 @@ fn build_syncify_graph<'a>(
         let fi = intent.function(fn_id);
         let key = (file, func.span.start, func.span.end);
         let public_api = !fi.closed && is_public_api_fn(program, intent, file, func);
-        targets.insert(key, SyncifyTarget { closed: fi.closed, is_public_api: public_api });
+        let can_throw = fi.can_throw || program.summaries.get(fn_id).is_some_and(|s| s.throws.may());
+        targets.insert(key, SyncifyTarget { closed: fi.closed, is_public_api: public_api, can_throw });
 
         if let Some(callers) = program.demand.callers.get(fn_id) {
             for &(caller_id, call_idx) in callers {
