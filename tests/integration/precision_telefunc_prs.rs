@@ -67,6 +67,90 @@ export function take(owner: Owner) {
     );
 }
 
+#[test]
+fn unrelated_callee_check_loss_does_not_cancel_moved_helper_check() {
+    let routing_base = "import { assert } from './assert'
+function shardName(ordinal: number) {
+  assert(ordinal >= 0, 'non-negative')
+  return `shard-${ordinal}`
+}
+export function route(ordinal: number) {
+  return shardName(ordinal)
+}
+";
+    let routing_head = "export function route(ordinal: number) {
+  return `shard-${ordinal}`
+}
+";
+    let serve_base = "import { assert } from './assert'
+import { route } from './routing'
+
+function getBinding(env: Record<string, string | undefined>) {
+  return env.BINDING
+}
+
+export function serve(env: Record<string, string | undefined>, ordinal: number) {
+  const binding = getBinding(env)
+  assert(binding, 'missing binding')
+  const kv = env.KV
+  assert(kv, 'missing kv')
+  return `${binding}:${kv}:${route(ordinal)}`
+}
+";
+    let serve_head = "import { assert } from './assert'
+import { route } from './routing'
+
+function requireBinding(env: Record<string, string | undefined>) {
+  const binding = env.BINDING
+  assert(binding, 'missing binding')
+  return binding
+}
+
+export function serve(env: Record<string, string | undefined>, ordinal: number) {
+  const binding = requireBinding(env)
+  return `${binding}:${route(ordinal)}`
+}
+";
+    let base = [("src/assert.ts", ASSERT), ("src/routing.ts", routing_base), ("src/serve.ts", serve_base)];
+    let head = [("src/routing.ts", routing_head), ("src/serve.ts", serve_head)];
+    let messages = delta(&base, &head, "deleted-invariant");
+    assert!(
+        !messages.iter().any(|m| m.contains("`serve`")),
+        "serve moved its binding check into requireBinding and dropped kv completely; got {messages:?}"
+    );
+    // Soundness probe: renaming an existing 1-check helper while deleting serve's own check still fires.
+    let serve_rename_base = "import { assert } from './assert'
+function oldHelper(v: string | undefined) {
+  assert(v, 'old')
+  return v
+}
+export function serve(env: Record<string, string | undefined>) {
+  const binding = env.BINDING
+  assert(binding, 'missing binding')
+  return `${binding}:${oldHelper(env.OTHER)}`
+}
+";
+    let serve_rename_head = "import { assert } from './assert'
+function newHelper(v: string | undefined) {
+  assert(v, 'new')
+  return v
+}
+export function serve(env: Record<string, string | undefined>) {
+  const binding = env.BINDING
+  return `${binding}:${newHelper(env.OTHER)}`
+}
+";
+    assert_eq!(
+        delta(
+            &[("src/assert.ts", ASSERT), ("src/serve.ts", serve_rename_base)],
+            &[("src/serve.ts", serve_rename_head)],
+            "deleted-invariant"
+        ),
+        ["`serve` lost 1 check(s) with nothing in their place: assert"],
+        "renaming an existing checked helper must not excuse a dropped check in the caller"
+    );
+}
+
 const VERIFY: &str = "import { assert } from './assert'
 
 export function verify(args: unknown, count: number) {

@@ -42,17 +42,13 @@ struct Checks<'p> {
     own_throws: usize,
     /// Every check it runs, those of the functions of its package it calls included, however deep.
     all: Vec<&'p AssertCall>,
-    throws: usize,
+    /// Direct same-package callees of the function and its inline callbacks (excluding itself).
+    direct: BTreeSet<FunctionId>,
 }
 
 impl Checks<'_> {
     fn own_count(&self) -> usize {
         self.own.len() + self.own_throws
-    }
-
-    /// The checks it reaches through the functions it calls.
-    fn called(&self) -> usize {
-        self.all.len() + self.throws - self.own_count()
     }
 }
 
@@ -63,9 +59,10 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
             continue;
         }
         let (now, then) = (checks(head, id), checks(base, base_id));
-        // Checks the function now reaches through its calls stand in for its own; checks a callee
-        // lost are that callee's to report.
-        let loss = then.own_count().saturating_sub(now.own_count() + now.called().saturating_sub(then.called()));
+        // Checks the function now reaches through its calls stand in for its own; checks an
+        // unrelated existing callee lost are that callee's to report and never cancel a gain.
+        let gain = callee_gain(places, id, base_id, &now.direct, &then.direct);
+        let loss = then.own_count().saturating_sub(now.own_count() + gain);
         if loss == 0 {
             continue;
         }
@@ -112,8 +109,7 @@ fn report((path, base_path): (&RepoPath, &RepoPath), function: &Function, remove
 
 /// The checks `id` runs: its own, its callbacks', and those of every function of its package it reaches.
 fn checks(program: &Program, id: FunctionId) -> Checks<'_> {
-    let package = |f: FunctionId| program.workspace.package_of(program.function_path(f)).map(|p| p.dir.as_str());
-    let home = package(id);
+    let home = package_of(program, id);
     let mut out = Checks::default();
     let mut counted = BTreeSet::new();
     let mut seen = BTreeSet::from([id]);
@@ -126,15 +122,112 @@ fn checks(program: &Program, id: FunctionId) -> Checks<'_> {
                 out.own_throws += function.throws as usize;
             }
             out.all.extend(&function.invariants);
-            out.throws += function.throws as usize;
-            for target in program.calls.targets[*inner].iter().flatten() {
-                if package(*target) == home && seen.insert(*target) {
-                    stack.push(*target);
+            for &target in program.calls.targets[*inner].iter().flatten() {
+                if package_of(program, target) == home {
+                    if next == id && target != id {
+                        out.direct.insert(target);
+                    }
+                    if seen.insert(target) {
+                        stack.push(target);
+                    }
                 }
             }
         }
     }
     out
+}
+
+fn package_of(program: &Program, id: FunctionId) -> Option<&str> {
+    program.workspace.package_of(program.function_path(id)).map(|p| p.dir.as_str())
+}
+
+/// Own check + throw count of `id` and its inline callbacks.
+fn own_count(program: &Program, id: FunctionId) -> usize {
+    program.calls.inner[id]
+        .iter()
+        .map(|inner| {
+            let f = program.function(*inner);
+            f.invariants.len() + f.throws as usize
+        })
+        .sum()
+}
+
+/// Same-package functions reachable from `roots`, excluding `skip` (e.g., the caller itself).
+fn reachable(program: &Program, roots: impl IntoIterator<Item = FunctionId>, home: Option<&str>, skip: FunctionId) -> BTreeSet<FunctionId> {
+    let mut seen = BTreeSet::new();
+    let mut stack = Vec::new();
+    for root in roots {
+        if root != skip && package_of(program, root) == home && seen.insert(root) {
+            stack.push(root);
+        }
+    }
+    while let Some(next) = stack.pop() {
+        for inner in &program.calls.inner[next] {
+            for &target in program.calls.targets[*inner].iter().flatten() {
+                if target != skip && package_of(program, target) == home && seen.insert(target) {
+                    stack.push(target);
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Net new checks `id` gained through its calls without letting an unrelated kept callee's loss
+/// cancel checks moved into another callee.
+fn callee_gain(
+    places: &Correspondence,
+    id: FunctionId,
+    base_id: FunctionId,
+    direct_now: &BTreeSet<FunctionId>,
+    direct_then: &BTreeSet<FunctionId>,
+) -> usize {
+    let (head, base) = (places.after(), places.before());
+    let (home_now, home_base) = (package_of(head, id), package_of(base, base_id));
+    let mut kept = Vec::new();
+    let mut added = Vec::new();
+    let mut matched_then = BTreeSet::new();
+    for &c in direct_now {
+        if let Some(origin) = places.origin(c).filter(|o| direct_then.contains(o)) {
+            kept.push((c, origin));
+            matched_then.insert(origin);
+        } else {
+            added.push(c);
+        }
+    }
+    let dropped: Vec<FunctionId> = direct_then.iter().copied().filter(|c| !matched_then.contains(c)).collect();
+
+    let mut kept_now_union = BTreeSet::new();
+    let mut kept_base_union = BTreeSet::new();
+    let mut kept_raw_gain = 0usize;
+    for &(now_c, base_c) in &kept {
+        let now_sub = reachable(head, [now_c], home_now, id);
+        let base_sub = reachable(base, [base_c], home_base, base_id);
+        let now_sum: usize = now_sub.iter().map(|&f| own_count(head, f)).sum();
+        let base_sum: usize = base_sub.iter().map(|&f| own_count(base, f)).sum();
+        kept_raw_gain += now_sum.saturating_sub(base_sum);
+        kept_now_union.extend(now_sub);
+        kept_base_union.extend(base_sub);
+    }
+    // Cap kept-callee gains by deduplicated positive per-node check increases across the union.
+    let kept_node_cap: usize = kept_now_union
+        .iter()
+        .map(|&f| {
+            let now_own = own_count(head, f);
+            match places.origin(f).filter(|o| kept_base_union.contains(o)) {
+                Some(o) => now_own.saturating_sub(own_count(base, o)),
+                None => now_own,
+            }
+        })
+        .sum();
+    let kept_gain = kept_raw_gain.min(kept_node_cap);
+
+    let added_nodes: usize =
+        reachable(head, added, home_now, id).into_iter().filter(|f| !kept_now_union.contains(f)).map(|f| own_count(head, f)).sum();
+    let dropped_nodes: usize =
+        reachable(base, dropped, home_base, base_id).into_iter().filter(|f| !kept_base_union.contains(f)).map(|f| own_count(base, f)).sum();
+
+    kept_gain + added_nodes.saturating_sub(dropped_nodes)
 }
 
 /// The parameters whose declared type now rules out values the base type let through.
