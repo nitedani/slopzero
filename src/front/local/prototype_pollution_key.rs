@@ -42,7 +42,7 @@ pub(crate) fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if is_primitive_literal(&a.right) {
             continue;
         }
-        let (Some(key), Some(target)) = (symbol_of(&m.expression), root(&m.object).and_then(&symbol_of)) else { continue };
+        let (Some(key), Some(target)) = (symbol_of(&m.expression), root(&m.object).and_then(symbol_of)) else { continue };
         let (loop_span, source, from_untrusted_foreach) = if let Some((span, src)) = key_loop(cx, key) {
             (span, src, false)
         } else if let Some((span, src, untrusted)) = foreach_key_loop(cx, key) {

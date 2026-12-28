@@ -2479,7 +2479,7 @@ impl<'a> GraphOverlay<'a> {
             if deleted.contains(&id) || affected_files.contains(&id) {
                 continue;
             }
-            let res = updated_resolutions.get(&id).map_or_else(|| base_res.as_slice(), Vec::as_slice);
+            let res = updated_resolutions.get(&id).map_or(base_res.as_slice(), Vec::as_slice);
             if res.iter().any(|r| matches!(r, Resolution::File(p) if path_to_id.get(p).is_some_and(|&to| dirty_new[to]))) {
                 affected_files.insert(id);
             }

@@ -71,23 +71,23 @@ fn preexisting_companion_refuses_without_writing_first_file() {
 
 #[cfg(unix)]
 #[test]
-fn failed_second_write_rolls_back_and_allows_retry() {
+fn failed_write_rolls_back_and_allows_retry() {
     let td = repo(&[("a.ts", "")]);
     let root = td.path();
     let bin = std::env::var("CARGO_BIN_EXE_slopzero")
         .unwrap_or_else(|_| std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("slopzero").display().to_string());
-    // Cap file size at 512 bytes (1 block) with SIGXFSZ ignored so write() returns EFBIG on the >512-byte companion.
+    // Cap file size at 0 with SIGXFSZ ignored so write() returns EFBIG on a file already created.
     let status = std::process::Command::new("sh")
         .arg("-c")
-        .arg("trap '' XFSZ && ulimit -f 1 && exec \"$1\" --init-github")
+        .arg("trap '' XFSZ && ulimit -f 0 && exec \"$1\" --init-github")
         .arg("sh")
         .arg(&bin)
         .current_dir(root)
         .output()
         .unwrap();
     assert_eq!(status.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&status.stderr));
-    assert!(!root.join(WORKFLOW).exists(), "first workflow must not be left behind on failure");
-    assert!(!root.join(COMMENT_WORKFLOW).exists(), "partial companion must not be left behind on failure");
+    assert!(!root.join(WORKFLOW).exists(), "workflow must not be left behind on failure");
+    assert!(!root.join(COMMENT_WORKFLOW).exists(), "companion must not be left behind on failure");
     let entries: Vec<_> = fs::read_dir(root.join(".github/workflows")).unwrap().collect();
     assert!(entries.is_empty(), "temp files must be cleaned up on failure");
     let retry = slopzero(root, &["--init-github"]);
