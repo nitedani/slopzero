@@ -265,3 +265,24 @@ fn rebuild_matches_build_with_installed_node_modules() {
     fs::write(lib.join("index.js"), "exports.assign = function (target, value) { return target.value + value }\n").unwrap();
     assert_rebuild_equals_build(&after_add, &add_file, &[]);
 }
+
+#[test]
+fn rebuild_reads_a_callee_only_the_type_checker_resolves_as_build_does() {
+    let clock = ("src/clock.ts", "export function clock(): number { return 1 }\n");
+    let base_snap = Snapshot::from_texts(&[
+        PKG,
+        TSCONFIG,
+        clock,
+        (
+            "src/sequence.ts",
+            "export class Sequence {\n  last = 0\n  next(at: number) { return this.take(at) }\n  take(at: number) { this.last = at; return this.last }\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { clock } from './clock'\nimport type { Sequence } from './sequence'\ntype Tx = { sequence: Sequence }\nexport function store({ sequence }: Tx) { return sequence.next(clock()) }\n",
+        ),
+    ]);
+    let (base, _) = program::build(&base_snap, &policy(&base_snap)).unwrap();
+    let edited = apply(&base_snap, &[("src/clock.ts", "export function clock(): number { return Date.now() }\n")], &[]);
+    assert_rebuild_equals_build(&base, &edited, &["src/clock.ts"]);
+}

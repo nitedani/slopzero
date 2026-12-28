@@ -113,10 +113,21 @@ pub fn update(
     solve(program, &edges, components, summaries, |id| dirty.contains(&graph.functions[id].0))
 }
 
+/// Which summary of a callee a component reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// Reused from the previous program.
+    Reused,
+    /// Solved before the component.
+    Solved,
+    /// Not solved before the component in a cold build, so an incremental one must not see its reused summary.
+    Unseen,
+}
+
 #[derive(Default)]
 struct Component {
     members: Vec<FunctionId>,
-    inputs: Vec<(FunctionId, bool)>,
+    inputs: Vec<(FunctionId, Input)>,
     dirty: bool,
     callers: Vec<usize>,
     remaining: AtomicUsize,
@@ -197,12 +208,16 @@ fn solve(
             if owner[id] == Some(c) {
                 continue;
             }
-            let dependency = owner[id].filter(|&d| tasks[d].dirty && order[d] < order[c]);
-            if let Some(callee) = dependency {
-                tasks[callee].callers.push(c);
-                remaining += 1;
-            }
-            tasks[c].inputs.push((id, dependency.is_some()));
+            let input = match owner[id] {
+                Some(callee) if order[callee] >= order[c] => Input::Unseen,
+                Some(callee) if tasks[callee].dirty => {
+                    tasks[callee].callers.push(c);
+                    remaining += 1;
+                    Input::Solved
+                }
+                _ => Input::Reused,
+            };
+            tasks[c].inputs.push((id, input));
         }
         if remaining == 0 {
             ready.push(c);
@@ -237,7 +252,7 @@ impl Solver<'_> {
     fn run<'s>(&'s self, scope: &rayon::Scope<'s>, c: usize) {
         let task = &self.tasks[c];
         let id = task.members[0];
-        if !task.recursive && !task.inputs.iter().any(|&(_, updated)| updated) {
+        if !task.recursive && task.inputs.iter().all(|&(_, input)| input == Input::Reused) {
             self.publish(id, summarize(self.program, self.initial, id, self.named[id]));
         } else {
             // The interpreter indexes a dense slice by function ID. Reuse its storage on this worker.
@@ -246,9 +261,12 @@ impl Solver<'_> {
             if local.len() <= last {
                 local.resize_with(last + 1, Summary::default);
             }
-            for &(input, updated) in &task.inputs {
-                let value = if updated { self.done[input].get().expect("callee finished") } else { &self.initial[input] };
-                local[input].clone_from(value);
+            for &(id, input) in &task.inputs {
+                match input {
+                    Input::Reused => local[id].clone_from(&self.initial[id]),
+                    Input::Solved => local[id].clone_from(self.done[id].get().expect("callee finished")),
+                    Input::Unseen => local[id] = Summary::default(),
+                }
             }
             if task.recursive {
                 for &member in &task.members {
