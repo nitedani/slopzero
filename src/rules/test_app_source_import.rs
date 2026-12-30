@@ -30,7 +30,8 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         let own = program.workspace.package_of(&facts.path).map(|p| p.dir.as_str());
         for (import, resolution) in facts.imports.iter().zip(resolutions) {
             let Resolution::File(target) = resolution else { continue };
-            if !import.specifier.starts_with('.') {
+            // `../../packages/lib/dist/x.js` runs against what users install.
+            if !import.specifier.starts_with('.') || import.specifier.split('/').any(|dir| matches!(dir, "dist" | "build" | "out")) {
                 continue;
             }
             let Some(package) = program.workspace.package_of(target) else { continue };

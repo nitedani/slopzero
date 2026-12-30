@@ -542,6 +542,17 @@ impl Walk for Handles {
     }
 
     fn narrow(&self, cx: &Cx, on: Local, test: &Test, holds: bool, state: &mut Held) {
+        // `this.run === run`: the object that has the handle now is the one to release it.
+        if let Test::Eq { other, .. } = *test
+            && holds
+        {
+            for (kept, handle) in [(on, other), (other, on)] {
+                if matches!(def_op(cx, kept), Some(Op::Load { .. } | Op::LoadOuter { .. })) {
+                    Self::escape(state, handle);
+                }
+            }
+            return;
+        }
         // Where the value is falsy or nullish, the acquire gave nothing to release.
         let absent = match test {
             Test::Truthy => !holds,
@@ -708,8 +719,8 @@ pub fn resource_leaks(program: &Program) -> Vec<FlowFinding> {
             let acquire = handles.acquires[*h];
             let to = cx.body.ops[acquire as usize].defines().expect("an acquire defines its handle");
             let held = quoted(name(&cx, to), "the handle");
-            let call = acquire_call(&cx, acquire).and_then(|c| maker(&cx, c)).unwrap_or("the call");
-            let message = format!("{held} from `{call}()` is released on the normal path but not when {}", edge.cause(&cx));
+            let from = acquire_call(&cx, acquire).and_then(|c| maker(&cx, c)).map_or_else(String::new, |call| format!(" from `{call}()`"));
+            let message = format!("{held}{from} is released on the normal path but not when {}", edge.cause(&cx));
             let mut steps =
                 vec![step(&cx, cx.body.spans[acquire as usize], format!("acquires {held}")), step(&cx, edge.span(&cx), edge.note(&cx))];
             match leave {
@@ -978,8 +989,10 @@ pub fn dropped_disposers(program: &Program) -> Vec<FlowFinding> {
     let mut out = Vec::new();
     for cx in functions(program) {
         for at in 0..cx.body.ops.len() as u32 {
-            let Op::Call { to, args, .. } = &cx.body.ops[at as usize] else { continue };
-            if cx.reads[*to as usize] != 0 {
+            let Op::Call { to, args, this, .. } = &cx.body.ops[at as usize] else { continue };
+            // What a constructor registers with the object it makes is gone with it.
+            let with_itself = cx.function.name.as_deref() == Some("constructor") && this.is_some_and(|t| root(&cx, t) == cx.body.this());
+            if cx.reads[*to as usize] != 0 || with_itself {
                 continue;
             }
             let Some(callee) = observe::function_id(&cx, at) else { continue };

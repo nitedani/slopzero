@@ -75,6 +75,7 @@ mod plan_stable_sort;
 mod plan_states;
 mod polish_perf;
 mod precision_telefunc_prs;
+mod precision_telefunc_triage;
 mod precision_w30;
 mod promise_evidence;
 mod proof_captured_constant;

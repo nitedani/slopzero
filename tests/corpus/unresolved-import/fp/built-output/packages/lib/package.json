@@ -1,0 +1,7 @@
+{
+  "name": "lib",
+  "version": "1.0.0",
+  "scripts": { "build": "tsc && node copy.js" },
+  "exports": "./dist/index.js",
+  "imports": { "#parser": { "types": "./src/parser.ts", "worker": "./dist/parser.worker.js", "default": "./dist/parser.js" } }
+}

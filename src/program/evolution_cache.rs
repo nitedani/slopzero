@@ -75,6 +75,7 @@ impl FnIdent {
             span: Span::default(),
             content: self.content,
             class: None,
+            on_class: false,
             parent: None,
             inline: false,
             top_level: false,

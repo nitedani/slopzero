@@ -1099,7 +1099,10 @@ fn filter_tsrs_with_checker(context: &mut RuleContext, visited: P<Node>, start: 
                 "no-unnecessary-boolean-literal-compare" => uncertain_boolean(project, checker, visited),
                 "prefer-nullish-coalescing" => inside_runtime_assert(checker, node()) || requires_boolean(checker, node()),
                 "prefer-optional-chain" => {
-                    requires_boolean(checker, node()) || inside_runtime_assert(checker, node()) || explicit_guard(node())
+                    requires_boolean(checker, node())
+                        || inside_runtime_assert(checker, node())
+                        || explicit_guard(node())
+                        || chain_answers_otherwise(node())
                 }
                 "no-unnecessary-type-assertion" => needed_assertion(project, checker, visited),
                 "unbound-method" => receiver_independent(project, checker, node(), checks),
@@ -1703,8 +1706,56 @@ fn body_throws_to_promise(node: P<Node>) -> bool {
     }
 }
 
+/// Classes whose public methods other code calls over RPC, where every call is a promise.
+const RPC_CLASSES: &[&str] = &["DurableObject", "WorkerEntrypoint", "WorkflowEntrypoint", "RpcTarget"];
+
+/// A public method of a class that extends one of `RPC_CLASSES`.
+fn called_over_rpc(function: P<Node>) -> bool {
+    let private = function.modifier_nodes().iter().any(|m| matches!(m.kind(), Kind::PrivateKeyword | Kind::ProtectedKeyword));
+    !private
+        && function.kind() == Kind::MethodDeclaration
+        && function.parent().filter(|&c| tsrs_ast::is_class_like(c)).and_then(heritage).is_some_and(|clauses| {
+            clauses.nodes().iter().flat_map(|clause| clause.as_heritage_clause().types().nodes()).any(|arm| {
+                // What a class implements is a type and has no expression.
+                (arm.kind() == Kind::ExpressionWithTypeArguments).then(|| arm.expression()).flatten().is_some_and(|base| {
+                    let name = if tsrs_ast::is_property_access_expression(base) { base.name() } else { Some(base) };
+                    name.is_some_and(|n| tsrs_ast::is_identifier(n) && RPC_CLASSES.contains(&n.text()))
+                })
+            })
+        })
+}
+
+/// `Promise.allSettled(frames.map(async (frame) => receive(frame)))`: `async` turns what `receive` throws into a
+/// rejection of its own promise, which one throw in a plain callback would take from all the others.
+fn settles_each(function: P<Node>) -> bool {
+    let call_with =
+        |argument: P<Node>| non_paren_parent(argument).filter(|&p| tsrs_ast::is_call_expression(p) && p.arguments().contains(&argument));
+    let named = |call: P<Node>, names: &[&str]| {
+        call.expression()
+            .filter(|&c| tsrs_ast::is_property_access_expression(c))
+            .and_then(|c| c.name())
+            .is_some_and(|n| tsrs_ast::is_identifier(n) && names.contains(&n.text()))
+    };
+    call_with(function)
+        .filter(|&map| named(map, &["map", "from"]))
+        .and_then(call_with)
+        .is_some_and(|combinator| named(combinator, &["allSettled", "all", "race", "any"]))
+}
+
+/// `async *pages(): AsyncGenerator<Page>`: callers iterate it with `for await`, whatever it waits for.
+fn declared_async_generator(function: P<Node>) -> bool {
+    function.type_node().is_some_and(|t| {
+        t.kind() == Kind::TypeReference
+            && Some(t.as_type_reference_node().type_name).is_some_and(|n| tsrs_ast::is_identifier(n) && n.text().starts_with("Async"))
+    })
+}
+
 fn async_contract(checker: &mut Checker, function: P<Node>) -> bool {
-    if function.body().is_some_and(body_throws_to_promise) {
+    if function.body().is_some_and(body_throws_to_promise)
+        || called_over_rpc(function)
+        || settles_each(function)
+        || declared_async_generator(function)
+    {
         return true;
     }
     if contextual_return_contracts(checker, function)
@@ -2390,6 +2441,47 @@ fn uncertain_boolean(project: &tsrs_compiler::Program, checker: &mut Checker, no
                 })))
 }
 
+/// `x === null || x.last === null`: where `x` is missing, `x?.last` is `undefined`, and the rest of the test
+/// no longer holds as the test of `x` did.
+fn chain_answers_otherwise(expr: P<Node>) -> bool {
+    let expr = tsrs_ast::skip_parentheses(expr);
+    if expr.kind() != Kind::BinaryExpression {
+        return false;
+    }
+    let b = expr.as_binary_expression();
+    let either = match b.operator_token.kind() {
+        Kind::BarBarToken => true,
+        Kind::AmpersandAmpersandToken => false,
+        _ => return false,
+    };
+    /// Whether the test holds for `undefined` in place of what it reads through the chain.
+    fn holds_for_undefined(test: P<Node>) -> Option<bool> {
+        let test = tsrs_ast::skip_parentheses(test);
+        match test.kind() {
+            Kind::PrefixUnaryExpression if test.as_prefix_unary_expression().operator == Kind::ExclamationToken => {
+                holds_for_undefined(test.as_prefix_unary_expression().operand).map(|holds| !holds)
+            }
+            Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::CallExpression => Some(false),
+            Kind::BinaryExpression => {
+                let b = test.as_binary_expression();
+                let nullish = |n: P<Node>| n.kind() == Kind::NullKeyword;
+                let undefined = |n: P<Node>| tsrs_ast::is_identifier(n) && n.text() == "undefined";
+                let right = tsrs_ast::skip_parentheses(b.right());
+                match b.operator_token.kind() {
+                    Kind::EqualsEqualsEqualsToken => Some(undefined(right)),
+                    Kind::EqualsEqualsToken => Some(undefined(right) || nullish(right)),
+                    Kind::ExclamationEqualsEqualsToken => Some(!undefined(right)),
+                    Kind::ExclamationEqualsToken => Some(!undefined(right) && !nullish(right)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    // In a longer chain only its last test is of the whole path.
+    holds_for_undefined(b.right()).is_some_and(|holds| holds != either)
+}
+
 fn explicit_guard(expr: P<Node>) -> bool {
     let expr = tsrs_ast::skip_parentheses(expr);
     if expr.kind() == Kind::PrefixUnaryExpression {
@@ -2638,9 +2730,27 @@ fn node_failure_arm(checker: &mut Checker, handler: P<Node>, callback: P<Node>, 
     })
 }
 
+/// Last words of a name for what a `catch` caught.
+const CAUGHT_NOUNS: &[&str] = &["error", "err", "reason", "cause", "failure", "exception"];
+
+/// `this.lastError` or `error`, declared `unknown`, as what a `catch` caught is: it passes on what failed.
+fn kept_error(checker: &mut Checker, value: P<Node>) -> bool {
+    let name = if tsrs_ast::is_access_expression(value) {
+        utils::get_static_member_access_value(checker, value)
+    } else {
+        tsrs_ast::is_identifier(value).then(|| value.text().to_string())
+    };
+    let Some(name) = name else { return false };
+    super::local::words(&name).last().is_some_and(|last| CAUGHT_NOUNS.contains(&last.as_str()))
+        && checker.get_type_at_location(value).flags().intersects(TypeFlags::Unknown)
+}
+
 fn rejects_caught(project: &tsrs_compiler::Program, checker: &mut Checker, call: P<Node>, bindings: &Bindings) -> bool {
     let Some(&arg) = call.arguments().first() else { return false };
     let mut value = tsrs_ast::skip_parentheses(arg);
+    if kept_error(checker, value) {
+        return true;
+    }
     let mut seen = std::collections::HashSet::new();
     while tsrs_ast::is_identifier(value) && seen.insert(value) {
         let Some(symbol) = checker.get_symbol_at_location_exported(value) else { return false };

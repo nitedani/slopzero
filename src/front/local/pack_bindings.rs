@@ -388,6 +388,12 @@ fn finish<'a>(cx: &Cx<'_, 'a>, seen: Seen<'a>, checked: bool, out: &mut Vec<Find
         }
     }
     for generator in seen.generators.into_iter().filter(|g| !seen.yields.contains(g)) {
+        // `async function* () { throw error }` is how a stream that fails is written.
+        if super::function_statements(&nodes.kind(generator))
+            .is_some_and(|body| matches!(body.last(), Some(oxc_ast::ast::Statement::ThrowStatement(_))))
+        {
+            continue;
+        }
         let name = cx.function_name(generator).map_or_else(String::new, |n| format!(" `{n}`"));
         let message = format!("the generator{name} never yields, so its iterator is done at once");
         out.push(cx.finding(&GENERATOR_WITHOUT_YIELD, generator, message));

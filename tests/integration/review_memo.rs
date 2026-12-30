@@ -434,3 +434,64 @@ fn diff_flags_regression_from_fixed_to_omitted_and_default_cli_roundtrips() {
 
     assert_default_cli_proof_rule_roundtrip(td.path(), "memo-cache-key-omission", Some("main..HEAD"));
 }
+
+/// A table of types that registers each one before it reads what the type is made of, with `body`
+/// between the lookup and the store.
+fn types_table(body: &str) -> String {
+    format!(
+        "type Type = {{ id: number }}
+type At = {{ path: string[]; allowed: boolean }}
+const MAX_LEVELS = 200
+
+export class Types {{
+  readonly types: {{ definition: unknown }}[] = []
+  private readonly places = new Map<number, number>()
+
+  constructor(private readonly read: (type: Type) => unknown) {{}}
+
+  add(type: Type, at: At): number {{
+    const known = this.places.get(type.id)
+    if (known !== undefined) return known
+{body}
+    this.places.set(type.id, place)
+    return place
+  }}
+}}
+"
+    )
+}
+
+/// The findings on `types_table(body)`.
+fn omissions(body: &str) -> Vec<Value> {
+    let td = repo(&[("src/types.ts", &types_table(body))]);
+    default_cli_proof_findings(td.path(), "memo-cache-key-omission", None).1
+}
+
+#[test]
+fn a_size_limit_before_the_store_is_no_omitted_input() {
+    let limited = "    if (at.path.length > MAX_LEVELS || this.types.length > 1000) return -1
+    const place = this.types.push({ definition: this.read(type) }) - 1";
+    assert_eq!(omissions(limited), Vec::<Value>::new());
+}
+
+#[test]
+fn an_input_that_changes_the_answer_or_who_may_have_it_is_still_omitted() {
+    for (body, why) in [
+        (
+            "    if (!at.allowed) return -1
+    const place = this.types.push({ definition: this.read(type) }) - 1",
+            "a hit answers a caller that isn't allowed",
+        ),
+        (
+            "    if (at.path.length > MAX_LEVELS) return -1
+    const place = this.types.push({ definition: this.read(type), path: at.path } as { definition: unknown }) - 1",
+            "the answer holds the path too",
+        ),
+        (
+            "    const place = at.path.length > MAX_LEVELS ? -1 : this.types.push({ definition: this.read(type) }) - 1",
+            "the answer of a call over the limit is stored for the others",
+        ),
+    ] {
+        assert_eq!(omissions(body).len(), 1, "{why}");
+    }
+}

@@ -13,7 +13,8 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
     // Per file, the id of its first function.
     let mut first = Vec::with_capacity(files.len());
     let mut exported: HashMap<(FileId, &str), usize> = HashMap::new();
-    let mut class_methods: HashMap<(FileId, &str, &str), usize> = HashMap::new();
+    // A class can have a `static` and an instance method of one name.
+    let mut class_methods: HashMap<(FileId, &str, &str, bool), usize> = HashMap::new();
     let mut inline_children: Vec<Vec<Vec<usize>>> = Vec::with_capacity(files.len());
     for (file, facts) in files.iter().enumerate() {
         first.push(graph.functions.len());
@@ -24,7 +25,7 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
                 exported.insert((file, name.as_str()), index);
             }
             if let (Some(class), Some(name)) = (function.class.as_deref(), function.name.as_deref()) {
-                class_methods.entry((file, class, name)).or_insert(index);
+                class_methods.entry((file, class, name, function.on_class)).or_insert(index);
             }
             if function.inline
                 && let Some(p) = function.parent
@@ -45,8 +46,8 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
                 return exported.get(&(declaring, name)).map(|index| id(declaring, *index));
             }
             Callee::This(method) => {
-                let class = ancestry(facts, caller).find_map(|f| facts.functions[f].class.as_deref())?;
-                class_methods.get(&(file, class, method.as_str())).copied()
+                let method_of = ancestry(facts, caller).map(|f| &facts.functions[f]).find(|f| f.class.is_some())?;
+                class_methods.get(&(file, method_of.class.as_deref()?, method.as_str(), method_of.on_class)).copied()
             }
             Callee::Method { class, name } => return method(files, linker, linker.type_decl(file, class)?, name).map(|(f, i)| id(f, i)),
             Callee::Unknown => None,
@@ -118,8 +119,10 @@ fn method(files: &[FileFacts], linker: &Linker, mut class: (FileId, usize), name
     while seen.insert(class) {
         let (file, index) = class;
         let decl = &files[file].types[index];
-        if let Some(index) =
-            files[file].functions.iter().position(|f| f.class.as_ref() == Some(&decl.name) && f.name.as_deref() == Some(name))
+        if let Some(index) = files[file]
+            .functions
+            .iter()
+            .position(|f| f.class.as_ref() == Some(&decl.name) && f.name.as_deref() == Some(name) && !f.on_class)
         {
             return Some((file, index));
         }

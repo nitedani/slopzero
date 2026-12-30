@@ -45,6 +45,7 @@ fn functions_inner(cx: &Cx, bindings: &ImportBindings, full: bool) -> Vec<Functi
     // lookups so far read.
     let mut guards: Vec<Vec<ValueKey>> = vec![Vec::new(); functions.len()];
     let parents: Vec<Option<usize>> = functions.iter().map(|f| f.parent).collect();
+    let mut last_steps: Vec<Option<NodeId>> = vec![None; functions.len()];
     for node in cx.nodes() {
         let Some(owner) = index.owner(node.id()) else { continue };
         let guarded = |target: Option<ValueKey>| {
@@ -81,6 +82,7 @@ fn functions_inner(cx: &Cx, bindings: &ImportBindings, full: bool) -> Vec<Functi
                 let callee = resolve.callee(&call.callee);
                 let args = call.arguments.iter().map(argument_name).collect();
                 let step = is_step(cx, node.id());
+                let alternative = step && last_steps[owner].replace(node.id()).is_some_and(|before| alternatives(cx, before, node.id()));
                 function.calls.push(Call {
                     callee,
                     name: name.to_string(),
@@ -89,6 +91,7 @@ fn functions_inner(cx: &Cx, bindings: &ImportBindings, full: bool) -> Vec<Functi
                     receiver,
                     memo_guarded,
                     step,
+                    alternative,
                     span,
                     shapes: args::shapes(cx, call),
                     spreads: args::spreads(call),
@@ -342,7 +345,34 @@ fn returns(statement: &Statement) -> bool {
     }
 }
 
-/// `expect(x)` in `expect(x).toBe(y)`: the head of an assertion chain, which the matcher counts for.
+/// Of two steps of one function, `before` runs only where `after` does not: they are on the two
+/// branches of an `if`, on two `case`s, or `before` is on a branch that returns.
+fn alternatives(cx: &Cx, before: NodeId, after: NodeId) -> bool {
+    let span = |id: NodeId| cx.semantic.nodes().kind(id).span();
+    let (first, second) = (span(before), span(after));
+    cx.ancestors(before).take_while(|(_, kind)| !local::is_function(kind)).any(|(_, kind)| match kind {
+        AstKind::IfStatement(s) => {
+            s.consequent.span().contains_inclusive(first)
+                && !s.consequent.span().contains_inclusive(second)
+                && (returns(&s.consequent) || s.alternate.as_ref().is_some_and(|other| other.span().contains_inclusive(second)))
+        }
+        AstKind::SwitchCase(case) => {
+            !case.span.contains_inclusive(second)
+                && !case.consequent.is_empty()
+                && case.consequent.last().is_some_and(|last| match last {
+                    Statement::BlockStatement(b) => b.body.last().is_some_and(exits_case),
+                    last => exits_case(last),
+                })
+        }
+        _ => false,
+    })
+}
+
+fn exits_case(statement: &Statement) -> bool {
+    matches!(statement, Statement::BreakStatement(_) | Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
+}
+
+/// `f()`, `await f()`, `const x = f()` or `return f()`: a call that is a statement of its own.
 fn is_step(cx: &Cx, call: NodeId) -> bool {
     let mut node = call;
     loop {
@@ -362,6 +392,7 @@ fn is_step(cx: &Cx, call: NodeId) -> bool {
     }
 }
 
+/// `expect(x)` in `expect(x).toBe(y)`: the head of an assertion chain, which the matcher counts for.
 fn is_chain_head(cx: &Cx, call: NodeId) -> bool {
     matches!(cx.parent(call).1, AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_))
 }
@@ -414,6 +445,11 @@ fn function(cx: &Cx, node: NodeId, full: bool) -> Function {
         span: cx.span(span.start, span.end),
         content: if full { fingerprint::content(cx.semantic, node) } else { 0 },
         class,
+        on_class: match cx.parent(node).1 {
+            AstKind::MethodDefinition(m) => m.r#static,
+            AstKind::PropertyDefinition(p) => p.r#static,
+            _ => false,
+        },
         parent: cx.index().owner(node),
         inline: matches!(cx.parent(node).1, AstKind::CallExpression(_) | AstKind::NewExpression(_)),
         top_level: symbol.is_some_and(|s| scoping.symbol_scope_id(s) == scoping.root_scope_id()),
@@ -696,8 +732,8 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
             AstKind::TSInterfaceDeclaration(d) => {
                 let extends = d.extends.iter().filter_map(|h| type_name_ref(cx, bindings, &h.type_name)).collect();
                 let signatures = d.body.body.iter().filter_map(|signature| match signature {
-                    TSSignature::TSPropertySignature(p) => Some((local::key_name(&p.key)?, None, p.span)),
-                    TSSignature::TSMethodSignature(m) => Some((local::key_name(&m.key)?, None, m.span)),
+                    TSSignature::TSPropertySignature(p) => Some((local::key_name(&p.key)?, None, false, p.span)),
+                    TSSignature::TSMethodSignature(m) => Some((local::key_name(&m.key)?, None, false, m.span)),
                     _ => None,
                 });
                 members = d.body.body.iter().filter_map(signature_name).map(String::from).collect();
@@ -713,15 +749,17 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
                     _ => None,
                 });
                 let parameters = parameters.flatten().filter_map(|p| match &p.pattern {
-                    BindingPattern::BindingIdentifier(id) if p.accessibility.is_some() => Some((id.name.as_str(), p.accessibility, p.span)),
+                    BindingPattern::BindingIdentifier(id) if p.accessibility.is_some() => {
+                        Some((id.name.as_str(), p.accessibility, false, p.span))
+                    }
                     _ => None,
                 });
                 let members = c.body.body.iter().filter_map(|element| match element {
                     ClassElement::MethodDefinition(m) if m.kind != MethodDefinitionKind::Constructor => {
-                        Some((local::key_name(&m.key)?, m.accessibility, m.span))
+                        Some((local::key_name(&m.key)?, m.accessibility, m.r#static, m.span))
                     }
-                    ClassElement::PropertyDefinition(p) => Some((local::key_name(&p.key)?, p.accessibility, p.span)),
-                    ClassElement::AccessorProperty(p) => Some((local::key_name(&p.key)?, p.accessibility, p.span)),
+                    ClassElement::PropertyDefinition(p) => Some((local::key_name(&p.key)?, p.accessibility, p.r#static, p.span)),
+                    ClassElement::AccessorProperty(p) => Some((local::key_name(&p.key)?, p.accessibility, p.r#static, p.span)),
                     _ => None,
                 });
                 let private = private_members(cx, members.chain(parameters));
@@ -748,9 +786,65 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
             members,
             fields,
             private_members,
+            slots: slots(node.kind()),
         });
     }
     out
+}
+
+/// The members of a type that hold a function for others to assign.
+fn slots(declaration: AstKind) -> Vec<String> {
+    fn calls(ty: &TSType) -> bool {
+        match ty {
+            TSType::TSFunctionType(_) => true,
+            TSType::TSParenthesizedType(p) => calls(&p.type_annotation),
+            TSType::TSUnionType(u) => {
+                u.types.iter().any(calls)
+                    && u.types.iter().all(|t| calls(t) || matches!(t, TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)))
+            }
+            _ => false,
+        }
+    }
+    let does_nothing = |value: &Expression| match value.get_inner_expression() {
+        Expression::ArrowFunctionExpression(f) => {
+            matches!(&f.body, oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) if b.statements.is_empty())
+        }
+        Expression::NullLiteral(_) => true,
+        value => value.is_undefined(),
+    };
+    let signature = |signature: &TSSignature| match signature {
+        TSSignature::TSPropertySignature(p)
+            if (p.optional || p.type_annotation.as_ref().is_some_and(|t| matches!(t.type_annotation, TSType::TSUnionType(_))))
+                && !p.readonly
+                && p.type_annotation.as_ref().is_some_and(|t| calls(&t.type_annotation)) =>
+        {
+            local::key_name(&p.key).map(String::from)
+        }
+        _ => None,
+    };
+    match declaration {
+        AstKind::TSInterfaceDeclaration(d) => d.body.body.iter().filter_map(signature).collect(),
+        AstKind::TSTypeAliasDeclaration(d) => match &d.type_annotation {
+            TSType::TSTypeLiteral(literal) => literal.members.iter().filter_map(signature).collect(),
+            _ => Vec::new(),
+        },
+        AstKind::Class(c) => {
+            let fields = c.body.body.iter().filter_map(|element| match element {
+                ClassElement::PropertyDefinition(p) if !p.readonly && !p.r#static => Some(p),
+                _ => None,
+            });
+            let typed = |t: &oxc_ast::ast::TSTypeAnnotation| calls(&t.type_annotation);
+            fields
+                .filter(|p| match &p.value {
+                    Some(value @ Expression::ArrowFunctionExpression(_)) => does_nothing(value),
+                    Some(value) => does_nothing(value) && p.type_annotation.as_deref().is_some_and(typed),
+                    None => p.type_annotation.as_deref().is_some_and(typed),
+                })
+                .filter_map(|p| local::key_name(&p.key).map(String::from))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn field(cx: &Cx, signature: &TSSignature) -> Option<Field> {
@@ -775,13 +869,13 @@ fn signature_name<'a>(signature: &TSSignature<'a>) -> Option<&'a str> {
 /// Names that start with `_` by a platform's or a tool's convention, not to mark them internal.
 const PUBLIC_UNDERSCORE_NAMES: &[&str] = &["_", "__proto__", "__typename", "__esModule", "__dirname", "__filename"];
 
-fn private_members<'n>(cx: &Cx, members: impl Iterator<Item = (&'n str, Option<TSAccessibility>, Span)>) -> Vec<Member> {
+fn private_members<'n>(cx: &Cx, members: impl Iterator<Item = (&'n str, Option<TSAccessibility>, bool, Span)>) -> Vec<Member> {
     members
-        .filter(|(name, accessibility, _)| {
+        .filter(|(name, accessibility, ..)| {
             matches!(accessibility, Some(TSAccessibility::Private | TSAccessibility::Protected))
                 || name.starts_with('_') && !PUBLIC_UNDERSCORE_NAMES.contains(name)
         })
-        .map(|(name, _, span)| Member { name: name.to_string(), span: cx.span(span.start, span.end) })
+        .map(|(name, _, on_class, span)| Member { name: name.to_string(), on_class, span: cx.span(span.start, span.end) })
         .collect()
 }
 
@@ -793,6 +887,7 @@ pub fn member_reads(cx: &Cx, bindings: &ImportBindings) -> Vec<MemberRead> {
         let AstKind::StaticMemberExpression(m) = node.kind() else { continue };
         let Expression::Identifier(object) = m.object.get_inner_expression() else { continue };
         let Some(receiver) = receiver_type(cx, bindings, object) else { continue };
+        let on_class = cx.index().symbol(object).is_some_and(|symbol| bindings.contains_key(&symbol));
         let class = cx.ancestors(node.id()).find_map(|(_, kind)| match kind {
             AstKind::Class(c) => Some(c.id.as_ref().map(|id| id.name.to_string())),
             _ => None,
@@ -800,6 +895,7 @@ pub fn member_reads(cx: &Cx, bindings: &ImportBindings) -> Vec<MemberRead> {
         out.push(MemberRead {
             receiver,
             name: m.property.name.to_string(),
+            on_class,
             class: class.flatten(),
             span: cx.span(m.span.start, m.span.end),
             anchor: fingerprint::anchor(cx.semantic, node.id()),

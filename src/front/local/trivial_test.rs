@@ -148,14 +148,23 @@ fn outer(cx: &Cx, id: &oxc_ast::ast::IdentifierReference, body: Span) -> bool {
     }
     match cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) {
         AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => true,
-        AstKind::VariableDeclarator(d) => d.init.as_ref().is_some_and(|init| {
-            matches!(
+        AstKind::VariableDeclarator(d) => match &d.init {
+            Some(init) => matches!(
                 init.get_inner_expression(),
                 Expression::CallExpression(_) | Expression::NewExpression(_) | Expression::AwaitExpression(_)
-            )
-        }),
+            ),
+            None => loops_over_shared(cx, scoping.symbol_declaration(symbol), body),
+        },
         _ => false,
     }
+}
+
+/// The value a loop outside the test takes from what the module built: `for (const entry of entries)`.
+fn loops_over_shared(cx: &Cx, declarator: NodeId, body: Span) -> bool {
+    cx.ancestors(declarator).take(2).any(|(_, kind)| match kind {
+        AstKind::ForOfStatement(f) => !within(f.span, body) && !matches!(f.right.get_inner_expression(), Expression::ArrayExpression(_)),
+        _ => false,
+    })
 }
 
 fn root_identifier<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b oxc_ast::ast::IdentifierReference<'a>> {

@@ -320,6 +320,10 @@ pub(crate) fn valid_arguments(cx: &Cx, at: u32, row: &Row, args: &[Arg]) -> bool
                 _ => false,
             }
         }
+        // `String(value)` runs the object's own `toString`, and an object without a prototype has none.
+        Of::Global if row.member == "String" => args.first().is_none_or(|a| {
+            matches!(def_op(cx, a.value), Some(Op::Const { .. } | Op::Concat { .. } | Op::Binary { .. } | Op::Unary { .. }))
+        }),
         Of::Method(TyTag::Array) if matches!(row.member, "reduce" | "reduceRight") => args.len() >= 2,
         Of::Method(TyTag::Array) if row.member == "with" => {
             let Some((receiver, _)) = method(cx, at) else { return false };

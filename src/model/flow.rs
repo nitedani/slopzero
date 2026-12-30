@@ -586,6 +586,8 @@ pub struct ParamFact {
 pub enum MutationKind {
     #[default]
     None,
+    /// The object changes itself, in a method of its class.
+    Own,
     /// `push`, `set`, `add`: grows what it was given.
     Appends,
     /// `sort`, `reverse`, `splice`, `shift`: changes the order or drops elements in place.
@@ -742,6 +744,8 @@ pub struct OuterFact {
     pub file: FileId,
     pub slot: Slot,
     pub access: Access,
+    /// The strongest change made to it; `None` when it is only read.
+    pub change: MutationKind,
     /// The write stores a value derived from this parameter.
     pub from_param: Option<usize>,
     pub tick: Tick,
@@ -829,8 +833,13 @@ impl Trace {
 
     pub fn attach(&self, finding: &mut Finding) {
         finding.trace.clone_from(&self.steps);
-        finding.evidence =
-            Evidence { input: self.input.clone(), reason: self.reason.clone(), changes: self.changes.clone(), safe: self.safe.clone() };
+        finding.evidence = Evidence {
+            input: self.input.clone(),
+            reason: self.reason.clone(),
+            changes: self.changes.clone(),
+            safe: self.safe.clone(),
+            ..Evidence::default()
+        };
     }
 }
 

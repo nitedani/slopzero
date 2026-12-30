@@ -27,7 +27,8 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
             continue;
         }
         for (old, param) in correspondence::params(before, function) {
-            if old.optional && !param.optional {
+            // A rest parameter that became an array is another way to pass the same values.
+            if old.optional && !old.rest && !param.optional {
                 let name = param.name.as_deref().unwrap_or("a parameter");
                 let message = format!("`{name}` of `{}` was optional and is required now", function.label());
                 let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, name, message);

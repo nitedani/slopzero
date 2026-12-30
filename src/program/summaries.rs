@@ -21,12 +21,7 @@ pub fn compute_reached(program: &Program, roots: &BTreeSet<FunctionId>) -> Vec<S
     if roots.is_empty() || total == 0 {
         return vec![Summary::default(); total];
     }
-    let mut first = vec![0usize; program.files.len()];
-    for (id, (file, index)) in graph.functions.iter().enumerate() {
-        if *index == 0 {
-            first[*file] = id;
-        }
-    }
+    let first = first_functions(program);
     let mut reached = BTreeSet::new();
     let mut stack: Vec<FunctionId> = roots.iter().copied().collect();
     let mut adj: BTreeMap<FunctionId, Vec<FunctionId>> = BTreeMap::new();
@@ -34,16 +29,7 @@ pub fn compute_reached(program: &Program, roots: &BTreeSet<FunctionId>) -> Vec<S
         if !reached.insert(id) {
             continue;
         }
-        let (file, index) = graph.functions[id];
-        let mut out: Vec<FunctionId> = graph.targets[id].iter().flatten().copied().collect();
-        if let Some(Some(body)) = program.files[file].flows.get(index) {
-            out.extend(body.ops.iter().filter_map(|op| match op {
-                Op::Closure { function, .. } => Some(first[file] + *function),
-                _ => None,
-            }));
-        }
-        out.sort_unstable();
-        out.dedup();
+        let out = callees(program, &first, id);
         for &target in &out {
             if !reached.contains(&target) {
                 stack.push(target);
@@ -113,21 +99,10 @@ pub fn update(
     solve(program, &edges, components, summaries, |id| dirty.contains(&graph.functions[id].0))
 }
 
-/// Which summary of a callee a component reads.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Input {
-    /// Reused from the previous program.
-    Reused,
-    /// Solved before the component.
-    Solved,
-    /// Not solved before the component in a cold build, so an incremental one must not see its reused summary.
-    Unseen,
-}
-
 #[derive(Default)]
 struct Component {
     members: Vec<FunctionId>,
-    inputs: Vec<(FunctionId, Input)>,
+    inputs: Vec<(FunctionId, bool)>,
     dirty: bool,
     callers: Vec<usize>,
     remaining: AtomicUsize,
@@ -164,43 +139,12 @@ fn solve(
             Component { members, recursive, dirty, ..Component::default() }
         })
         .collect();
-    // A type-checker target outside the call graph sees only summaries already visible at this depth.
-    let mut order = vec![(0, 0); tasks.len()];
-    for (c, task) in tasks.iter().enumerate() {
-        let depth = task
-            .members
-            .iter()
-            .flat_map(|&id| &edges[id])
-            .filter_map(|&id| owner[id])
-            .filter(|&callee| callee != c)
-            .map(|callee| order[callee].0 + 1)
-            .max()
-            .unwrap_or(0);
-        order[c] = (depth, if task.recursive { c + 1 } else { 0 });
-    }
     let mut ready = Vec::new();
     for c in 0..tasks.len() {
         if !tasks[c].dirty {
             continue;
         }
-        let mut inputs = Vec::new();
-        for &id in &tasks[c].members {
-            inputs.extend_from_slice(&edges[id]);
-            let (file, index) = program.calls.functions[id];
-            let facts = &program.files[file];
-            if !facts.oracle_types.is_empty()
-                && let Some(Some(body)) = facts.flows.get(index)
-            {
-                for (op, span) in body.ops.iter().zip(&body.spans) {
-                    if matches!(op, Op::Call { .. })
-                        && let Some(decl) = facts.oracle_types.get(&(span.start, span.end)).and_then(|answer| answer.callee)
-                        && let Some(target) = crate::front::oracle::implementation(program, decl)
-                    {
-                        inputs.push(target);
-                    }
-                }
-            }
-        }
+        let mut inputs: Vec<FunctionId> = tasks[c].members.iter().flat_map(|&id| &edges[id]).copied().collect();
         inputs.sort_unstable();
         inputs.dedup();
         let mut remaining = 0;
@@ -208,16 +152,12 @@ fn solve(
             if owner[id] == Some(c) {
                 continue;
             }
-            let input = match owner[id] {
-                Some(callee) if order[callee] >= order[c] => Input::Unseen,
-                Some(callee) if tasks[callee].dirty => {
-                    tasks[callee].callers.push(c);
-                    remaining += 1;
-                    Input::Solved
-                }
-                _ => Input::Reused,
-            };
-            tasks[c].inputs.push((id, input));
+            let dependency = owner[id].filter(|&d| tasks[d].dirty);
+            if let Some(callee) = dependency {
+                tasks[callee].callers.push(c);
+                remaining += 1;
+            }
+            tasks[c].inputs.push((id, dependency.is_some()));
         }
         if remaining == 0 {
             ready.push(c);
@@ -252,7 +192,7 @@ impl Solver<'_> {
     fn run<'s>(&'s self, scope: &rayon::Scope<'s>, c: usize) {
         let task = &self.tasks[c];
         let id = task.members[0];
-        if !task.recursive && task.inputs.iter().all(|&(_, input)| input == Input::Reused) {
+        if !task.recursive && !task.inputs.iter().any(|&(_, updated)| updated) {
             self.publish(id, summarize(self.program, self.initial, id, self.named[id]));
         } else {
             // The interpreter indexes a dense slice by function ID. Reuse its storage on this worker.
@@ -261,12 +201,9 @@ impl Solver<'_> {
             if local.len() <= last {
                 local.resize_with(last + 1, Summary::default);
             }
-            for &(id, input) in &task.inputs {
-                match input {
-                    Input::Reused => local[id].clone_from(&self.initial[id]),
-                    Input::Solved => local[id].clone_from(self.done[id].get().expect("callee finished")),
-                    Input::Unseen => local[id] = Summary::default(),
-                }
+            for &(input, updated) in &task.inputs {
+                let value = if updated { self.done[input].get().expect("callee finished") } else { &self.initial[input] };
+                local[input].clone_from(value);
             }
             if task.recursive {
                 for &member in &task.members {
@@ -511,28 +448,41 @@ pub fn resolve_pending(program: &Program, findings: &mut Vec<Finding>) {
 
 /// Per function, the functions its summary reads: its resolved calls and the closures it creates.
 fn edges(program: &Program) -> Vec<Vec<FunctionId>> {
-    let graph = &program.calls;
+    let first = first_functions(program);
+    (0..program.calls.functions.len()).map(|id| callees(program, &first, id)).collect()
+}
+
+/// The ID of each file's first function.
+fn first_functions(program: &Program) -> Vec<FunctionId> {
     let mut first = vec![0usize; program.files.len()];
-    for (id, (file, index)) in graph.functions.iter().enumerate() {
+    for (id, (file, index)) in program.calls.functions.iter().enumerate() {
         if *index == 0 {
             first[*file] = id;
         }
     }
-    (0..graph.functions.len())
-        .map(|id| {
-            let (file, index) = graph.functions[id];
-            let mut out: Vec<FunctionId> = graph.targets[id].iter().flatten().copied().collect();
-            if let Some(Some(body)) = program.files[file].flows.get(index) {
-                out.extend(body.ops.iter().filter_map(|op| match op {
-                    Op::Closure { function, .. } => Some(first[file] + *function),
-                    _ => None,
-                }));
+    first
+}
+
+/// Every function whose summary `interp::resolve` may read for `id`: the calls the linker resolved,
+/// the closures it creates, and the calls only the type checker resolved. One left out would be
+/// read before it is solved in a full build, and after it in a rebuild.
+fn callees(program: &Program, first: &[FunctionId], id: FunctionId) -> Vec<FunctionId> {
+    let (file, index) = program.calls.functions[id];
+    let facts = &program.files[file];
+    let mut out: Vec<FunctionId> = program.calls.targets[id].iter().flatten().copied().collect();
+    if let Some(Some(body)) = facts.flows.get(index) {
+        out.extend(body.ops.iter().zip(&body.spans).filter_map(|(op, span)| match op {
+            Op::Closure { function, .. } => Some(first[file] + *function),
+            Op::Call { .. } => {
+                let declaration = facts.oracle_types.get(&(span.start, span.end))?.callee?;
+                crate::front::oracle::implementation(program, declaration)
             }
-            out.sort_unstable();
-            out.dedup();
-            out
-        })
-        .collect()
+            _ => None,
+        }));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]

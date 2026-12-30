@@ -189,8 +189,11 @@ pub fn find(
         }
     }
     for (path, text) in snapshot.texts().filter(|(p, _)| p.file_name() == "index.html") {
-        for src in module_scripts(text) {
-            if let Some(script) = workspace::join(workspace::parent(path.as_str()), src.trim_start_matches('/')) {
+        let dir = workspace::parent(path.as_str());
+        for src in scripts(text) {
+            let file = src.trim_start_matches('/');
+            // A bundler serves what is in `public/` at the root.
+            for script in [workspace::join(dir, file), workspace::join(dir, &format!("public/{file}"))].into_iter().flatten() {
                 roots.add_path(&RepoPath::new(script));
             }
         }
@@ -255,14 +258,11 @@ fn package_glob(package: &Package, pattern: &str) -> Result<Glob, globset::Error
     GlobBuilder::new(&full).literal_separator(true).build()
 }
 
-/// The `src` of every `<script type="module">` in an HTML page.
-fn module_scripts(html: &str) -> Vec<&str> {
+/// The `src` of every `<script>` in an HTML page.
+fn scripts(html: &str) -> Vec<&str> {
     let mut sources = Vec::new();
     for tag in html.split("<script").skip(1) {
         let tag = tag.split_once('>').map_or(tag, |(attributes, _)| attributes);
-        if !tag.contains("module") {
-            continue;
-        }
         let Some(rest) = tag.split_once("src=").map(|(_, r)| r) else { continue };
         let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'');
         let value = match quote {

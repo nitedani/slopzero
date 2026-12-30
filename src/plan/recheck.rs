@@ -3489,7 +3489,7 @@ fn judge_against(
     policy: &Policy,
     changed: impl Fn(&crate::model::RepoPath) -> bool,
 ) -> (Vec<diff::Reported>, Vec<closure::Closure>) {
-    let priority = |f: &Finding| policy.priority(f.rule, &f.path, program.profile(&f.path));
+    let priority = |f: &Finding| policy.priority(f.rule, &f.path, program.profile(&f.path)).map(|priority| f.priority(priority));
     let make_reported = |finding: Finding, status: Status, base_measure: u32| diff::Reported {
         priority: priority(&finding).expect("the gate keeps only findings of active rules"),
         finding,

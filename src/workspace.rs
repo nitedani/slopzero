@@ -179,6 +179,7 @@ impl Workspace {
             FileKind::Declaration
         } else if TEST_INFIXES.iter().any(|i| name.contains(i))
             || TEST_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+            || is_type_test(path, text)
             || self.test_helpers.contains(path)
             || path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
         {
@@ -191,6 +192,14 @@ impl Workspace {
             FileKind::Source
         }
     }
+}
+
+/// A file that only the type checker runs: `live.typing.ts` or `types.test-d.ts`, with lines it expects to fail.
+pub fn is_type_test(path: &RepoPath, text: &str) -> bool {
+    const INFIXES: &[&str] = &[".typing.", ".test-d.", ".type-test."];
+    const DIRS: &[&str] = &["typing", "type-tests", "test-d"];
+    text.contains("@ts-expect-error")
+        && (INFIXES.iter().any(|i| path.file_name().contains(i)) || path.as_str().split('/').rev().skip(1).any(|dir| DIRS.contains(&dir)))
 }
 
 fn has_test_framework_import(text: &str) -> bool {

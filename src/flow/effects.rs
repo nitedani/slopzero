@@ -37,6 +37,15 @@ impl Params {
         single.into_iter().chain(many.into_iter().flatten())
     }
 
+    fn without(&self, argument: usize) -> Self {
+        let mut rest: BTreeSet<usize> = self.iter().filter(|i| *i != argument).collect();
+        match rest.len() {
+            0 => Self::None,
+            1 => Self::One(rest.pop_first().expect("one is left")),
+            _ => Self::Many(Arc::new(rest)),
+        }
+    }
+
     fn union(&self, other: &Self) -> Self {
         match (self, other) {
             (Self::None, x) | (x, Self::None) => x.clone(),
@@ -259,7 +268,7 @@ impl EffectsDomain {
             raise(&mut self.facts.this.mutates, mutation(if value.this { direct } else { vec!["*".to_string()] }));
         }
         match value.outer {
-            Outer::One(slot) => self.outer(cx, &slot.slot(), true, None, extra),
+            Outer::One(slot) => self.outer(cx, &slot.slot(), kind, None, extra),
             // Some outer state, not one slot: the write is real, which slot is not known.
             Outer::Many => self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT),
             Outer::None => {}
@@ -279,8 +288,9 @@ impl EffectsDomain {
         }
     }
 
-    /// An access to state outside the function; a write sets the bit callers clobber by.
-    fn outer(&mut self, cx: &Cx, slot: &Slot, write: bool, from: Option<&Value>, extra: Extra) {
+    /// An access to state outside the function; a change to it sets the bit callers clobber by.
+    fn outer(&mut self, cx: &Cx, slot: &Slot, change: MutationKind, from: Option<&Value>, extra: Extra) {
+        let write = change != MutationKind::None;
         if write {
             let bit = if matches!(slot, Slot::Global(_)) { Effects::WRITES_GLOBAL } else { Effects::WRITES_SLOT };
             self.facts.effects = self.facts.effects.with(bit);
@@ -291,12 +301,14 @@ impl EffectsDomain {
             file: cx.file,
             slot: slot.clone(),
             access: if write { Access::Write } else { Access::Read },
+            change,
             from_param,
             tick,
             restored: Restore::Never,
         });
         let both = (fact.access == Access::Write) != write || fact.access == Access::ReadWrite;
         fact.access = if both { Access::ReadWrite } else { fact.access };
+        fact.change = fact.change.max(change);
         fact.from_param = fact.from_param.or(from_param);
         if tick == Tick::AfterAwait {
             fact.tick = Tick::AfterAwait;
@@ -390,10 +402,10 @@ impl EffectsDomain {
                         has_captured = true;
                         let value = &state.locals[local as usize];
                         if attribute && write && !value.fresh && value.foreign() && !value.other && !rebinds(cx, id, local) {
-                            self.mutate(cx, state.extra, value, MutationKind::Writes, None, span);
+                            self.mutate(cx, state.extra, value, fact.change, None, span);
                         }
                     }
-                    _ if first_outer && fact.file == cx.file => self.outer(cx, &fact.slot, write, None, state.extra),
+                    _ if first_outer && fact.file == cx.file => self.outer(cx, &fact.slot, fact.change, None, state.extra),
                     _ if first_outer && write => self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT),
                     _ => {}
                 }
@@ -640,13 +652,13 @@ impl Domain for EffectsDomain {
                 {
                     self.facts.effects = self.facts.effects.with(Effects::IO);
                 }
-                self.outer(cx, slot, false, None, state.extra);
+                self.outer(cx, slot, MutationKind::None, None, state.extra);
                 Value { outer: Outer::One(OuterSlot::of(slot)), ..Value::default() }
             }
             Op::StoreOuter { slot, from } => {
                 let from = value(*from);
                 self.store(from);
-                self.outer(cx, slot, true, Some(from), state.extra);
+                self.outer(cx, slot, MutationKind::Writes, Some(from), state.extra);
                 return;
             }
             Op::Await { of, .. } => {
@@ -703,7 +715,9 @@ impl Domain for EffectsDomain {
         if let Some(receiver) = this {
             let value = &state.locals[*receiver as usize];
             if summary.this.mutates.kind != MutationKind::None {
-                self.mutate(cx, state.extra, value, summary.this.mutates.kind, None, span);
+                let method = cx.program.calls.functions.get(id).is_some_and(|_| cx.program.function(id).class.is_some());
+                let kind = if method { MutationKind::Own } else { summary.this.mutates.kind };
+                self.mutate(cx, state.extra, value, kind, None, span);
             }
         }
         // The callee awaits or catches a promise it is given: the caller's promises it passes are handled.
@@ -738,7 +752,24 @@ impl Domain for EffectsDomain {
 
     /// On the edge where `on` is falsy or nullish it is a primitive, so nothing reached through it
     /// can change; nor through the result of `on && …`, which copies `on` just before branching on it.
+    ///
+    /// On the edge where two values differ, one that is an argument and nothing else is not the other:
+    /// after `if (output === value) output = [...value]`, `output` is a copy.
     fn narrow(&self, cx: &Cx, on: Local, test: &Test, holds: bool, state: &mut State<Self>) {
+        if let Test::Eq { other, strict: true } = *test
+            && !holds
+        {
+            for (one, two) in [(on, other), (other, on)] {
+                if let Params::One(argument) = state.locals[two as usize].params
+                    && state.locals[two as usize] == (Value { params: Params::One(argument), ..Value::default() })
+                    && one != two
+                {
+                    let value = &mut state.locals[one as usize];
+                    value.params = value.params.without(argument);
+                }
+            }
+            return;
+        }
         let primitive = match test {
             Test::Truthy => !holds,
             Test::Nullish | Test::Null | Test::Undefined => holds,

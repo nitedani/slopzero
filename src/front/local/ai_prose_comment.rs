@@ -114,7 +114,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let Some((at, clause)) = only_phrase(&text) else { continue };
-        if !english(clause) || constraint(clause) {
+        // What is left of `` `node`'s value `` without its name is no phrase.
+        if !english(clause) || constraint(clause) || clause.starts_with(['\'', '’']) {
             continue;
         }
         let tokens = normalized(&body[at..at + clause.len()]);

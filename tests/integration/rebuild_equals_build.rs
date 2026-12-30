@@ -286,3 +286,29 @@ fn rebuild_reads_a_callee_only_the_type_checker_resolves_as_build_does() {
     let edited = apply(&base_snap, &[("src/clock.ts", "export function clock(): number { return Date.now() }\n")], &[]);
     assert_rebuild_equals_build(&base, &edited, &["src/clock.ts"]);
 }
+
+/// `sequence.next()` is a call only the type checker resolves, into a method deeper in the call
+/// graph than its caller. A full build has to read the method's facts as a rebuild does, or a diff
+/// reports them as new in code nobody changed.
+#[test]
+fn rebuild_matches_build_on_calls_only_the_type_checker_resolves() {
+    let sequence = "export class Sequence {\n  private readonly marks = new Map<string, number>()\n\n  \
+         next(key: string): number {\n    this.remember(key)\n    return this.marks.size\n  }\n\n  \
+         private remember(key: string): void {\n    this.marks.set(key, 1)\n  }\n}\n";
+    let main = "import type { Sequence } from './sequence'\n\n\
+         export function storeAll({ sequence }: { sequence: Sequence }): number {\n  return sequence.next('a')\n}\n";
+    let base_snap = Snapshot::from_texts(&[PKG, TSCONFIG, ("src/main.ts", main), ("src/sequence.ts", sequence)]);
+    let (base, _) = program::build(&base_snap, &policy(&base_snap)).unwrap();
+
+    // 1. Edit only the caller: its callee's facts come from the base.
+    let edited_main = format!("{main}\nexport const EXTRA = 42\n");
+    let edit_caller = apply(&base_snap, &[("src/main.ts", &edited_main)], &[]);
+    let after_caller = assert_rebuild_equals_build(&base, &edit_caller, &["src/main.ts"]);
+
+    // 2. Edit only the callee, so that it changes nothing: the caller's facts follow.
+    let pure = "export class Sequence {\n  private readonly marks = new Map<string, number>()\n\n  \
+         next(key: string): number {\n    return this.read(key)\n  }\n\n  \
+         private read(key: string): number {\n    return this.marks.get(key) ?? 0\n  }\n}\n";
+    let edit_callee = apply(&after_caller.snapshot, &[("src/sequence.ts", pure)], &[]);
+    assert_rebuild_equals_build(&after_caller, &edit_callee, &["src/sequence.ts"]);
+}

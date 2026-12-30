@@ -624,6 +624,8 @@ impl Walk for Rejections {
                 continue;
             }
             let handles = match op {
+                // `Promise.allSettled([before, sent])` handles each of its promises, and never rejects itself.
+                Op::Call { .. } if self.waits[p].contains(&at) => method(cx, at).is_some_and(|(_, m)| m == "allSettled"),
                 Op::Await { of, .. } => {
                     if waiting.bits & CREATED != 0 && !names.contains(&root(cx, *of)) && !self.waits[p].contains(&at) {
                         waiting.exposed = Some(waiting.exposed.map_or(at, |e| e.min(at)));

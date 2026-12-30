@@ -179,7 +179,7 @@ fn extract_program(p: &Program) -> Vec<MemoSiteIr> {
             let lookup = Access { cache: c.receiver, key: c.args[0], hit: c.result, guard: c.guard, at: c.at, kind: CacheKind::Map };
             if let Some(store) = tr.calls.iter().find(|s| {
                 s.receiver == c.receiver && s.name == "set" && s.args.len() == 2 && s.args[0] == lookup.key && s.result > c.result
-            }) && let Some(site) = memo_site(&tr, lookup, store.args[1], store.at, &invalidated, &invalidated_fields)
+            }) && let Some(site) = memo_site(&tr, lookup, store.args[1], (store.at, store.guard), &invalidated, &invalidated_fields)
             {
                 sites.push(site);
             }
@@ -188,7 +188,7 @@ fn extract_program(p: &Program) -> Vec<MemoSiteIr> {
             let Kind::Index(cache, key) = tr.values[w.cell] else { continue };
             let Some(hit) = (0..w.cell).find(|&v| tr.same_slot(v, w.cell)) else { continue };
             let lookup = Access { cache, key, hit, guard: UNKNOWN, at: tr.origins[hit], kind: CacheKind::Object };
-            if let Some(site) = memo_site(&tr, lookup, w.value, w.at, &invalidated, &invalidated_fields) {
+            if let Some(site) = memo_site(&tr, lookup, w.value, (w.at, w.guard), &invalidated, &invalidated_fields) {
                 sites.push(site);
             }
         }
@@ -317,11 +317,19 @@ fn coercion(tr: &Trace, v: Value) -> Option<(LossyCoercionKind, Value)> {
     }
 }
 
+/// `x.length > 100`: the size of a value against a limit that no input sets.
+fn is_size_limit(tr: &Trace, v: Value) -> bool {
+    let Kind::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b) = tr.values[v] else { return false };
+    let is_size = |v: Value| matches!(tr.values[v], Kind::Field(_, "length" | "size"));
+    let is_fixed = |v: Value| !tr.dependencies(v).iter().any(|&v| matches!(tr.values[v], Kind::Input(_)));
+    is_size(a) && is_fixed(b) || is_size(b) && is_fixed(a)
+}
+
 fn memo_site(
     tr: &Trace,
     lookup: Access,
     cold: Value,
-    store: Origin,
+    (store, store_guard): (Origin, Value),
     invalidated: &BTreeSet<Place>,
     invalidated_fields: &BTreeSet<(usize, String)>,
 ) -> Option<MemoSiteIr> {
@@ -343,7 +351,10 @@ fn memo_site(
     let key = lookup.key;
     let key_deps = tr.dependencies(key);
     // A hit controls whether we compute the value, but contributes nothing to the cold result.
-    let output = tr.dependencies_without(cold, lookup.hit);
+    let output = tr.dependencies_without(cold, |v| v == lookup.hit);
+    // A limit on an input's size that ends the call before the store spares work a hit doesn't do.
+    let limits: BTreeSet<Value> = tr.dependencies(store_guard).into_iter().filter(|&v| is_size_limit(tr, v)).collect();
+    let unlimited = tr.dependencies_without(cold, |v| v == lookup.hit || limits.contains(&v));
     let bypass = tr.dependencies(lookup.guard);
     let key_helper = tr.calls.iter().find(|c| c.returned == Some(key));
     let key_origin =
@@ -381,7 +392,8 @@ fn memo_site(
             }
             _ => false,
         };
-        inp.is_cache_bypass = bypass.contains(&v) && !inp.in_cache_key;
+        let only_limited = output.contains(&v) && !unlimited.contains(&v);
+        inp.is_cache_bypass = (bypass.contains(&v) || only_limited) && !inp.in_cache_key;
         if inp.is_cache_bypass {
             bypass_guards.push(inp.name.clone());
         }

@@ -247,7 +247,8 @@ fn mutated_through(cx: &Cx, reference: NodeId) -> bool {
     };
     match cx.parent(member).1 {
         AstKind::CallExpression(_) => lexicon::mutates(name),
-        AstKind::AssignmentExpression(_) | AstKind::UpdateExpression(_) => true,
+        AstKind::AssignmentExpression(e) => e.left.span().contains_inclusive(cx.semantic.nodes().kind(member).span()),
+        AstKind::UpdateExpression(_) => true,
         AstKind::UnaryExpression(u) => u.operator == oxc_syntax::operator::UnaryOperator::Delete,
         _ => false,
     }

@@ -126,10 +126,11 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 continue;
             }
             let mutation = &fact.mutates;
+            // A class instance that changes itself in its own method: no copy could replace it.
             // A React ref's `ref.current = …` and a RegExp's `re.lastIndex = 0` are standard idioms.
             let Some(span) = mutation
                 .span
-                .filter(|_| mutation.kind != MutationKind::None && mutation.path != ["current"] && mutation.path != ["lastIndex"])
+                .filter(|_| mutation.kind > MutationKind::Own && mutation.path != ["current"] && mutation.path != ["lastIndex"])
             else {
                 continue;
             };
@@ -152,7 +153,30 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             {
                 continue;
             }
-            let label = declared.or_else(|| receiver(text, span));
+            // The change is made in another function, to what it is passed, or here, to what is written.
+            let label = declared.or_else(|| {
+                let members = function.params.get(i).map_or(&[][..], |p| &p.members);
+                // `{ page: id }` destructures `id`: a `page` that the function passes on is its own.
+                let local = |span: Span| {
+                    let member = &text[span.start as usize..span.end as usize];
+                    let bound = member.split_once(':').map_or(member, |(_, bound)| bound);
+                    bound.split('=').next().unwrap_or(bound).trim()
+                };
+                let is_member = |name: &str| members.iter().any(|m| local(m.span) == name);
+                match call_at_span.filter(|call| !crate::rules::lexicon::mutates(&call.name)) {
+                    // `Object.assign(error, marks)` changes the first thing it is passed.
+                    Some(call) if matches!(receiver(text, span), Some("Object" | "Reflect")) => {
+                        call.args.first().and_then(|arg| arg.as_deref()).filter(|name| is_member(name))
+                    }
+                    // `requestContext.onClose(…)` changes `requestContext`; `check(value)` changes `value`.
+                    Some(call) => {
+                        let asked = receiver(text, span).into_iter();
+                        let mut part = call.args.iter().flatten().map(String::as_str).chain(asked).filter(|name| is_member(name));
+                        part.next().filter(|_| part.next().is_none())
+                    }
+                    None => receiver(text, span).filter(|path| *path != "this" && !path.starts_with("this.")),
+                }
+            });
             if label.is_some_and(|l| words(l).last().is_some_and(|last| WRITABLE_PARAMETERS.contains(&last.as_str()))) {
                 continue;
             }

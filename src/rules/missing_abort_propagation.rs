@@ -63,7 +63,12 @@ fn calls(program: &Program, id: FunctionId, out: &mut Vec<Finding>) {
             && matches!(call.callee, Callee::Unknown)
             && (call.receiver == Owner::NoReceiver || matches!(call.root.as_deref(), Some("globalThis" | "window")));
         // A callee that drops the signal it takes is reported itself; passing it one changes nothing.
+        // A call that leaves out what comes before the signal too asks for the callee's default: `noop()`.
         let accepts_signal = program.calls.targets[id][call_index].is_some_and(|callee| {
+            let at = program.function(callee).params.iter().position(|p| is_signal(p) || p.members.iter().any(|m| m.name == "signal"));
+            if at.is_some_and(|at| call.args.len() < at) {
+                return false;
+            }
             let (target_file, target_index) = program.calls.functions[callee];
             let target = &program.files[target_file];
             let takes = target.functions[target_index].accepts_signal()

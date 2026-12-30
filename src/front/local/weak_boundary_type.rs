@@ -26,9 +26,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() || cx.semantic.source_type().is_typescript_definition() {
         return;
     }
+    let overloaded = cx.overloaded_names();
     for node in cx.functions() {
         let Some(params) = own_params(&node.kind()) else { continue };
-        if !cx.is_exported_function(node.id()) {
+        // Callers see the overloads, not the signature that implements them.
+        if !cx.is_exported_function(node.id()) || cx.function_name(node.id()).is_some_and(|name| overloaded.contains(name)) {
             continue;
         }
         let returns = match node.kind() {

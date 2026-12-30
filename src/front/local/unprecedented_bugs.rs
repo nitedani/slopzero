@@ -826,6 +826,18 @@ fn collect_try_protections(
     protections
 }
 
+/// `it.each(rows)(…)`, `describe.each(rows)(…)` and `rows.forEach(…)` run the tests in them more than once.
+fn repeats_tests(call: &CallExpression) -> bool {
+    match call.callee.get_inner_expression() {
+        Expression::CallExpression(inner) => repeats_tests(inner),
+        Expression::StaticMemberExpression(m) => matches!(m.property.name.as_str(), "each" | "for" | "forEach" | "map"),
+        Expression::TaggedTemplateExpression(t) => {
+            matches!(t.tag.get_inner_expression(), Expression::StaticMemberExpression(m) if m.property.name == "each")
+        }
+        _ => false,
+    }
+}
+
 fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
     if matches!(cx.kind, FileKind::Source | FileKind::Test) {
         check_sticky_latch_setters(cx, out);
@@ -854,12 +866,14 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
     let test_count = test_spans.len();
 
     let mut imported_syms: BTreeMap<SymbolId, String> = BTreeMap::new();
+    let mut own_modules = false;
     for stmt in &cx.semantic.nodes().program().body {
         let Statement::ImportDeclaration(imp) = stmt else { continue };
         if imp.import_kind == ImportOrExportKind::Type {
             continue;
         }
         let src = imp.source.value.as_str().unwrap_or_default();
+        own_modules |= matches!(src, "vitest" | "@jest/globals" | "node:test");
         if TEST_RUNNER_PACKAGES.contains(&src) || src.starts_with("@testing-library/") {
             continue;
         }
@@ -960,6 +974,18 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
             if runs_in_browser(cx, node.id(), test_span) || is_idempotent_dom_polyfill(cx, node.id(), node.kind()) {
                 continue;
             }
+            // These runners give each test file its own modules, so what the last test leaves reaches no other.
+            if own_modules
+                && matches!(target, MutationTarget::Imported(..) | MutationTarget::OuterLet(..))
+                && !test_spans.iter().any(|other| other.start >= test_span.end)
+                && !cx.ancestors(node.id()).any(|(_, k)| {
+                    !test_span.contains_inclusive(k.span())
+                        && (matches!(k, AstKind::ForOfStatement(_) | AstKind::ForStatement(_) | AstKind::ForInStatement(_))
+                            || matches!(k, AstKind::CallExpression(c) if repeats_tests(c)))
+                })
+            {
+                continue;
+            }
 
             // Assignments inside any `finally` teardown/restoration block are cleanup, not leaks.
             if cx
@@ -1043,7 +1069,15 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
             if !is_dirty_cleanup_mutation(node.kind()) {
                 continue;
             }
+            // `config.shield = true` after tests that set it to something else is the reset.
+            let is_reset = matches!(node.kind(), AstKind::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign)
+                && test_spans.iter().any(|test| {
+                    cx.in_span(*test).any(|n| {
+                        classify_mutation_node(cx, n.kind(), &imported_syms, &outer_let_syms, text).is_some_and(|t| t.matches(&target))
+                    })
+                });
             let clearly_dirty = match node.kind() {
+                _ if is_reset => false,
                 AstKind::AssignmentExpression(a) => match a.right.get_inner_expression() {
                     Expression::BooleanLiteral(b) => b.value,
                     Expression::StringLiteral(s) => s.value.as_str().is_some_and(|v| !v.is_empty()),

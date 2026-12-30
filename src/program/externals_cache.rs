@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128};
 
 const MAGIC: [u8; 4] = *b"SZEX";
-const CACHE_SCHEMA: u32 = 2;
+const CACHE_SCHEMA: u32 = 3;
 
 fn cache_dir(root: &Path) -> Option<PathBuf> {
     if std::env::var_os("SLOPZERO_NO_CACHE").is_some() {
@@ -415,6 +415,27 @@ fn read_tag(r: &mut Reader<'_>) -> Option<TyTag> {
     })
 }
 
+fn write_mutation_kind(w: &mut Writer, kind: MutationKind) {
+    w.u8(match kind {
+        MutationKind::None => 0,
+        MutationKind::Own => 1,
+        MutationKind::Appends => 2,
+        MutationKind::Reorders => 3,
+        MutationKind::Writes => 4,
+    });
+}
+
+fn read_mutation_kind(r: &mut Reader<'_>) -> Option<MutationKind> {
+    Some(match r.u8()? {
+        0 => MutationKind::None,
+        1 => MutationKind::Own,
+        2 => MutationKind::Appends,
+        3 => MutationKind::Reorders,
+        4 => MutationKind::Writes,
+        _ => return None,
+    })
+}
+
 fn write_param(w: &mut Writer, p: &ParamFact) {
     let mut flags: u16 = 0;
     if p.escapes.returned {
@@ -467,12 +488,7 @@ fn write_param(w: &mut Writer, p: &ParamFact) {
     }
     w.u16(flags);
     if (flags & (1 << 12)) != 0 {
-        w.u8(match p.mutates.kind {
-            MutationKind::None => 0,
-            MutationKind::Appends => 1,
-            MutationKind::Reorders => 2,
-            MutationKind::Writes => 3,
-        });
+        write_mutation_kind(w, p.mutates.kind);
         w.usize(p.mutates.path.len());
         for seg in &p.mutates.path {
             w.str(seg);
@@ -514,13 +530,7 @@ fn write_param(w: &mut Writer, p: &ParamFact) {
 fn read_param(r: &mut Reader<'_>) -> Option<ParamFact> {
     let flags = r.u16()?;
     let mutates = if (flags & (1 << 12)) != 0 {
-        let kind = match r.u8()? {
-            0 => MutationKind::None,
-            1 => MutationKind::Appends,
-            2 => MutationKind::Reorders,
-            3 => MutationKind::Writes,
-            _ => return None,
-        };
+        let kind = read_mutation_kind(r)?;
         let n = r.usize()?;
         let mut path = Vec::with_capacity(n);
         for _ in 0..n {
@@ -703,6 +713,7 @@ fn write_summary(w: &mut Writer, s: &Summary, user_file_count: usize, user_fn_co
                 Access::Write => 1,
                 Access::ReadWrite => 2,
             });
+            write_mutation_kind(w, o.change);
             match o.from_param {
                 None => w.u8(0),
                 Some(i) => {
@@ -792,6 +803,7 @@ fn read_summary(r: &mut Reader<'_>, user_file_count: usize, user_fn_count: usize
                 2 => Access::ReadWrite,
                 _ => return None,
             };
+            let change = read_mutation_kind(r)?;
             let from_param = match r.u8()? {
                 0 => None,
                 1 => Some(r.usize()?),
@@ -802,7 +814,7 @@ fn read_summary(r: &mut Reader<'_>, user_file_count: usize, user_fn_count: usize
                 1 => Tick::AfterAwait,
                 _ => return None,
             };
-            v.push(OuterFact { file, slot, access, from_param, tick, restored: Restore::Never });
+            v.push(OuterFact { file, slot, access, change, from_param, tick, restored: Restore::Never });
         }
         v
     } else {

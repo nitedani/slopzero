@@ -42,6 +42,17 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
                     .map(Expression::get_inner_expression),
                 _ => Some(init),
             };
+            // `const [first] = tokens`, once `tokens.shift()` ran after the check of `tokens[0]`.
+            if let (BindingPattern::ArrayPattern(_), Some(Expression::Identifier(array))) = (&d.id, source)
+                && let Some(array) = array.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id())
+                && scoping.get_resolved_references(array).any(|reference| {
+                    nodes.kind(reference.node_id()).span().end <= declaration.start
+                        && matches!(nodes.parent_kind(reference.node_id()), AstKind::StaticMemberExpression(m)
+                            if crate::rules::lexicon::mutates(&m.property.name))
+                })
+            {
+                return true;
+            }
             if let Some(Expression::ComputedMemberExpression(m)) = source
                 && program.files[file]
                     .oracle_types
@@ -141,6 +152,16 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
         AstKind::CallExpression(call) if call.optional => return subject(&call.callee),
         AstKind::IdentifierReference(reference) => return variable(reference),
         AstKind::StaticMemberExpression(m) => &m.object,
+        // `NAMES[key] ?? key` on a record whose type says every key is there.
+        AstKind::ComputedMemberExpression(m)
+            if id != "neverOptionalChain"
+                && program.files[file]
+                    .oracle_types
+                    .get(&(m.object.span().start, m.object.span().end))
+                    .is_some_and(|ty| ty.index_element_nullable) =>
+        {
+            return true;
+        }
         AstKind::ComputedMemberExpression(m) => &m.object,
         AstKind::PrivateFieldExpression(m) => &m.object,
         _ => return false,
@@ -251,8 +272,19 @@ fn distinct_checks(cx: &Cx, earlier: Local, read: Local) -> bool {
     false
 }
 
+/// `signal.aborted` was read before an `await` that ends before `read`: whoever has the controller may have aborted since.
+fn aborted_since(cx: &Cx, read: oxc_span::Span) -> bool {
+    let body = cx.body;
+    let reads = |op: &Op| matches!(op, Op::Load { key: Key::Static(key), .. } if cx.atom(*key) == "aborted");
+    body.ops.iter().zip(&body.spans).any(|(op, span)| span.start == read.start && span.end == read.end && reads(op))
+        && body.ops.iter().zip(&body.spans).any(|(op, span)| matches!(op, Op::Await { .. }) && span.start < read.start)
+}
+
 fn unstable_member(program: &Program, file: FileId, semantic: &Semantic, read: oxc_span::Span) -> bool {
     let Some(cx) = context(program, file, read) else { return true };
+    if aborted_since(&cx, read) {
+        return true;
+    }
     let body = cx.body;
     let Some((at, base, key, read_value)) = body.ops.iter().enumerate().find_map(|(i, op)| match op {
         Op::Load { base, key, to } if body.spans[i].start == read.start && body.spans[i].end == read.end => Some((i, *base, key, *to)),

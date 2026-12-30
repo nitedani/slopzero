@@ -211,11 +211,12 @@ fn scarred_files(program: &Program, findings: &[Finding], reported: &BTreeSet<&R
         if !piled_up || complexity < COMPLEX && scars < 2 {
             continue;
         }
-        let message = format!(
-            "{} of the {} recent commits to this file patch it, and it carries {scars} marks of patching (cognitive complexity up to {complexity})",
-            patches.len(),
-            commits.len()
-        );
+        let left = match scars {
+            0 => format!("its most complex function has a cognitive complexity of {complexity}"),
+            1 => format!("it carries 1 mark of patching (cognitive complexity up to {complexity})"),
+            _ => format!("it carries {scars} marks of patching (cognitive complexity up to {complexity})"),
+        };
+        let message = format!("{} of the {} recent commits to this file patch it, and {left}", patches.len(), commits.len());
         let mut finding = Finding::at_file(&RULE, &facts.path, message);
         finding.measure = patches.len().max(1) as u32;
         let start = Span::default();

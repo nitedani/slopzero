@@ -51,6 +51,10 @@ fn idiomatic_safe_cast(expr: &Expression, ty: &TSType) -> bool {
     if is_errno_exception(ty) || is_partial_or_ref_object(ty) || is_readonly_primitive_array(ty) {
         return true;
     }
+    // React's type has no custom property, so `{ '--x': 1 } as CSSProperties` is how one is set.
+    if matches!(type_ref_name(ty), Some("CSSProperties")) {
+        return true;
+    }
     if matches!(inner, Expression::ArrayExpression(a) if a.elements.is_empty()) && is_array_or_readonly_array(ty) {
         return true;
     }
@@ -151,7 +155,7 @@ fn is_dom_node_source(expr: &Expression) -> bool {
             )
         }
         Expression::CallExpression(c) => {
-            matches!(super::callee_name(&c.callee), Some("getElementById" | "querySelector" | "closest" | "createElement"))
+            matches!(super::callee_name(&c.callee), Some("getElementById" | "querySelector" | "closest" | "createElement" | "cloneNode"))
         }
         _ => false,
     }

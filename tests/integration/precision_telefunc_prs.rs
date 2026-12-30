@@ -174,6 +174,137 @@ fn a_check_the_parameter_type_now_guarantees_is_kept() {
     );
 }
 
+/// The `(priority, message)` of each `deleted-invariant` finding when the worktree writes `head` over `base`.
+fn lost_checks(base: &[(&str, &str)], head: &[(&str, &str)]) -> Vec<(String, String)> {
+    let td = repo(base);
+    for (path, text) in head {
+        write(td.path(), path, text);
+    }
+    let (_, report) = json(td.path(), &["--diff", "main", "--only", "deleted-invariant", "--fail-on", "none"]);
+    let text = |f: &serde_json::Value, key: &str| f[key].as_str().unwrap().to_string();
+    report["findings"].as_array().unwrap().iter().map(|f| (text(f, "priority"), text(f, "message"))).collect()
+}
+
+const STUB: &str = "import { assertMessage } from './requests'
+import { Validator } from '@app/validation'
+
+type Request = { data: string; name: string }
+
+export class Stub {
+  constructor(
+    private readonly validator: Validator,
+    private readonly enabled: boolean,
+    private readonly send: (data: string) => void,
+  ) {}
+
+  handle(req: Request) {
+    assertMessage(this.enabled, req.data)
+    this.send(req.data)
+  }
+}
+";
+const REQUESTS: &str = "export function assertMessage(enabled: boolean, value: string) {
+  if (enabled && !value) throw new Error('refused')
+}
+";
+const VALIDATOR: &str = "export class Validator {
+  private refuses(name: string, value: string) {
+    return name === 'data' && !value
+  }
+  check(name: string, value: string): void {
+    if (this.refuses(name, value)) throw new Error('refused')
+  }
+  when(enabled: boolean, value: string): void {
+    if (enabled && !value) throw new Error('refused')
+  }
+  log(name: string, value: string): void {
+    console.log(name, value)
+  }
+}
+";
+
+/// Two workspace packages, `STUB` with its check as `check`.
+fn stub_with(check: &str) -> Vec<(String, String)> {
+    let base = [
+        ("package.json", "{\"private\":true,\"workspaces\":[\"packages/*\"]}"),
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true,\"module\":\"esnext\",\"moduleResolution\":\"bundler\"}}"),
+        ("packages/validation/package.json", "{\"name\":\"@app/validation\",\"version\":\"1.0.0\",\"exports\":\"./src/index.ts\"}"),
+        ("packages/validation/src/index.ts", VALIDATOR),
+        (
+            "packages/room/package.json",
+            "{\"name\":\"@app/room\",\"version\":\"1.0.0\",\"exports\":\"./src/stub.ts\",\"dependencies\":{\"@app/validation\":\"workspace:*\"}}",
+        ),
+        ("packages/room/src/requests.ts", REQUESTS),
+        ("packages/room/src/stub.ts", STUB),
+    ];
+    let head = STUB.replace("assertMessage(this.enabled, req.data)", check);
+    lost_checks(&base, &[("packages/room/src/stub.ts", &head)])
+}
+
+fn is_lost(found: &[(String, String)]) -> bool {
+    matches!(found, [(priority, message)] if priority == "P1" && message == "`handle` lost 1 check(s) with nothing in their place: assertMessage")
+}
+
+#[test]
+fn a_check_replaced_by_a_call_to_another_package_is_doubtful() {
+    for (check, by) in [
+        ("this.validator.check('data', req.data)", "check"),
+        ("if (req.name) this.validator.check('data', req.data)", "check"),
+        ("this.validator.when(this.enabled, req.data)", "when"),
+        // It gets the value, though as another argument: worth a look, so it stays reported.
+        ("this.validator.check(req.data, req.name)", "check"),
+        ("this.validator.check('name', req.name)\n    this.validator.check('data', req.data)", "check"),
+    ] {
+        let found = stub_with(check);
+        let expected = format!(
+            "`handle` lost its check `assertMessage`, and a new call to `{by}` gets the same value: make sure it rejects what the old one did"
+        );
+        assert_eq!(found, [("P2".to_string(), expected)], "{check}");
+    }
+}
+
+#[test]
+fn a_check_that_no_new_call_can_replace_is_lost() {
+    for check in [
+        "",
+        // Another value, whatever else both calls share.
+        "this.validator.when(this.enabled, req.name)",
+        "this.validator.check('name', req.name)",
+        // It gets the value and checks nothing.
+        "this.validator.log('data', req.data)",
+    ] {
+        let found = stub_with(check);
+        assert!(is_lost(&found), "{check}: {found:?}");
+    }
+}
+
+const SLICES: &str = "import { assert } from './assert'
+
+export function slicesOf(pieces: string[], bytes: number) {
+  const slices = pieces.map((piece) => piece.slice(0, 8))
+  assert(slices.reduce((sum, slice) => sum + slice.length, 0) === bytes, 'every byte is in a slice')
+  return slices
+}
+";
+
+#[test]
+fn a_check_against_a_parameter_that_is_gone_is_doubtful() {
+    let base = [("src/slices.ts", SLICES), ("src/assert.ts", ASSERT)];
+    let dropped =
+        SLICES.replace("  assert(slices.reduce((sum, slice) => sum + slice.length, 0) === bytes, 'every byte is in a slice')\n", "");
+    let gone = dropped.replace(", bytes: number", "");
+    let message = "`slicesOf` lost its check `assert` along with `bytes`, a parameter it tested: make sure the rest of the test isn't needed any more";
+    assert_eq!(lost_checks(&base, &[("src/slices.ts", &gone)]), [("P2".to_string(), message.to_string())]);
+    for renamed in [dropped.clone(), dropped.replace("bytes: number", "expected: number")] {
+        let message = "`slicesOf` lost 1 check(s) with nothing in their place: assert";
+        assert_eq!(
+            lost_checks(&base, &[("src/slices.ts", &renamed)]),
+            [("P1".to_string(), message.to_string())],
+            "still passed: {renamed}"
+        );
+    }
+}
+
 const SCARRED: &str = "export function load(read: () => string) {\n  try {\n    return read()\n  } catch {}\n  try {\n    return read()\n  } catch {}\n  return ''\n}\n";
 
 /// `patch-pileup` with the `swallowed-error` findings that mark the file turned on.

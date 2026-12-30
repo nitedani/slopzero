@@ -4,7 +4,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::correspondence::Correspondence;
 use crate::finding::Finding;
-use crate::model::{FileId, FileKind, Program};
+use crate::model::{FileId, FileKind, Program, TypeKind};
 
 pub static RULE: Rule = Rule {
     id: "surface-growth",
@@ -34,6 +34,10 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
         let internal_non_root = !head.roots.contains(&file_id);
         for declared in facts.types.iter().filter(|t| !t.exported_as.is_empty()) {
             let Some(old) = before.types.iter().find(|t| t.name == declared.name && !t.exported_as.is_empty()) else { continue };
+            // `type Local = Base & {…}` lists none of its members, so what is new in it is unknown.
+            if old.kind == TypeKind::Alias && old.members.is_empty() {
+                continue;
+            }
             let added: Vec<&str> = declared.members.iter().filter(|m| !old.members.contains(m)).map(String::as_str).collect();
             if added.len() >= MIN_MEMBERS {
                 if internal_non_root && added.iter().all(|m| member_consumed_internally(head, file_id, m)) {

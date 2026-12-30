@@ -4,6 +4,7 @@
 pub mod boundaries;
 pub mod calls;
 pub mod clones;
+mod cross_file;
 mod demand;
 pub(crate) mod dependencies;
 mod evolution;
@@ -286,6 +287,7 @@ fn build_from_checked<E>(
         ci_findings: Arc::from([]),
         program_rule_findings: Default::default(),
     };
+    cross_file::drop_answered(&program, &mut findings);
     program.demand = demand::index(&program);
     program.frontier = frontier::find(&program);
     profile.mark("link");

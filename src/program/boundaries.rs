@@ -208,6 +208,7 @@ impl Index {
                         args: vec![None; args.len()],
                         receiver: if this.is_some() { Owner::Local } else { Owner::NoReceiver },
                         memo_guarded: false,
+                        alternative: false,
                         step: false,
                         span: body.spans[at],
                         shapes: vec![crate::model::ArgShape::Other; args.len()],

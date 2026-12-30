@@ -19,7 +19,7 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 use crate::model::{FileFacts, FileKind};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn titles(facts: &FileFacts) -> Vec<&str> {
     facts.functions.iter().filter_map(|f| f.test.as_deref()).collect()
@@ -28,24 +28,37 @@ fn titles(facts: &FileFacts) -> Vec<&str> {
 fn run(places: &Correspondence, out: &mut Vec<Finding>) {
     let (head, base) = (places.after(), places.before());
     let elsewhere: BTreeSet<&str> = head.files.iter().filter(|f| f.kind == FileKind::Test).flat_map(titles).collect();
+    let mut added: BTreeMap<&str, Vec<&FileFacts>> = BTreeMap::new();
+    for facts in head.files.iter().filter(|f| f.kind == FileKind::Test && base.file(&f.path).is_none()) {
+        added.entry(facts.path.file_name()).or_default().push(facts);
+    }
     for before in base.files.iter().filter(|f| f.kind == FileKind::Test) {
         let old = titles(before);
         if old.is_empty() {
             continue;
         }
-        let now = head.file(&before.path).map(|f| titles(&head.files[f])).unwrap_or_default();
-        let kept = head.file(&before.path).is_some();
+        let kept = head.file(&before.path).map(|f| &head.files[f]);
+        let moved = match (kept, added.get(before.path.file_name()).map(Vec::as_slice)) {
+            (None, Some([only])) => Some(*only),
+            _ => None,
+        };
+        let now = kept.or(moved).map(titles).unwrap_or_default();
         let missing: Vec<&str> = old.iter().copied().filter(|t| !now.contains(t) && !elsewhere.contains(t)).collect();
-        if missing.is_empty() || kept && now.len() >= old.len() {
+        if missing.is_empty() || now.len() >= old.len() {
             continue;
         }
         let noun = |n: usize| if n == 1 { "test" } else { "tests" };
-        let message = match kept {
-            true => {
-                let named: Vec<String> = missing.iter().map(|t| format!("`{}`", t.trim_matches(['\'', '"', '`']))).collect();
-                format!("this change removes {} {}: {}", missing.len(), noun(missing.len()), named.join(", "))
+        let named = || {
+            let named: Vec<String> = missing.iter().map(|t| format!("`{}`", t.trim_matches(['\'', '"', '`']))).collect();
+            format!("{} {}: {}", missing.len(), noun(missing.len()), named.join(", "))
+        };
+        let message = match (kept, moved) {
+            (Some(_), _) => format!("this change removes {}", named()),
+            (None, Some(moved)) => format!("this change moves a test file to `{}` and removes {}", moved.path, named()),
+            (None, None) if missing.len() < old.len() => {
+                format!("this change deletes a test file with {} tests, {} of which no other test file has", old.len(), missing.len())
             }
-            false => format!("this change deletes a test file with {} {}", old.len(), noun(old.len())),
+            (None, None) => format!("this change deletes a test file with {} {}", old.len(), noun(old.len())),
         };
         let mut finding = Finding::at_file(&RULE, &before.path, message);
         finding.measure = missing.len() as u32;

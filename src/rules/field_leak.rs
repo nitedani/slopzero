@@ -28,7 +28,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             if decl_file == file {
                 continue;
             }
-            let Some(member) = decl.private_members.iter().find(|m| m.name == read.name) else { continue };
+            let Some(member) = decl.private_members.iter().find(|m| m.name == read.name && m.on_class == read.on_class) else { continue };
             let subclass = read.class.as_deref().and_then(|name| facts.types.iter().position(|t| t.name == name));
             if subclass.is_some_and(|class| extends(program, (file, class), (decl_file, index))) {
                 continue;

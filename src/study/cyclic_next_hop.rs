@@ -277,7 +277,9 @@ fn walker(tr: &Trace, table: Cell, after: usize) -> Option<(Origin, Reconstructi
             .iter()
             .any(|c| matches!(c.name, "has" | "includes" | "indexOf") && in_loop(c.guard) && c.args.iter().any(|&a| vertex(a)))
             || checks.clone().any(|v| {
-                tr.dependencies_without(v, w.value).into_iter().any(|x| matches!(tr.values[x], Kind::Index(_, index) if vertex(index)))
+                tr.dependencies_without(v, |cut| cut == w.value)
+                    .into_iter()
+                    .any(|x| matches!(tr.values[x], Kind::Index(_, index) if vertex(index)))
             });
         let bounded = checks.any(|v| matches!(tr.values[v], Kind::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..)));
         let mode = if visited {

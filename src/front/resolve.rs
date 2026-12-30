@@ -326,6 +326,9 @@ impl Resolver {
         if specifier.starts_with('.') {
             return self.built_relative(from, specifier, edge == Edge::Type).map_or(Resolution::Unresolved, Resolution::File);
         }
+        if specifier.starts_with('#') {
+            return self.built_internal(from, specifier, host, edge).map_or(Resolution::Unresolved, Resolution::File);
+        }
         if specifier.contains(':') {
             return Resolution::External(specifier.to_string());
         }
@@ -341,8 +344,10 @@ impl Resolver {
     /// A relative import of a build output, as a root-level shim (`require('./dist/x.js')`) has:
     /// the source it is built from.
     fn built_relative(&self, from: &RepoPath, specifier: &str, allow_declarations: bool) -> Option<RepoPath> {
-        let package = self.packages.iter().filter(|p| from.is_under(&p.dir)).max_by_key(|p| p.dir.len())?;
         let path = workspace::join(workspace::parent(from.as_str()), specifier)?;
+        // The output can be another package's: `../../packages/lib/dist/x.js`.
+        let target = RepoPath::new(path.as_str());
+        let package = self.packages.iter().filter(|p| target.is_under(&p.dir)).max_by_key(|p| p.dir.len())?;
         let in_package = if package.dir.is_empty() { path.as_str() } else { path.strip_prefix(&format!("{}/", package.dir))? };
         self.source_of(package, in_package).or_else(|| {
             if !allow_declarations {
@@ -356,6 +361,13 @@ impl Resolver {
                 .find(|c| self.exists(c))
                 .map(RepoPath::new)
         })
+    }
+
+    /// A specifier of the package's own `imports` (`#parser`) that names a build output: the source it is built from.
+    fn built_internal(&self, from: &RepoPath, specifier: &str, host: Runtime, edge: Edge) -> Option<RepoPath> {
+        let package = self.packages.iter().filter(|p| from.is_under(&p.dir)).max_by_key(|p| p.dir.len())?;
+        let targets = mapped_targets(package.manifest["imports"].as_object()?, specifier, &conditions(host, edge));
+        targets.iter().filter(|t| t.starts_with("./")).find_map(|t| self.source_of(package, t))
     }
 
     /// Whether the importer gets the workspace package `name`: it asks for a local copy, for any
@@ -577,6 +589,11 @@ fn export_targets(exports: &Value, subpath: &str, conditions: &[&str]) -> Vec<St
         _ if subpath == "." => return condition_targets(exports, conditions),
         _ => return Vec::new(),
     };
+    mapped_targets(map, subpath, conditions)
+}
+
+/// The targets a manifest's `exports` or `imports` map gives `subpath`: its own entry, else the longest pattern.
+fn mapped_targets(map: &serde_json::Map<String, Value>, subpath: &str, conditions: &[&str]) -> Vec<String> {
     if let Some(value) = map.get(subpath) {
         return condition_targets(value, conditions);
     }

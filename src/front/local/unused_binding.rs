@@ -25,7 +25,8 @@ pub static RULE: Rule = Rule {
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let source_type = cx.semantic.source_type();
-    if source_type.is_typescript_definition() {
+    // In a type test, declaring a value is what checks its type.
+    if source_type.is_typescript_definition() || crate::workspace::is_type_test(cx.path(), cx.text()) {
         return;
     }
     let scoping = cx.semantic.scoping();

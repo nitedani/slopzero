@@ -32,6 +32,10 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             if is_publicly_exported(program, file, decl) {
                 continue;
             }
+            // `namespace Schema` beside `interface Schema` holds the types that others name: a published contract.
+            if program.snapshot.text(&facts.path).is_some_and(|text| text.contains(&format!("namespace {} ", decl.name))) {
+                continue;
+            }
             let Some([(class_file, class)]) = program.implementers.get(&(file, index)).map(Vec::as_slice) else { continue };
             // Cycle-breaking seam: the sole implementer's module imports this module at runtime,
             // so replacing the interface with the class would introduce an import cycle.

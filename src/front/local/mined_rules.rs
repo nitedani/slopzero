@@ -631,6 +631,18 @@ fn inside_assert_call(cx: &Cx, node: oxc_semantic::NodeId, branch_start: u32) ->
     })
 }
 
+/// `all ??= body(entries)`: inside its branch the call runs only when something else asks for it.
+fn runs_on_condition(cx: &Cx, call: oxc_semantic::NodeId, branch: oxc_span::Span) -> bool {
+    let at = cx.semantic.nodes().kind(call).span();
+    cx.ancestors(call).take_while(|(_, kind)| branch.contains_inclusive(kind.span()) && kind.span() != branch).any(|(_, kind)| match kind {
+        AstKind::AssignmentExpression(e) => e.operator.is_logical(),
+        AstKind::LogicalExpression(e) => e.right.span().contains_inclusive(at),
+        AstKind::ConditionalExpression(e) => !e.test.span().contains_inclusive(at),
+        AstKind::IfStatement(i) => !i.test.span().contains_inclusive(at),
+        kind => super::is_function(&kind),
+    })
+}
+
 fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, if_start: u32, text: &'a str) -> BTreeSet<&'a str> {
     let mut calls = BTreeSet::new();
     for node in cx.in_span(span) {
@@ -647,7 +659,7 @@ fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, if_start: u32, text: 
         if super::callee_name(&call.callee).is_some_and(|name| is_impure_callee(name) || CHEAP_BRANCH_CALLS.contains(&name)) {
             continue;
         }
-        if inside_assert_call(cx, node.id(), span.start) {
+        if inside_assert_call(cx, node.id(), span.start) || runs_on_condition(cx, node.id(), span) {
             continue;
         }
         if call_uses_branch_local(cx, s, if_start) {

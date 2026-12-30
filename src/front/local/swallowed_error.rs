@@ -7,14 +7,15 @@ use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, ChainElement, Expression, ObjectPropertyKind, Statement,
+    Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, ChainElement, Expression, IfStatement, ObjectPropertyKind,
+    Statement,
 };
 use oxc_cfg::graph::Direction;
 use oxc_cfg::graph::visit::EdgeRef;
 use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
-use oxc_syntax::operator::UnaryOperator;
+use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
@@ -110,6 +111,7 @@ const CLEANUP: &[&str] = &[
     "abort",
     "destroy",
     "terminate",
+    "quit",
     "release",
     "unsubscribe",
     "disconnect",
@@ -195,6 +197,7 @@ fn catch_message(cx: &Cx, clause: &CatchClause) -> Option<String> {
     };
     if rethrows(cx, clause)
         || probe_fallback(cx, clause)
+        || answers_whether_it_worked(cx, clause)
         || clause.body.body.last().is_some_and(returns_error)
         || binding.is_none() && expected_failure(clause, cx)
     {
@@ -251,6 +254,9 @@ fn leaves_without_using(cx: &Cx, clause: &CatchClause, error: Option<oxc_semanti
                     // or a structured failure (`{ ok: false, ... }`) is intentional, not a swallow.
                     let is_structured_or_fallback = instruction.node_id.is_some_and(|id| {
                         let AstKind::ReturnStatement(r) = nodes.kind(id) else { return false };
+                        if nobody_waits(cx, id, clause) {
+                            return true;
+                        }
                         let returns_structured = r.argument.as_ref().is_some_and(|a| is_error_object(a));
                         let fallback_while_err_used =
                             !uses.is_empty() && r.argument.as_ref().is_some_and(|a| !a.get_inner_expression().is_null_or_undefined());
@@ -301,18 +307,100 @@ fn is_real_use(cx: &Cx, reference: NodeId) -> bool {
 }
 
 /// A use inside a nested function counts where that function is written, in the catch's own graph.
+/// So does one in a loop, which hands the error to each of those that wait for it, one behind `??=`,
+/// which keeps the first error, and one behind an `if` that asks whether an error was kept already.
 fn statement_in_function(cx: &Cx, reference: NodeId, clause: NodeId) -> NodeId {
     let nodes = cx.semantic.nodes();
     let mut site = reference;
     let mut ancestors = nodes.ancestor_ids(reference).take_while(|id| *id != clause).peekable();
     while let Some(id) = ancestors.next() {
-        if matches!(nodes.kind(id), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))
-            && let Some(parent) = ancestors.peek()
-        {
-            site = *parent;
+        match nodes.kind(id) {
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                if let Some(parent) = ancestors.peek() {
+                    site = *parent;
+                }
+            }
+            AstKind::ForOfStatement(_) | AstKind::ForInStatement(_) => site = id,
+            AstKind::AssignmentExpression(e) if e.operator.is_logical() => site = id,
+            AstKind::IfStatement(guard) if guard.alternate.is_none() && keeps_first(cx, guard) => site = id,
+            _ => {}
         }
     }
     site
+}
+
+/// `if (failed.length === 0) failed.push(error)`: the test reads what the body keeps the error in.
+fn keeps_first(cx: &Cx, guard: &IfStatement) -> bool {
+    let body = match &guard.consequent {
+        Statement::BlockStatement(b) => match b.body.as_slice() {
+            [statement] => statement,
+            _ => return false,
+        },
+        statement => statement,
+    };
+    let Statement::ExpressionStatement(statement) = body else { return false };
+    let kept = match statement.expression.get_inner_expression() {
+        Expression::AssignmentExpression(e) => e.left.span(),
+        Expression::CallExpression(c) => match c.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) if crate::rules::lexicon::mutates(&m.property.name) => m.object.span(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let text = |span: oxc_span::Span| span.source_text(cx.text());
+    cx.in_span(guard.test.span()).any(|n| {
+        matches!(n.kind(), AstKind::IdentifierReference(_) | AstKind::StaticMemberExpression(_)) && text(n.kind().span()) == text(kept)
+    })
+}
+
+/// Names of the state of a thing that is over, whose failures nobody waits for.
+const OVER: &[&str] = &["closed", "ended", "finished", "disposed", "destroyed", "aborted", "stopped", "cancelled", "canceled", "unmounted"];
+
+/// `if (this.closed) return` or `if (this.attempt !== attempt) return` in the catch: what failed is over,
+/// or a newer one took its place.
+fn nobody_waits(cx: &Cx, exit: NodeId, clause: &CatchClause) -> bool {
+    let guard = cx.ancestors(exit).take_while(|(id, _)| *id != clause.node_id.get()).find_map(|(_, kind)| match kind {
+        AstKind::IfStatement(guard) => Some(guard),
+        _ => None,
+    });
+    guard.is_some_and(|guard| {
+        guard.consequent.span().contains_inclusive(cx.semantic.nodes().kind(exit).span())
+            && (is_over(&guard.test) || superseded(&guard.test))
+    })
+}
+
+fn is_over(test: &Expression) -> bool {
+    let name = match test.get_inner_expression() {
+        Expression::Identifier(id) => id.name.as_str(),
+        Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+        _ => return false,
+    };
+    super::words(name).last().is_some_and(|word| OVER.contains(&word.as_str()))
+}
+
+/// A member compared with a local of the same name: `this.attempt !== attempt`.
+fn superseded(test: &Expression) -> bool {
+    let Expression::BinaryExpression(b) = test.get_inner_expression() else { return false };
+    let names = |member: &Expression, local: &Expression| {
+        matches!((member.get_inner_expression(), local.get_inner_expression()),
+            (Expression::StaticMemberExpression(m), Expression::Identifier(id)) if m.property.name == id.name)
+    };
+    // With `===` it is the current one that failed.
+    matches!(b.operator, BinaryOperator::StrictInequality | BinaryOperator::Inequality)
+        && (names(&b.left, &b.right) || names(&b.right, &b.left))
+}
+
+/// `try { await write(text); return true } catch { return false }`: the function's answer is whether it failed.
+fn answers_whether_it_worked(cx: &Cx, clause: &CatchClause) -> bool {
+    let AstKind::TryStatement(t) = cx.parent(clause.node_id.get()).1 else { return false };
+    let answer = |statements: &[Statement]| match statements.last() {
+        Some(Statement::ReturnStatement(r)) => match r.argument.as_ref().map(Expression::get_inner_expression) {
+            Some(Expression::BooleanLiteral(b)) => Some(b.value),
+            _ => None,
+        },
+        _ => None,
+    };
+    clause.body.body.len() == 1 && answer(&t.block.body).is_some_and(|worked| answer(&clause.body.body) == Some(!worked))
 }
 
 fn discarded(cx: &Cx, call: NodeId) -> bool {

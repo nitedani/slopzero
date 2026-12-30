@@ -1036,6 +1036,8 @@ pub struct Function {
     pub content: u64,
     /// The class it is a member of.
     pub class: Option<String>,
+    /// A `static` member, called on the class and not on its instances.
+    pub on_class: bool,
     /// The function it is written in, by index.
     pub parent: Option<usize>,
     /// Passed straight to a call, or called where it is written: it runs as part of its parent.
@@ -1218,6 +1220,8 @@ pub struct Call {
     pub memo_guarded: bool,
     /// A statement of its own: `f()`, `await f()`, `const x = f()` or `return f()`, not part of a larger expression.
     pub step: bool,
+    /// Where this step runs, the step before it in the file did not: they are on two branches.
+    pub alternative: bool,
     pub span: Span,
     /// What it passes at each position.
     pub shapes: Vec<ArgShape>,
@@ -1288,6 +1292,9 @@ pub struct TypeDecl {
     pub fields: Vec<Field>,
     /// Members other modules should not read: `private`, `protected`, or named with a leading `_`.
     pub private_members: Vec<Member>,
+    /// Members that hold a function for others to assign: `onEnd?: () => void`, or a class field that
+    /// starts empty or as a function that does nothing.
+    pub slots: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1302,6 +1309,8 @@ pub struct Field {
 #[derive(Clone, Debug)]
 pub struct Member {
     pub name: String,
+    /// `static`: read on the class and not on its instances.
+    pub on_class: bool,
     pub span: Span,
 }
 
@@ -1310,6 +1319,8 @@ pub struct Member {
 pub struct MemberRead {
     pub receiver: TypeRef,
     pub name: String,
+    /// `x` is the class itself.
+    pub on_class: bool,
     /// The class the read is written in.
     pub class: Option<String>,
     pub span: Span,

@@ -1,7 +1,7 @@
 //! What a rule reports, and the identity that baselines, suppressions and subtraction rely on.
 
 use crate::model::RepoPath;
-use crate::rules::{RULES, Rule};
+use crate::rules::{Priority, RULES, Rule};
 use std::fmt;
 
 /// A registered rule. Ordered and compared by its id.
@@ -141,6 +141,8 @@ pub struct Evidence {
     pub changes: Changes,
     pub safe: Option<Box<SafeCase>>,
     pub reason: Option<String>,
+    /// The code may be right, and the message says what to look at. Never a P1.
+    pub doubtful: bool,
 }
 
 pub type Changes = std::collections::BTreeMap<usize, std::collections::BTreeMap<String, serde_json::Value>>;
@@ -182,6 +184,11 @@ impl Finding {
     /// The content, or `None` for a finding about its whole file, whose content is its path's hash.
     pub fn subject(&self) -> Option<u64> {
         (self.content != xxhash_rust::xxh3::xxh3_64(self.path.as_str().as_bytes())).then_some(self.content)
+    }
+
+    /// `priority`, the rule's, or a lower one for a finding that may be wrong.
+    pub fn priority(&self, priority: Priority) -> Priority {
+        if self.evidence.doubtful { priority.max(Priority::P2) } else { priority }
     }
 
     pub fn key(&self) -> Key {

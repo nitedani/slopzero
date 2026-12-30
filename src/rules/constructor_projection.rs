@@ -198,7 +198,8 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         };
         let keys_joined = family.keys.join(", ");
         let message = format!(
-            "{} files repeat `new {}({{ {keys_joined} }}{extra_suffix})` with the same ordered option keys",
+            "{} calls in {} files repeat `new {}({{ {keys_joined} }}{extra_suffix})` with the same ordered option keys",
+            family.members.len(),
             distinct_files.len(),
             family.class_name,
         );

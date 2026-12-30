@@ -31,7 +31,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         }
         let gives = function.returns.as_deref().is_some_and(gives_value);
         let discarded = sites.iter().all(|(caller, call)| program.function(*caller).calls[*call].discarded);
-        if !gives || !discarded || returns_argument(program, id) {
+        // Tests that call it for what it does say nothing about what production code needs.
+        let in_production = sites.iter().any(|(caller, _)| program.files[program.calls.functions[*caller].0].kind == FileKind::Source);
+        if !gives || !discarded || !in_production || returns_argument(program, id) {
             continue;
         }
         let message = format!("{} calls, none uses what it returns", sites.len());

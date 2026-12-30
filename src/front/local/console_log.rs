@@ -42,10 +42,23 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if callee.property.name == "log"
             && matches!(callee.object.get_inner_expression(), Expression::Identifier(id) if id.name == "console")
             && !in_printer(cx, node.id())
+            && !names_its_source(call)
         {
             out.push(cx.finding(&RULE, node.id(), "`console.log` in source code".to_string()));
         }
     }
+}
+
+/// `console.log('@acme/live: publishing works again')` tells the app's log who speaks: it is meant to be read.
+fn names_its_source(call: &oxc_ast::ast::CallExpression) -> bool {
+    let text = match call.arguments.first().and_then(|a| a.as_expression()).map(|e| e.get_inner_expression()) {
+        Some(Expression::StringLiteral(s)) => s.value.as_str().unwrap_or_default(),
+        Some(Expression::TemplateLiteral(t)) => t.quasis.first().map_or("", |q| q.value.raw.as_str()),
+        _ => return false,
+    };
+    let Some((source, rest)) = text.split_once(": ").or_else(|| text.strip_prefix('[')?.split_once("] ")) else { return false };
+    let package = source.contains('/') && source.starts_with('@') || text.starts_with('[');
+    package && !source.contains(' ') && rest.split_whitespace().count() >= 3
 }
 
 /// The call is in a function named `*log*`/`*debug*`/`*print*`/`*report*`/`*summary*`,

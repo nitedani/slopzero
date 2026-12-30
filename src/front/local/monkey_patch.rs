@@ -29,6 +29,9 @@ pub static RULE: Rule = Rule {
 const GLOBAL_OBJECTS: &[&str] = &["window", "globalThis", "global", "self"];
 const MODULE_GLOBALS: &[&str] = &["module", "exports"];
 
+/// The finding that a callback the object's type declares for others to assign answers.
+pub const REPLACES_METHOD: &str = "this replaces a method of an object the module does not own";
+
 #[derive(PartialEq)]
 enum Owner {
     Module,
@@ -58,7 +61,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                     (_, Owner::Parameter, _) if is_define_property_utility(cx, node.id(), call) => continue,
                     // A descriptor that only sets an ordinary value is an assignment, judged as one.
                     (_, Owner::Parameter | Owner::Import, Some(value)) if !is_function_value(value) => continue,
-                    (_, Owner::Parameter | Owner::Import, Some(_)) => "this replaces a method of an object the module does not own",
+                    (_, Owner::Parameter | Owner::Import, Some(_)) => REPLACES_METHOD,
                     _ => "this defines a property on an object the module does not own",
                 }
             }
@@ -88,7 +91,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 match (prototype_of_foreign(cx, object), owner(cx, object)) {
                     (true, _) => "this patches another class's prototype",
                     (_, Owner::Global) if new_global || behavior => "this patches a global",
-                    (_, Owner::Parameter | Owner::Import) if behavior => "this replaces a method of an object the module does not own",
+                    (_, Owner::Parameter | Owner::Import) if behavior => REPLACES_METHOD,
                     _ => continue,
                 }
             }
@@ -268,11 +271,17 @@ fn plain_value<'b, 'a>(arguments: &'b [Argument<'a>]) -> Option<&'b Expression<'
     value.filter(|_| flags == 3)
 }
 
-/// `onclose`, `onBytes`: a property that holds a callback for its owner to call, there to be assigned.
+/// Last words of a property that holds a function its owner asks: `doc.gcFilter`, `list.comparator`.
+const CALLBACK_NOUNS: &[&str] = &["filter", "handler", "listener", "callback", "comparator", "predicate"];
+
+/// `onclose`, `onBytes`, `gcFilter`: a property that holds a callback for its owner to call, there to be assigned.
 fn is_handler_slot(name: &str) -> bool {
     name.strip_prefix("on").is_some_and(|event| {
         event.starts_with(|c: char| c.is_ascii_uppercase()) || event.len() >= 3 && event.chars().all(|c| c.is_ascii_lowercase())
-    })
+    }) || {
+        let words = super::words(name);
+        words.len() > 1 && words.last().is_some_and(|last| CALLBACK_NOUNS.contains(&last.as_str()))
+    }
 }
 
 fn is_symbol_for(e: &Expression) -> bool {

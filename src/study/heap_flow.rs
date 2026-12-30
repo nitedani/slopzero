@@ -198,14 +198,14 @@ impl<'p> Trace<'p> {
 
     // Follow the returned value of a linked helper, excluding arguments it discarded.
     pub fn dependencies(&self, v: Value) -> BTreeSet<Value> {
-        self.dependencies_without(v, UNKNOWN)
+        self.dependencies_without(v, |_| false)
     }
 
-    pub fn dependencies_without(&self, v: Value, cut: Value) -> BTreeSet<Value> {
+    pub fn dependencies_without(&self, v: Value, cut: impl Fn(Value) -> bool) -> BTreeSet<Value> {
         let mut seen = BTreeSet::new();
         let mut stack = vec![v];
         while let Some(v) = stack.pop() {
-            if v == UNKNOWN || v == cut || !seen.insert(v) {
+            if v == UNKNOWN || cut(v) || !seen.insert(v) {
                 continue;
             }
             match &self.values[v] {

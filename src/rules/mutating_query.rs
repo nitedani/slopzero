@@ -4,8 +4,9 @@
 
 use super::{Category, Lane, Priority, Rule, Run, at_function};
 use crate::finding::{Finding, Span, Witness};
-use crate::model::{FileFacts, FileKind, Function, FunctionId, Mutation, MutationKind, Program};
+use crate::model::{FileFacts, FileKind, Function, FunctionId, Mutation, MutationKind, Owner, Program};
 use crate::program::calls::nonlocal_writes;
+use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "mutating-query",
@@ -105,19 +106,25 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
             f.writes.iter().filter(|w| w.memo_guarded).map(|w| w.span).chain(f.calls.iter().filter(|c| c.memo_guarded).map(|c| c.span))
         })
         .collect();
-    let changed = |m: &Mutation| {
+    let mut fills = BTreeSet::from([id]);
+    let changed = |m: &Mutation, fills: &mut BTreeSet<FunctionId>| {
         m.span.filter(|s| {
             m.kind != MutationKind::None
                 && !memo.iter().any(|g| g.contains(*s))
                 && !is_epoch_cache_revalidation(text, function.span, *s)
                 && !is_lazy_init_write(text, function.span, *s, "")
+                && !calls_only_fill_caches(program, id, fills)
         })
     };
     let mut found: Vec<(Span, String)> = Vec::new();
     for (i, param) in summary.params.iter().enumerate() {
-        if let Some(span) = changed(&param.mutates) {
-            let name = function.params.get(i).and_then(|p| p.name.as_deref()).unwrap_or("a parameter");
-            if is_benign_query_write_target(name) {
+        // An object that changes itself when asked, as a client that keeps count of its calls does.
+        if param.mutates.kind == MutationKind::Own {
+            continue;
+        }
+        if let Some(span) = changed(&param.mutates, &mut fills) {
+            let name = function.params.get(i).and_then(|p| p.name.as_deref());
+            if name.is_some_and(is_benign_query_write_target) {
                 continue;
             }
             if function.params.get(i).is_some_and(|p| p.rest) {
@@ -126,13 +133,76 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
                     continue;
                 }
             }
-            found.push((span, format!("its parameter `{name}`")));
+            let text = match name {
+                Some(name) => format!("its parameter `{name}`"),
+                None => "what its caller passes it".to_string(),
+            };
+            found.push((span, text));
         }
     }
-    if let Some(span) = changed(&summary.this.mutates) {
+    if let Some(span) = changed(&summary.this.mutates, &mut fills) {
         found.push((span, "`this`".to_string()));
     }
     found.into_iter().min_by_key(|(span, _)| span.start)
+}
+
+/// Whether all that the functions `id` calls change of what they are given is a cache they fill:
+/// `getAll(refs)` that asks `this.get(ref)`, which keeps each answer. `seen` is what is asked already.
+fn calls_only_fill_caches(program: &Program, id: FunctionId, seen: &mut BTreeSet<FunctionId>) -> bool {
+    let mut called = false;
+    for &inner in &program.calls.inner[id] {
+        for (index, call) in program.function(inner).calls.iter().enumerate() {
+            let Some(target) = target(program, inner, index) else { continue };
+            let summary = &program.summaries[target];
+            let on_own = matches!(call.receiver, Owner::Local | Owner::Param);
+            let changes_this = !on_own && summary.this.mutates.kind != MutationKind::None;
+            if !changes_this && !summary.params.iter().any(|p| p.mutates.kind > MutationKind::Own) {
+                continue;
+            }
+            called = true;
+            if seen.insert(target)
+                && (!nonlocal_writes(&program.files, &program.calls, target).is_empty()
+                    || changes_without_call(program, target)
+                    || !calls_only_fill_caches(program, target, seen))
+            {
+                return false;
+            }
+        }
+    }
+    called || seen.len() > 1
+}
+
+/// The function of the program that call `index` of `caller` runs, as the linker or the type checker resolved it.
+fn target(program: &Program, caller: FunctionId, index: usize) -> Option<FunctionId> {
+    let checked = || {
+        let span = program.function(caller).calls[index].span;
+        let types = &program.files[program.calls.functions[caller].0].oracle_types;
+        crate::front::oracle::implementation(program, types.get(&(span.start, span.end))?.callee?)
+    };
+    program.calls.targets[caller][index].or_else(checked)
+}
+
+/// A change of its parameters or `this` that `id` makes itself, outside a cache filling itself.
+fn changes_without_call(program: &Program, id: FunctionId) -> bool {
+    let summary = &program.summaries[id];
+    let inner = || program.calls.inner[id].iter().map(|f| program.function(*f));
+    let params = summary.params.iter().map(|p| &p.mutates).filter(|m| m.kind > MutationKind::Own);
+    params.chain(Some(&summary.this.mutates).filter(|m| m.kind != MutationKind::None)).any(|m| {
+        let Some(span) = m.span else { return true };
+        let filled = inner().any(|f| {
+            f.writes.iter().any(|w| w.memo_guarded && w.span.contains(span))
+                || f.calls.iter().any(|c| c.memo_guarded && c.span.contains(span))
+        });
+        // `Object.assign(page, …)` runs no function of the program: the change is made here. In
+        // `refs.map((ref) => this.get(ref))` the callback makes it, whose calls are looked at too.
+        let inside = &program.calls.inner[id];
+        let runs_callback = || inside.iter().any(|&f| f != id && span.contains(program.function(f).span));
+        let by_call = inside.iter().any(|&f| {
+            let calls = &program.function(f).calls;
+            calls.iter().enumerate().any(|(i, c)| c.span == span && (target(program, f, i).is_some() || runs_callback()))
+        });
+        !filled && !by_call
+    })
 }
 
 /// Idempotent lazy initialization (`x ??= init()`, `x ||= init()`, `if (!x) x = init()`,

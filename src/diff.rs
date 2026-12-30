@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 pub struct Reported {
     pub finding: Finding,
-    /// The policy's priority for the finding's rule in the finding's package.
+    /// The policy's priority for the finding's rule in the finding's package, below P1 for a doubtful finding.
     pub priority: Priority,
     pub status: Status,
     /// The base's total measure under the same key; 0 when new.
@@ -31,7 +31,7 @@ fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program,
 
 /// `None` when the policy turns the finding's rule off in the finding's package.
 fn priority(finding: &Finding, head: &Program, policy: &Policy) -> Option<Priority> {
-    policy.priority(finding.rule, &finding.path, head.profile(&finding.path))
+    policy.priority(finding.rule, &finding.path, head.profile(&finding.path)).map(|priority| finding.priority(priority))
 }
 
 /// The delta rules' findings on the change from `base` to `head`, for the gate.

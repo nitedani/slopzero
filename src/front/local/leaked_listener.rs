@@ -1,7 +1,9 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run, lexicon};
-use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
+use oxc_ast::ast::{
+    Argument, AssignmentTarget, Class, Expression, MethodDefinition, MethodDefinitionKind, ObjectPropertyKind, TSAccessibility,
+};
 use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
@@ -121,10 +123,15 @@ fn returns_disposer(cx: &Cx, function: NodeId) -> bool {
 }
 
 /// A target created in the same function lives and dies with it, and so does one an emitter
-/// hands to a callback, such as a request's `req` and `res`.
+/// hands to a callback, such as a request's `req` and `res`, and in a constructor the new instance
+/// itself and an emitter it makes for itself.
 fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
     let id = match target.get_inner_expression() {
         Expression::CallExpression(_) | Expression::NewExpression(_) => return true,
+        Expression::ThisExpression(_) => return constructor(cx, function).is_some(),
+        Expression::StaticMemberExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) => {
+            return constructor(cx, function).is_some_and(|(_, class)| makes_itself(cx, class, &m.property.name));
+        }
         Expression::StaticMemberExpression(m) => return is_local(cx, &m.object, function, bin),
         Expression::ComputedMemberExpression(m) => return is_local(cx, &m.object, function, bin),
         Expression::ChainExpression(c) => match &c.expression {
@@ -153,7 +160,9 @@ fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
             owner.is_some_and(|owner| {
                 cx.is_callback(owner)
                     || matches!(id.name.as_str(), "req" | "res" | "socket" | "stream" | "child" | "page" | "proc")
+                    || is_listener(cx, owner)
                     || helper_takes_local_emitter(cx, owner, declaration)
+                    || private_constructor_takes_local_emitter(cx, owner, declaration)
             })
         }
         AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
@@ -162,6 +171,84 @@ fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// The method and the class of `function`, when it is a constructor.
+fn constructor<'a>(cx: &Cx<'_, 'a>, function: NodeId) -> Option<(&'a MethodDefinition<'a>, &'a Class<'a>)> {
+    let (method, AstKind::MethodDefinition(m)) = cx.parent(function) else { return None };
+    if m.kind != MethodDefinitionKind::Constructor {
+        return None;
+    }
+    cx.ancestors(method).find_map(|(_, kind)| match kind {
+        AstKind::Class(class) => Some((m, class)),
+        _ => None,
+    })
+}
+
+/// Everything `class` puts in `this.name` is an object it makes with `new`.
+fn makes_itself(cx: &Cx, class: &Class, name: &str) -> bool {
+    let mut made = Vec::new();
+    for node in cx.in_span(class.span) {
+        match node.kind() {
+            AstKind::PropertyDefinition(p) if super::key_name(&p.key) == Some(name) => made.extend(p.value.as_ref()),
+            AstKind::AssignmentExpression(e)
+                if matches!(&e.left, AssignmentTarget::StaticMemberExpression(m)
+                    if m.property.name == name && matches!(m.object.get_inner_expression(), Expression::ThisExpression(_))) =>
+            {
+                made.push(&e.right)
+            }
+            _ => {}
+        }
+    }
+    !made.is_empty() && made.iter().all(|value| matches!(value.get_inner_expression(), Expression::NewExpression(_)))
+}
+
+/// `emitter.on('connection', attach)`: `function` is itself a listener, which gets what its emitter made.
+fn is_listener(cx: &Cx, function: NodeId) -> bool {
+    let Some(symbol) = cx.function_symbol(function) else { return false };
+    if cx.enclosing_function(cx.semantic.scoping().symbol_declaration(symbol)).is_none() && cx.is_exported(symbol) {
+        return false;
+    }
+    let mut references = cx.semantic.scoping().get_resolved_references(symbol).filter(|r| !r.is_type()).peekable();
+    references.peek().is_some()
+        && references.all(|r| {
+            matches!(cx.parent(r.node_id()).1, AstKind::CallExpression(call)
+                if matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+                    if lexicon::LISTENS.contains(&m.property.name.as_str()) || m.property.name == "prependListener"))
+        })
+}
+
+/// A private constructor whose every `new` in the class passes an emitter the calling function made.
+fn private_constructor_takes_local_emitter(cx: &Cx, function: NodeId, param_node: NodeId) -> bool {
+    let Some((method, class)) = constructor(cx, function) else { return false };
+    if method.accessibility != Some(TSAccessibility::Private) {
+        return false;
+    }
+    let span = cx.semantic.nodes().kind(param_node).span();
+    let Some(index) = method.value.params.items.iter().position(|p| p.span == span) else { return false };
+    let Some(name) = &class.id else { return false };
+    let scoping = cx.semantic.scoping();
+    let mut calls = cx
+        .in_span(class.span)
+        .filter_map(|n| match n.kind() {
+            AstKind::NewExpression(e) if e.callee.is_specific_id(&name.name) => Some((n.id(), e)),
+            _ => None,
+        })
+        .peekable();
+    calls.peek().is_some()
+        && calls.all(|(call, e)| {
+            let Some(Expression::Identifier(id)) =
+                e.arguments.get(index).and_then(Argument::as_expression).map(|a| a.get_inner_expression())
+            else {
+                return false;
+            };
+            id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|symbol| {
+                let declaration = scoping.symbol_declaration(symbol);
+                matches!(cx.semantic.nodes().kind(declaration), AstKind::VariableDeclarator(_))
+                    && cx.enclosing_function(declaration).is_some()
+                    && cx.enclosing_function(declaration) == cx.enclosing_function(call)
+            })
+        })
 }
 
 /// A non-exported helper function whose parameter at `param_node` is only ever called in this file

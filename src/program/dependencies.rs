@@ -261,6 +261,8 @@ pub(crate) fn precise_file_deps_runtime(program: &Program, file: FileId) -> BTre
     for target in program.calls.targets[program.functions_of(file)].iter().flatten().flatten() {
         out.insert(program.calls.functions[*target].0);
     }
+    // A method called on a type-only import: the caller's summary reads the method's.
+    out.extend(program.files[file].oracle_types.values().filter_map(|answer| answer.callee).map(|(file, _)| file));
     for (imp_idx, target, kind) in program.imports.of(file) {
         let imp = &program.files[file].imports[imp_idx];
         if matches!(kind, crate::model::EdgeKind::Type | crate::model::EdgeKind::Mock) || imp.type_only {

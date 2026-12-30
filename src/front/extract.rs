@@ -301,15 +301,26 @@ fn destructured_uses(cx: &Cx, call: NodeId) -> Uses {
         (id, parent) = cx.parent(id);
     }
     let all = Uses::All { type_only: false };
+    let destructured = |pattern: &BindingPattern| match pattern {
+        BindingPattern::ObjectPattern(pattern) if pattern.rest.is_none() => pattern
+            .properties
+            .iter()
+            .map(|p| p.key.static_name().and_then(|n| n.as_str().map(String::from)).ok_or(()))
+            .collect::<Result<Vec<_>, _>>(),
+        _ => Err(()),
+    };
     let names = match parent {
-        AstKind::VariableDeclarator(d) => match &d.id {
-            BindingPattern::ObjectPattern(pattern) if pattern.rest.is_none() => pattern
-                .properties
-                .iter()
-                .map(|p| p.key.static_name().and_then(|n| n.as_str().map(String::from)).ok_or(()))
-                .collect::<Result<Vec<_>, _>>(),
-            _ => Err(()),
-        },
+        AstKind::VariableDeclarator(d) => destructured(&d.id),
+        // `import('./x').then(({ load }) => load)` reads the module in the callback.
+        AstKind::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "then" | "catch" | "finally") => {
+            match cx.parent(cx.parent(id).0).1 {
+                AstKind::CallExpression(then) if m.property.name == "then" => match then.arguments.first() {
+                    Some(Argument::ArrowFunctionExpression(f)) => f.params.items.first().map_or(Err(()), |p| destructured(&p.pattern)),
+                    _ => Err(()),
+                },
+                _ => Err(()),
+            }
+        }
         AstKind::StaticMemberExpression(m) => Ok(vec![m.property.name.to_string()]),
         _ => Err(()),
     };

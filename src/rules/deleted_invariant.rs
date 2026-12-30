@@ -4,11 +4,15 @@
 //! A check still holds when it moved into a function of the same package that the function calls,
 //! when the parameter it tested now has a declared type that guarantees it, when the function no
 //! longer reads the value it tested, or when it became an early `return` or `throw` on that test.
+//!
+//! Where another package may check the value now, or a parameter the check tested is gone,
+//! the finding is doubtful: it says where to look, and no replacement is ever taken on trust.
 
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::correspondence::Correspondence;
-use crate::finding::{Finding, Witness};
-use crate::model::{AssertCall, Function, FunctionId, Param, Program, RepoPath};
+use crate::finding::{Finding, Span, Witness};
+use crate::front::oracle::implementation;
+use crate::model::{AssertCall, Call, Function, FunctionId, Param, Program, RepoPath};
 use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
@@ -76,23 +80,44 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
         }
         let text = base.snapshot.text(base_path).map_or("", |t| &t[..]);
         let body = head.snapshot.text(path).map_or("", |t| &t[function.span.start as usize..function.span.end as usize]);
+        let source = |span: Span| head.snapshot.text(path).map_or("", |t| &t[span.start as usize..span.end as usize]);
         let typed = narrowed(&before.params, &function.params);
         // Still in place: guaranteed by a parameter's type, over a value the function no longer
         // reads, or turned into an early exit.
-        let (excused, mut removed): (Vec<_>, Vec<_>) = removed.into_iter().partition(|a| {
+        let (excused, removed): (Vec<_>, Vec<_>) = removed.into_iter().partition(|a| {
             let call = &text[a.span.start as usize..a.span.end as usize];
+            // `assert(false)` checks no value: it marks a line as never reached, and another still does.
+            if condition(call).trim() == "false" && now.own.iter().any(|b| condition(source(b.span)).trim() == "false") {
+                return true;
+            }
             typed.iter().any(|name| mentions(call, name)) || gone(condition(call), body) || guarded(condition(call), body)
         });
         let lost = loss.saturating_sub(excused.len()).min(removed.len());
         if lost == 0 {
             continue;
         }
-        // A check rewritten with the same callee is the likelier stand-in, so the others are reported first.
+        // A check rewritten with the same callee is the likelier stand-in, so the others are reported
+        // first, and those with nothing like them before the doubtful ones.
         let added: Vec<&str> =
             now.all.iter().filter(|a| !then.all.iter().any(|b| b.content == a.content)).map(|a| a.callee.as_str()).collect();
-        removed.sort_by_key(|a| added.contains(&a.callee.as_str()));
+        let new_calls = new_checking_calls(places, id, base_id);
+        let mut removed: Vec<(&AssertCall, Option<Doubt>)> = removed
+            .into_iter()
+            .map(|a| {
+                let call = &text[a.span.start as usize..a.span.end as usize];
+                (a, replaced(a, call, body, &new_calls).or_else(|| tested_gone_param(call, before, function, body)))
+            })
+            .collect();
+        removed.sort_by_key(|(a, doubt)| (added.contains(&a.callee.as_str()), doubt.is_some()));
         removed.truncate(lost);
-        report((path, base_path), function, &removed, out);
+        let (doubtful, lost): (Vec<_>, Vec<_>) = removed.into_iter().partition(|(_, doubt)| doubt.is_some());
+        let lost: Vec<&AssertCall> = lost.into_iter().map(|(a, _)| a).collect();
+        if !lost.is_empty() {
+            report((path, base_path), function, &lost, out);
+        }
+        for (check, doubt) in doubtful {
+            report_doubtful((path, base_path), function, check, doubt.expect("partitioned by it"), out);
+        }
     }
 }
 
@@ -105,6 +130,121 @@ fn report((path, base_path): (&RepoPath, &RepoPath), function: &Function, remove
     finding.witness =
         removed.iter().map(|a| Witness { path: base_path.clone(), span: a.span, note: format!("`{}` at base", a.callee) }).collect();
     out.push(finding);
+}
+
+/// Why a lost check may be fine.
+enum Doubt<'p> {
+    /// This new call gets the value and checks what it is given.
+    Replaced { by: &'p str, span: Span },
+    /// This parameter, one of the values the check tested, is gone.
+    ParamGone(&'p str),
+}
+
+fn report_doubtful(
+    (path, base_path): (&RepoPath, &RepoPath),
+    function: &Function,
+    check: &AssertCall,
+    doubt: Doubt,
+    out: &mut Vec<Finding>,
+) {
+    let (name, callee) = (function.label(), &check.callee);
+    let mut witness = vec![Witness { path: base_path.clone(), span: check.span, note: format!("`{callee}` at base") }];
+    let message = match doubt {
+        Doubt::Replaced { by, span } => {
+            witness.push(Witness { path: path.clone(), span, note: format!("`{by}` gets the same value") });
+            format!(
+                "`{name}` lost its check `{callee}`, and a new call to `{by}` gets the same value: make sure it rejects what the old one did"
+            )
+        }
+        Doubt::ParamGone(param) => {
+            format!(
+                "`{name}` lost its check `{callee}` along with `{param}`, a parameter it tested: make sure the rest of the test isn't needed any more"
+            )
+        }
+    };
+    let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, &format!("{callee}?"), message);
+    finding.witness = witness;
+    finding.evidence.doubtful = true;
+    out.push(finding);
+}
+
+struct MadeCall<'p> {
+    call: &'p Call,
+    text: &'p str,
+    target: FunctionId,
+}
+
+/// The calls the head added to `id` that reach a function which throws on what it is given.
+fn new_checking_calls<'p>(places: &Correspondence<'p>, id: FunctionId, base_id: FunctionId) -> Vec<MadeCall<'p>> {
+    let (head, base) = (places.after(), places.before());
+    let (mut now, mut then) = (calls(head, id), calls(base, base_id));
+    // Each call at base is one of these: the one as written, else any to the same function.
+    for as_written in [true, false] {
+        now.retain(|call| {
+            let same =
+                |old: &MadeCall| places.origin(call.target) == Some(old.target) && (!as_written || squash(call.text) == squash(old.text));
+            then.iter().position(same).map(|i| then.swap_remove(i)).is_none()
+        });
+    }
+    now.retain(|call| checks_its_input(head, call.target));
+    now
+}
+
+/// The calls `id` and its callbacks make, with the functions they reach. TypeScript alone knows a method of a typed field.
+fn calls(program: &Program, id: FunctionId) -> Vec<MadeCall<'_>> {
+    let mut out = Vec::new();
+    let Some(source) = program.snapshot.text(program.function_path(id)) else { return out };
+    for &inner in &program.calls.inner[id] {
+        let types = &program.files[program.calls.functions[inner].0].oracle_types;
+        for (call, target) in program.function(inner).calls.iter().zip(&program.calls.targets[inner]) {
+            let typed = || implementation(program, types.get(&(call.span.start, call.span.end))?.callee?);
+            let text = &source[call.span.start as usize..call.span.end as usize];
+            out.extend(target.or_else(typed).map(|target| MadeCall { call, text, target }));
+        }
+    }
+    out
+}
+
+/// `id` throws or asserts on one of its parameters.
+fn checks_its_input(program: &Program, id: FunctionId) -> bool {
+    let function = program.function(id);
+    let Some(text) = program.snapshot.text(program.function_path(id)) else { return false };
+    let source = |span: Span| &text[span.start as usize..span.end as usize];
+    let members = function.params.iter().flat_map(|p| &p.members).map(|m| m.name.as_str());
+    let given: Vec<&str> = function.params.iter().filter_map(|p| p.name.as_deref()).chain(members).collect();
+    let throws = exits(source(function.span)).into_iter().filter(|(_, exit)| exit.starts_with("throw")).map(|(test, _)| test);
+    let asserts = function.invariants.iter().map(|a| condition(source(a.span)));
+    throws.chain(asserts).any(|test| given.iter().any(|name| mentions(test, name)))
+}
+
+/// A new checking call gets every value that `check` was given and `body` still reads.
+fn replaced<'p>(check: &AssertCall, text: &str, body: &str, new_calls: &[MadeCall<'p>]) -> Option<Doubt<'p>> {
+    // The message of a plain assertion isn't checked.
+    let given = match check.callee.as_str() {
+        "assert" | "assertUsage" | "invariant" => condition(text),
+        _ => text.split_once('(').map_or("", |(_, given)| given),
+    };
+    let read = paths(body);
+    let within = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    let mut values = paths(given);
+    values.retain(|value| read.iter().any(|path| within(path, value) || within(value, path)));
+    let gets = |call: &MadeCall| {
+        let passed = paths(call.text);
+        values.iter().all(|value| passed.iter().any(|path| within(value, path)))
+    };
+    let call = new_calls.iter().find(|call| !values.is_empty() && gets(call))?.call;
+    Some(Doubt::Replaced { by: &call.name, span: call.span })
+}
+
+/// The parameter that the check `text` tested and the head no longer takes, unless it takes another in its place.
+fn tested_gone_param<'p>(text: &str, before: &'p Function, after: &Function, body: &str) -> Option<Doubt<'p>> {
+    let named = |function: &Function, name: &Option<String>| function.params.iter().any(|p| p.name == *name);
+    if !after.params.iter().all(|p| named(before, &p.name)) {
+        return None;
+    }
+    let gone = before.params.iter().filter(|p| !named(after, &p.name)).filter_map(|p| p.name.as_deref());
+    let tested = condition(text);
+    gone.into_iter().find(|name| mentions(tested, name) && !mentions(body, name)).map(Doubt::ParamGone)
 }
 
 /// The checks `id` runs: its own, its callbacks', and those of every function of its package it reaches.
@@ -313,6 +453,32 @@ fn subjects(condition: &str) -> Vec<&str> {
     read.map(|(name, _)| name).collect()
 }
 
+/// The values `text` reads: `req.data` in `req.data.trim()`, `.enabled` in `this.enabled`.
+fn paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut end = None;
+    for (name, member) in identifiers(text) {
+        let at = name.as_ptr() as usize - text.as_ptr() as usize;
+        let called = text[at + name.len()..].trim_start_matches(['?', '.']).trim_start().starts_with('(');
+        let follows =
+            member && end.is_some_and(|end: usize| text[end..at].chars().all(|c| c.is_whitespace() || matches!(c, '.' | '?' | '!')));
+        end = Some(at + name.len());
+        match out.last_mut() {
+            // A method belongs to what it is called on.
+            _ if called => end = None,
+            Some(path) if follows => {
+                path.push('.');
+                path.push_str(name);
+            }
+            _ if !member && GLOBALS.contains(&name) => end = None,
+            _ if member && !text[..at].trim_end_matches(['.', '?', '!']).ends_with("this") => end = None,
+            _ if member => out.push(format!(".{name}")),
+            _ => out.push(name.to_string()),
+        }
+    }
+    out
+}
+
 /// `condition` with each of its subjects written `_`: the predicate it applies, whatever it applies it to.
 fn predicate(condition: &str) -> String {
     let mut out = String::new();
@@ -344,7 +510,7 @@ fn guarded(condition: &str, body: &str) -> bool {
     let condition = condition.strip_prefix('!').unwrap_or(condition);
     let subjects = subjects(condition);
     let applied = predicate(condition);
-    exits(body).iter().any(|test| {
+    exits(body).into_iter().any(|(test, _)| {
         let read = identifiers(test);
         let tested = subjects.iter().all(|s| read.iter().any(|(name, _)| name == s));
         let specific = !subjects.is_empty() || applied.contains('(');
@@ -354,8 +520,8 @@ fn guarded(condition: &str, body: &str) -> bool {
     })
 }
 
-/// The tests of the `if (…) return` and `if (…) throw` statements in `body`.
-fn exits(body: &str) -> Vec<&str> {
+/// The tests of the `if (…) return` and `if (…) throw` statements in `body`, each with the text from its exit on.
+fn exits(body: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     for (at, _) in body.match_indices("if") {
         let boundary = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
@@ -377,7 +543,7 @@ fn exits(body: &str) -> Vec<&str> {
         };
         let then = body[close + 1..].trim_start().trim_start_matches('{').trim_start();
         if then.starts_with("return") || then.starts_with("throw") {
-            out.push(&body[open + 1..close]);
+            out.push((&body[open + 1..close], then));
         }
     }
     out

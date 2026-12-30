@@ -2,7 +2,7 @@
 
 Run `slopzero --list-rules` to list all 523 rules or `slopzero --explain floating-promise` for one example and its fix.
 
-P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
+P1 is the highest priority and P4 the lowest. A finding that a look at the code may clear is at most P2, and its message says what to look at. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
 `monkey-patch`, `unload-listener` and `weak-boundary-type` check libraries only, and `barrel-bloat` apps only. A package is a library when its manifest has `exports`, `main`, `module` or `bin` and is not `private`.
 

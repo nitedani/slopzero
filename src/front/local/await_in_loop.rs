@@ -41,11 +41,75 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 || matches!(kind, AstKind::ExpressionStatement(s) if s.span == body);
             direct && awaits.all(|n| write_target(cx, n.id(), loop_.span).is_some_and(|other| other == target))
         });
-        if !ordered && !carries_value(cx, node.id(), loop_.span, body) {
+        if !ordered
+            && !carries_value(cx, node.id(), loop_.span, body)
+            && !paces(cx, first_await.id())
+            && !continues_sequence(cx, node.id(), first_await.id())
+            && !said_in_order(cx, loop_.span)
+        {
             let message = "each iteration waits for the last although they share no value".to_string();
             out.push(cx.finding(&RULE, first_await.id(), message));
         }
     }
+}
+
+fn awaited<'b, 'a>(kind: &'b AstKind<'a>) -> Option<&'b Expression<'a>> {
+    match kind {
+        AstKind::AwaitExpression(e) => Some(e.argument.get_inner_expression()),
+        _ => None,
+    }
+}
+
+/// `await sleep(140)` waits on purpose, and `await answers[i]` waits for work that began before the loop.
+fn paces(cx: &Cx, await_: NodeId) -> bool {
+    const PAUSES: &[&str] = &["sleep", "wait", "delay", "pause", "timeout", "tick"];
+    match awaited(&cx.semantic.nodes().kind(await_)) {
+        Some(Expression::CallExpression(call)) => super::callee_name(&call.callee).is_some_and(|name| {
+            super::words(name).first().is_some_and(|word| PAUSES.contains(&word.as_str())) && call.arguments.len() <= 1
+        }),
+        Some(Expression::Identifier(_) | Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)) => true,
+        _ => false,
+    }
+}
+
+/// The function sends other commands to what the loop sends each to: `send('BEGIN')`, each step, `send('COMMIT')`.
+fn continues_sequence(cx: &Cx, loop_: NodeId, await_: NodeId) -> bool {
+    const COMMANDS: &[&str] = &["send", "exec", "execute", "query", "run", "command", "git"];
+    let nodes = cx.semantic.nodes();
+    let call = |id: NodeId| match awaited(&nodes.kind(id)) {
+        Some(Expression::CallExpression(call))
+            if super::callee_name(&call.callee)
+                .is_some_and(|name| super::words(name).first().is_some_and(|w| COMMANDS.contains(&w.as_str()))) =>
+        {
+            let written = call.arguments.first().and_then(|a| a.as_expression()).is_some_and(|command| {
+                matches!(
+                    command.get_inner_expression(),
+                    Expression::StringLiteral(_) | Expression::TemplateLiteral(_) | Expression::ArrayExpression(_)
+                )
+            });
+            Some((call.callee.get_inner_expression().span().source_text(cx.text()), written))
+        }
+        _ => None,
+    };
+    let (Some((called, _)), Some(function)) = (call(await_), cx.enclosing_function(loop_)) else { return false };
+    let loop_span = nodes.kind(loop_).span();
+    cx.in_span(nodes.kind(function).span()).any(|n| {
+        matches!(n.kind(), AstKind::AwaitExpression(_))
+            && !loop_span.contains_inclusive(n.kind().span())
+            && cx.enclosing_function(n.id()) == Some(function)
+            && call(n.id()) == Some((called, true))
+    })
+}
+
+/// A comment right above the loop says that the order matters.
+fn said_in_order(cx: &Cx, loop_span: Span) -> bool {
+    const ORDER: &[&str] = &["one at a time", "one after", "one by one", "in order", "in turn", "in sequence", "sequential", "in series"];
+    let line = cx.span(loop_span.start, loop_span.start).line;
+    cx.comments().any(|(comment, body)| {
+        let end = cx.span(comment.span.end, comment.span.end).line;
+        let body = body.to_ascii_lowercase();
+        (end + 1 == line || end == line) && ORDER.iter().any(|phrase| body.contains(phrase))
+    })
 }
 
 /// The loop an `await` runs in, unless a function lies between them.

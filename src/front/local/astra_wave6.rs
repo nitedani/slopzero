@@ -535,6 +535,58 @@ fn has_user_factory_call(e: &Expression) -> bool {
 // 4. unescaped-regex-source-concat
 // ---------------------------------------------------------------------------
 
+/// Every `RE.source` in `pattern` is of a regex this file writes out, with no `|` outside a group.
+fn sources_without_alternation(cx: &Cx, pattern: &Expression) -> bool {
+    let scoping = cx.semantic.scoping();
+    cx.in_span(pattern.span())
+        .filter_map(|n| match n.kind() {
+            AstKind::StaticMemberExpression(m) if m.property.name == "source" => Some(m),
+            _ => None,
+        })
+        .all(|m| {
+            let Expression::Identifier(id) = m.object.get_inner_expression() else { return false };
+            let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+            let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) else { return false };
+            if scoping.symbol_is_mutated(symbol) {
+                return false;
+            }
+            let written = match d.init.as_ref().map(Expression::get_inner_expression) {
+                Some(Expression::RegExpLiteral(r)) => r.regex.pattern.text.to_string(),
+                Some(Expression::NewExpression(n)) if n.callee.is_specific_id("RegExp") => {
+                    match n.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression) {
+                        Some(Expression::StringLiteral(s)) => s.value.as_str().unwrap_or("|").to_string(),
+                        // `|` stands for what is interpolated, which may have one.
+                        Some(Expression::TemplateLiteral(t)) => {
+                            t.quasis.iter().map(|q| q.value.raw.as_str().replace("\\\\", "\\")).collect::<Vec<_>>().join("|")
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            };
+            !alternates(&written)
+        })
+}
+
+/// `pattern` has a `|` outside every group and class.
+fn alternates(pattern: &str) -> bool {
+    let (mut depth, mut in_class) = (0u32, false);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => drop(chars.next()),
+            ']' => in_class = false,
+            _ if in_class => {}
+            '[' => in_class = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn check_unescaped_regex_source_concat(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
@@ -553,7 +605,8 @@ fn check_unescaped_regex_source_concat(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         // Direct template/concat containing `.source` without `(` or `(?:` grouping around it.
-        if arg_text.contains(".source") && !arg_text.contains("(?:") && !arg_text.contains("^(") {
+        if arg_text.contains(".source") && !arg_text.contains("(?:") && !arg_text.contains("^(") && !sources_without_alternation(cx, first)
+        {
             let message = "interpolating `.source` between anchors in `new RegExp(...)` without `(?:...)` allows top-level `|` alternation to escape the anchors".to_string();
             out.push(cx.finding(&UNESCAPED_REGEX_SOURCE_CONCAT, node.id(), message));
             continue;

@@ -36,8 +36,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             program.calls.targets[caller].iter().enumerate().filter(|(i, _)| calls[*i].step).map(|(i, t)| (i, *t)).collect();
         let mut pairs: Vec<(FunctionId, FunctionId, usize)> = Vec::new();
         for pair in steps.windows(2) {
-            let [(at, Some(a)), (_, Some(b))] = *pair else { continue };
-            if !hook(program, a)
+            let [(at, Some(a)), (next, Some(b))] = *pair else { continue };
+            if !calls[next].alternative
+                && !hook(program, a)
                 && !hook(program, b)
                 && a != b
                 && a != caller
